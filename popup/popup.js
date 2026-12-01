@@ -44,6 +44,11 @@ document.addEventListener('DOMContentLoaded', () => {
   // Timeline
   const currentTimeEl = document.getElementById('currentTime');
   const totalDurationEl = document.getElementById('totalDuration');
+  const seekBarWrapper = document.getElementById('seekBarWrapper');
+  const seekSquiggleSvg = document.getElementById('seekSquiggleSvg');
+  const squiggleUnplayed = document.getElementById('squiggleUnplayed');
+  const squigglePlayed = document.getElementById('squigglePlayed');
+  const squiggleThumb = document.getElementById('squiggleThumb');
   const seekBar = document.getElementById('seekBar');
 
   // Controls
@@ -59,10 +64,14 @@ document.addEventListener('DOMContentLoaded', () => {
   // Volume
   const btnMute = document.getElementById('btnMute');
   const iconVolHigh = document.getElementById('iconVolHigh');
+  const iconVolWaveMid = document.getElementById('iconVolWaveMid');
+  const iconVolWaveHigh = document.getElementById('iconVolWaveHigh');
   const iconVolMuted = document.getElementById('iconVolMuted');
   const headerVolumeControl = document.getElementById('headerVolumeControl');
   const btnVolumeTrigger = document.getElementById('btnVolumeTrigger');
   const iconTriggerVolHigh = document.getElementById('iconTriggerVolHigh');
+  const iconTriggerVolWaveMid = document.getElementById('iconTriggerVolWaveMid');
+  const iconTriggerVolWaveHigh = document.getElementById('iconTriggerVolWaveHigh');
   const iconTriggerVolMuted = document.getElementById('iconTriggerVolMuted');
   const volumePopover = document.getElementById('volumePopover');
   const volumeSlider = document.getElementById('volumeSlider');
@@ -96,11 +105,21 @@ document.addEventListener('DOMContentLoaded', () => {
   let pendingVolumeTimer = null;
   let lastArtworkUrl = '';
   let ratingMode = 'half_stars';
+  let progressBarStyle = 'flat';
   let hoverRating = null;
   let activeViewTab = 'player';
   let currentQueue = null;
   let lastRenderedQueueKey = '';
   let lastRenderedItemsKey = '';
+  let seekPercent = 0;
+  let seekWrapperWidth = 0;
+  let seekWrapperHeight = 22;
+  let squiggleAmpFactor = 0;
+  let squiggleTargetAmp = 0;
+  let squiggleAnimId = null;
+  let squiggleAnimStart = 0;
+  let squiggleAnimFrom = 0;
+  const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   /**
    * Build the 5 star slots inside starRatingRow once
@@ -237,6 +256,150 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
+   * Render the Android Auto-style squiggle progress SVG
+   */
+  function drawSquiggleSeek() {
+    if (progressBarStyle !== 'squiggle' || !seekSquiggleSvg || !seekBarWrapper) return;
+
+    const w = seekWrapperWidth || seekBarWrapper.clientWidth;
+    const h = seekWrapperHeight || seekBarWrapper.clientHeight || 22;
+    if (w <= 12 || h <= 0) return;
+
+    seekSquiggleSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+
+    const cy = h / 2;
+    const thumbW = 5;
+    const thumbH = 17;
+    const pad = 5;
+    const gap = 6;
+    const span = Math.max(0, w - pad * 2);
+    const clampedPercent = Math.max(0, Math.min(100, seekPercent));
+    const thumbX = pad + (clampedPercent / 100) * span;
+
+    squiggleThumb.setAttribute('x', (thumbX - thumbW / 2).toFixed(2));
+    squiggleThumb.setAttribute('y', (cy - thumbH / 2).toFixed(2));
+
+    const unplayedStart = thumbX + gap;
+    const unplayedEnd = w - pad;
+    if (unplayedStart < unplayedEnd - 0.5) {
+      squiggleUnplayed.setAttribute('x1', unplayedStart.toFixed(2));
+      squiggleUnplayed.setAttribute('y1', cy.toFixed(2));
+      squiggleUnplayed.setAttribute('x2', unplayedEnd.toFixed(2));
+      squiggleUnplayed.setAttribute('y2', cy.toFixed(2));
+      squiggleUnplayed.style.display = '';
+    } else {
+      squiggleUnplayed.style.display = 'none';
+    }
+
+    const playedEnd = thumbX - gap;
+    if (playedEnd <= pad + 0.5) {
+      squigglePlayed.style.display = 'none';
+      return;
+    }
+
+    const maxAmp = 3.75;
+    const amp = maxAmp * squiggleAmpFactor;
+    squigglePlayed.style.display = '';
+
+    if (amp < 0.05) {
+      squigglePlayed.setAttribute(
+        'd',
+        `M ${pad.toFixed(2)} ${cy.toFixed(2)} L ${playedEnd.toFixed(2)} ${cy.toFixed(2)}`
+      );
+      return;
+    }
+
+    const wavelength = 36;
+    const k = (2 * Math.PI) / wavelength;
+    const step = 1.5;
+    const parts = [`M ${pad.toFixed(2)} ${cy.toFixed(2)}`];
+
+    for (let x = pad + step; x < playedEnd; x += step) {
+      const dx = x - pad;
+      // Smaller SVG Y is visually upward: start at center (0), rise (+1), return to 0, dip (-1)
+      const y = cy - amp * Math.sin(k * dx);
+      parts.push(`L ${x.toFixed(2)} ${y.toFixed(2)}`);
+    }
+
+    const endY = cy - amp * Math.sin(k * (playedEnd - pad));
+    parts.push(`L ${playedEnd.toFixed(2)} ${endY.toFixed(2)}`);
+    squigglePlayed.setAttribute('d', parts.join(' '));
+  }
+
+  /**
+   * Smoothly animate squiggle wave amplitude between playing (1) and paused (0)
+   */
+  function setSquigglePlaying(isPlaying) {
+    const nextTarget = isPlaying ? 1 : 0;
+    if (nextTarget === squiggleTargetAmp && squiggleAnimId === null) {
+      return;
+    }
+    squiggleTargetAmp = nextTarget;
+
+    if (progressBarStyle !== 'squiggle' || prefersReducedMotion.matches) {
+      if (squiggleAnimId !== null) {
+        cancelAnimationFrame(squiggleAnimId);
+        squiggleAnimId = null;
+      }
+      squiggleAmpFactor = nextTarget;
+      drawSquiggleSeek();
+      return;
+    }
+
+    if (squiggleAnimId !== null) {
+      cancelAnimationFrame(squiggleAnimId);
+      squiggleAnimId = null;
+    }
+
+    squiggleAnimFrom = squiggleAmpFactor;
+    squiggleAnimStart = performance.now();
+    const durationMs = 260;
+
+    const stepFrame = (now) => {
+      const t = Math.min(1, (now - squiggleAnimStart) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      squiggleAmpFactor = squiggleAnimFrom + (squiggleTargetAmp - squiggleAnimFrom) * eased;
+      drawSquiggleSeek();
+
+      if (t < 1) {
+        squiggleAnimId = requestAnimationFrame(stepFrame);
+      } else {
+        squiggleAnimId = null;
+        squiggleAmpFactor = squiggleTargetAmp;
+        drawSquiggleSeek();
+      }
+    };
+
+    squiggleAnimId = requestAnimationFrame(stepFrame);
+  }
+
+  /**
+   * Toggle between Classic Flat and Wavy Squiggle progress bar modes
+   */
+  function applyProgressBarStyle(style) {
+    progressBarStyle = style === 'squiggle' ? 'squiggle' : 'flat';
+    const isSquiggle = progressBarStyle === 'squiggle';
+    seekBarWrapper.classList.toggle('squiggle-mode', isSquiggle);
+    seekSquiggleSvg.classList.toggle('hidden', !isSquiggle);
+
+    if (isSquiggle) {
+      const shouldWave = Boolean(
+        currentState && currentState.isPlaying && currentState.hasMedia && currentState.duration > 0
+      );
+      squiggleTargetAmp = shouldWave ? 1 : 0;
+      squiggleAmpFactor = squiggleTargetAmp;
+      if (squiggleAnimId !== null) {
+        cancelAnimationFrame(squiggleAnimId);
+        squiggleAnimId = null;
+      }
+      drawSquiggleSeek();
+    } else if (squiggleAnimId !== null) {
+      cancelAnimationFrame(squiggleAnimId);
+      squiggleAnimId = null;
+    }
+  }
+
+  /**
    * Update artwork only when URL changes to avoid flicker/repeated loads
    */
   function updateArtwork(artworkUrl) {
@@ -306,20 +469,57 @@ document.addEventListener('DOMContentLoaded', () => {
     connectionBadge.className = 'connection-badge connected';
     connectionBadge.querySelector('.status-label').textContent = hostDisplay;
 
+    /**
+     * Update a metadata line and enable ping-pong bounce only when it overflows.
+     * Skips DOM/animation resets when the text has not changed.
+     */
+    const setMetaLine = (el, text) => {
+      if (!el) return;
+      const nextText = text || '';
+      if (el.dataset.metaText === nextText) return;
+      el.dataset.metaText = nextText;
+      el.title = nextText;
+
+      const inner = el.querySelector('.meta-scroll-inner');
+      if (!inner) {
+        el.textContent = nextText;
+        return;
+      }
+
+      el.classList.remove('is-bouncing');
+      el.style.removeProperty('--bounce-distance');
+      el.style.removeProperty('--bounce-duration');
+      inner.textContent = nextText;
+
+      if (!nextText) return;
+      const overflow = Math.ceil(inner.scrollWidth - el.clientWidth);
+      if (overflow > 2) {
+        const durationSec = Math.max(6, Math.min(18, 4 + overflow / 28));
+        el.style.setProperty('--bounce-distance', `-${overflow}px`);
+        el.style.setProperty('--bounce-duration', `${durationSec.toFixed(2)}s`);
+        el.classList.add('is-bouncing');
+      }
+    };
+
     if (!state) {
-      trackTitle.textContent = 'Plex Connected';
-      trackArtist.textContent = 'Waiting for media to play...';
-      trackAlbum.textContent = '';
+      setMetaLine(trackTitle, 'Plex Connected');
+      setMetaLine(trackArtist, 'Waiting for media to play...');
+      setMetaLine(trackAlbum, '');
       qualityLeft.textContent = '';
       qualityRight.textContent = '';
       updateArtwork('');
       renderRating(null);
+      seekPercent = 0;
+      seekBar.value = 0;
+      updateSliderFill(seekBar, 0);
+      setSquigglePlaying(false);
+      drawSquiggleSeek();
       return;
     }
 
-    trackTitle.textContent = state.title || (state.hasMedia ? 'Plex Playback' : 'Idle');
-    trackArtist.textContent = state.artist || (state.isPlaying ? 'Now Playing' : 'Plex Player');
-    trackAlbum.textContent = state.album || '';
+    setMetaLine(trackTitle, state.title || (state.hasMedia ? 'Plex Playback' : 'Idle'));
+    setMetaLine(trackArtist, state.artist || (state.isPlaying ? 'Now Playing' : 'Plex Player'));
+    setMetaLine(trackAlbum, state.album || '');
 
     let leftText = '';
     let rightText = '';
@@ -350,19 +550,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const curTime = state.currentTime || 0;
     const dur = state.duration || 0;
+    const isActivelyPlaying = Boolean(state.isPlaying && state.hasMedia && dur > 0);
 
     if (!isUserScrubbing) {
       currentTimeEl.textContent = formatTime(curTime);
       totalDurationEl.textContent = formatTime(dur);
 
       if (dur > 0) {
-        const percent = (curTime / dur) * 100;
-        seekBar.value = percent;
-        updateSliderFill(seekBar, percent);
+        seekPercent = (curTime / dur) * 100;
+        seekBar.value = seekPercent;
+        updateSliderFill(seekBar, seekPercent);
       } else {
+        seekPercent = 0;
         seekBar.value = 0;
         updateSliderFill(seekBar, 0);
       }
+    }
+
+    setSquigglePlaying(isActivelyPlaying);
+    if (progressBarStyle === 'squiggle') {
+      drawSquiggleSeek();
     }
 
     const isShuffle = Boolean(state.isShuffle);
@@ -377,7 +584,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!isUserAdjustingVolume && Date.now() >= volumeLockUntil) {
       const volPercent = Math.round((state.volume ?? 1) * 100);
       const isMuted = !!state.isMuted || volPercent === 0;
-      syncVolumeIcons(isMuted);
+      syncVolumeIcons(isMuted, volPercent);
       btnMute.setAttribute('aria-pressed', String(isMuted));
 
       if (isMuted) {
@@ -501,15 +708,17 @@ document.addEventListener('DOMContentLoaded', () => {
   // Handle Timeline Scrubbing
   seekBar.addEventListener('pointerdown', () => {
     isUserScrubbing = true;
+    seekBarWrapper.classList.add('scrubbing');
   });
 
   seekBar.addEventListener('input', () => {
     isUserScrubbing = true;
-    const percent = parseFloat(seekBar.value);
-    updateSliderFill(seekBar, percent);
+    seekPercent = parseFloat(seekBar.value) || 0;
+    updateSliderFill(seekBar, seekPercent);
+    drawSquiggleSeek();
 
     if (currentState && currentState.duration > 0) {
-      const scrubSeconds = (percent / 100) * currentState.duration;
+      const scrubSeconds = (seekPercent / 100) * currentState.duration;
       currentTimeEl.textContent = formatTime(scrubSeconds);
     }
   });
@@ -517,6 +726,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const endScrubbing = async () => {
     if (isUserScrubbing) {
       isUserScrubbing = false;
+      seekBarWrapper.classList.remove('scrubbing');
       if (currentState && currentState.duration > 0) {
         const percent = parseFloat(seekBar.value);
         const targetSeconds = (percent / 100) * currentState.duration;
@@ -575,12 +785,25 @@ document.addEventListener('DOMContentLoaded', () => {
     volumeLockUntil = Date.now() + 450;
   });
 
-  function syncVolumeIcons(isMuted) {
-    iconVolHigh.classList.toggle('hidden', isMuted);
-    iconVolMuted.classList.toggle('hidden', !isMuted);
+  function syncVolumeIcons(isMuted, volPercent = 100) {
+    const showMuted = isMuted || volPercent <= 0;
+    const showMidWave = !showMuted && volPercent > 33;
+    const showHighWave = !showMuted && volPercent > 67;
+
+    iconVolHigh.classList.toggle('hidden', showMuted);
+    iconVolMuted.classList.toggle('hidden', !showMuted);
+    if (iconVolWaveMid) iconVolWaveMid.classList.toggle('hidden', !showMidWave);
+    if (iconVolWaveHigh) iconVolWaveHigh.classList.toggle('hidden', !showHighWave);
+
     if (iconTriggerVolHigh && iconTriggerVolMuted) {
-      iconTriggerVolHigh.classList.toggle('hidden', isMuted);
-      iconTriggerVolMuted.classList.toggle('hidden', !isMuted);
+      iconTriggerVolHigh.classList.toggle('hidden', showMuted);
+      iconTriggerVolMuted.classList.toggle('hidden', !showMuted);
+      if (iconTriggerVolWaveMid) iconTriggerVolWaveMid.classList.toggle('hidden', !showMidWave);
+      if (iconTriggerVolWaveHigh) iconTriggerVolWaveHigh.classList.toggle('hidden', !showHighWave);
+    }
+
+    if (btnVolumeTrigger) {
+      btnVolumeTrigger.title = showMuted ? 'Volume (Muted)' : `Volume (${volPercent}%)`;
     }
   }
 
@@ -590,7 +813,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const val = parseInt(volumeSlider.value, 10);
     volumePercent.textContent = `${val}%`;
     updateSliderFill(volumeSlider, val);
-    syncVolumeIcons(val === 0);
+    syncVolumeIcons(val === 0, val);
     scheduleVolumeSend(val);
   });
 
@@ -936,21 +1159,41 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Sync rating preference changes immediately
+  // Sync rating & progress bar preference changes immediately
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'sync' && changes.ratingMode) {
+    if (area !== 'sync') return;
+    if (changes.ratingMode) {
       ratingMode = changes.ratingMode.newValue || 'half_stars';
       renderRating(currentState);
     }
+    if (changes.progressBarStyle) {
+      applyProgressBarStyle(changes.progressBarStyle.newValue);
+    }
   });
+
+  if (typeof ResizeObserver === 'function' && seekBarWrapper) {
+    const seekResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const nextW = entry.contentRect.width;
+        const nextH = entry.contentRect.height;
+        if (nextW > 0 && (nextW !== seekWrapperWidth || nextH !== seekWrapperHeight)) {
+          seekWrapperWidth = nextW;
+          seekWrapperHeight = nextH;
+          drawSquiggleSeek();
+        }
+      }
+    });
+    seekResizeObserver.observe(seekBarWrapper);
+  }
 
   // Initialization
   initStarSlots();
   chrome.storage.sync
-    .get({ ratingMode: 'half_stars' })
+    .get({ ratingMode: 'half_stars', progressBarStyle: 'flat' })
     .then((data) => {
       ratingMode = data.ratingMode || 'half_stars';
       renderRating(currentState);
+      applyProgressBarStyle(data.progressBarStyle);
     })
     .catch(() => {});
 

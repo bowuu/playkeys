@@ -19,7 +19,7 @@
           </svg>
           <div class="brand-text">
             <h2>Playkeys</h2>
-            <span class="version-tag">for Plex Web &bull; v1.1.4</span>
+            <span class="version-tag">for Plex Web &bull; v1.1.5</span>
           </div>
         </div>
       </div>
@@ -110,7 +110,7 @@
       <section id="section-preferences" class="settings-section hidden">
         <header class="section-header">
           <h1>Popup &amp; Ratings</h1>
-          <p class="section-desc">Choose how track ratings appear in the Playkeys popup. All modes sync directly with your Plex server's 0–10 rating scale.</p>
+          <p class="section-desc">Customize the Playkeys popup player appearance and how track ratings sync with your Plex server's 0–10 scale.</p>
         </header>
 
         <div class="card">
@@ -151,6 +151,30 @@
             </label>
           </div>
           <div id="prefsNotice" class="feedback-msg hidden" role="status" aria-live="polite"></div>
+        </div>
+
+        <div class="card">
+          <h3>Progress Bar Style</h3>
+          <p class="card-caption">Choose the timeline progress bar appearance in the Playkeys popup.</p>
+
+          <div id="progressBarStyleGrid" class="rating-mode-grid">
+            <label class="mode-card" data-style="flat">
+              <div class="mode-card-header">
+                <span class="mode-card-title">Classic Flat</span>
+                <input type="radio" name="progressBarStyle" value="flat" />
+              </div>
+              <span class="mode-card-desc">Clean horizontal progress bar with a vertical playhead pill.</span>
+            </label>
+
+            <label class="mode-card" data-style="squiggle">
+              <div class="mode-card-header">
+                <span class="mode-card-title">Wavy Squiggle</span>
+                <input type="radio" name="progressBarStyle" value="squiggle" />
+              </div>
+              <span class="mode-card-desc">Android Auto-inspired sine wave while playing; flattens when paused.</span>
+            </label>
+          </div>
+          <div id="progressPrefsNotice" class="feedback-msg hidden" role="status" aria-live="polite"></div>
         </div>
       </section>
 

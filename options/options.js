@@ -20,6 +20,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const ratingModeGrid = document.getElementById('ratingModeGrid');
   const ratingModeRadios = document.querySelectorAll('input[name="ratingMode"]');
   const prefsNotice = document.getElementById('prefsNotice');
+  const progressBarStyleGrid = document.getElementById('progressBarStyleGrid');
+  const progressBarStyleRadios = document.querySelectorAll('input[name="progressBarStyle"]');
+  const progressPrefsNotice = document.getElementById('progressPrefsNotice');
 
   // Server management references
   const addServerForm = document.getElementById('addServerForm');
@@ -291,33 +294,46 @@ document.addEventListener('DOMContentLoaded', () => {
   /**
    * Load and bind Popup & Rating Preferences
    */
-  let prefsNoticeTimer = null;
-  function showPrefsNotice(message) {
-    prefsNotice.textContent = message;
-    prefsNotice.className = 'feedback-msg success';
-    prefsNotice.classList.remove('hidden');
-    clearTimeout(prefsNoticeTimer);
-    prefsNoticeTimer = setTimeout(() => {
-      prefsNotice.classList.add('hidden');
-    }, 3000);
+  const noticeTimers = new WeakMap();
+  function showTimedNotice(el, message) {
+    if (!el) return;
+    el.textContent = message;
+    el.className = 'feedback-msg success';
+    el.classList.remove('hidden');
+    clearTimeout(noticeTimers.get(el));
+    noticeTimers.set(
+      el,
+      setTimeout(() => {
+        el.classList.add('hidden');
+      }, 3000)
+    );
   }
 
-  function highlightSelectedModeCard(mode) {
-    if (!ratingModeGrid) return;
-    ratingModeGrid.querySelectorAll('.mode-card').forEach((card) => {
-      const isMatch = card.getAttribute('data-mode') === mode;
-      card.classList.toggle('selected', isMatch);
+  function highlightSelectedCard(grid, attrName, value) {
+    if (!grid) return;
+    grid.querySelectorAll('.mode-card').forEach((card) => {
+      card.classList.toggle('selected', card.getAttribute(attrName) === value);
     });
   }
 
   async function loadPreferences() {
     try {
-      const data = await chrome.storage.sync.get({ ratingMode: 'half_stars' });
+      const data = await chrome.storage.sync.get({
+        ratingMode: 'half_stars',
+        progressBarStyle: 'flat'
+      });
       const mode = data.ratingMode || 'half_stars';
+      const style = data.progressBarStyle === 'squiggle' ? 'squiggle' : 'flat';
+
       ratingModeRadios.forEach((radio) => {
         radio.checked = radio.value === mode;
       });
-      highlightSelectedModeCard(mode);
+      highlightSelectedCard(ratingModeGrid, 'data-mode', mode);
+
+      progressBarStyleRadios.forEach((radio) => {
+        radio.checked = radio.value === style;
+      });
+      highlightSelectedCard(progressBarStyleGrid, 'data-style', style);
     } catch (err) {
       console.warn('[Playkeys Options] Preferences load error:', err);
     }
@@ -327,12 +343,26 @@ document.addEventListener('DOMContentLoaded', () => {
     radio.addEventListener('change', async () => {
       if (!radio.checked) return;
       const mode = radio.value;
-      highlightSelectedModeCard(mode);
+      highlightSelectedCard(ratingModeGrid, 'data-mode', mode);
       try {
         await chrome.storage.sync.set({ ratingMode: mode });
-        showPrefsNotice('Rating preference saved.');
+        showTimedNotice(prefsNotice, 'Rating preference saved.');
       } catch (err) {
         console.warn('[Playkeys Options] Preferences save error:', err);
+      }
+    });
+  });
+
+  progressBarStyleRadios.forEach((radio) => {
+    radio.addEventListener('change', async () => {
+      if (!radio.checked) return;
+      const style = radio.value === 'squiggle' ? 'squiggle' : 'flat';
+      highlightSelectedCard(progressBarStyleGrid, 'data-style', style);
+      try {
+        await chrome.storage.sync.set({ progressBarStyle: style });
+        showTimedNotice(progressPrefsNotice, 'Progress bar style saved.');
+      } catch (err) {
+        console.warn('[Playkeys Options] Progress style save error:', err);
       }
     });
   });
