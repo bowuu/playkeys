@@ -1,0 +1,165 @@
+/**
+ * Playkeys - Shared Accent Color Presets & Theme Token Resolver
+ * Manages customizable UI accent palettes independently of third-party branding.
+ */
+
+export const DEFAULT_ACCENT_ID = 'ember';
+export const DEFAULT_CUSTOM_HEX = '#f43f5e';
+
+export const ACCENT_PRESETS = [
+  {
+    id: 'ember',
+    label: 'Crimson Ember',
+    description: 'Rich burnt orange-red default with high contrast.',
+    dark: { accent: '#e04f26', hover: '#f2643d', contrast: '#ffffff' },
+    light: { accent: '#c83e18', hover: '#e04f26', contrast: '#ffffff' }
+  },
+  {
+    id: 'amber',
+    label: 'Amber Gold',
+    description: 'Warm golden amber accent inspired by classic media players.',
+    dark: { accent: '#f59e0b', hover: '#fbbf24', contrast: '#121316' },
+    light: { accent: '#b45309', hover: '#d97706', contrast: '#ffffff' }
+  },
+  {
+    id: 'emerald',
+    label: 'Emerald Green',
+    description: 'Crisp vibrant green accent for dark or light setups.',
+    dark: { accent: '#10b981', hover: '#34d399', contrast: '#121316' },
+    light: { accent: '#059669', hover: '#10b981', contrast: '#ffffff' }
+  },
+  {
+    id: 'cobalt',
+    label: 'Cobalt Blue',
+    description: 'Crisp electric blue accent for dark or light setups.',
+    dark: { accent: '#3b82f6', hover: '#60a5fa', contrast: '#ffffff' },
+    light: { accent: '#2563eb', hover: '#3b82f6', contrast: '#ffffff' }
+  },
+  {
+    id: 'violet',
+    label: 'Royal Violet',
+    description: 'Deep studio violet accent with soft ambient glow.',
+    dark: { accent: '#8b5cf6', hover: '#a78bfa', contrast: '#ffffff' },
+    light: { accent: '#7c3aed', hover: '#8b5cf6', contrast: '#ffffff' }
+  }
+];
+
+export const VALID_ACCENT_IDS = new Set([
+  ...ACCENT_PRESETS.map((p) => p.id),
+  'custom'
+]);
+
+/**
+ * Normalize a hex color string to #rrggbb, or return fallback if invalid.
+ * @param {string} rawHex
+ * @param {string} fallback
+ * @returns {string}
+ */
+export function normalizeHex(rawHex, fallback = DEFAULT_CUSTOM_HEX) {
+  if (typeof rawHex !== 'string') return fallback;
+  const trimmed = rawHex.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  const shortMatch = /^#([0-9a-fA-F]{3})$/.exec(trimmed);
+  if (shortMatch) {
+    const [r, g, b] = shortMatch[1].split('');
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return fallback;
+}
+
+function hexToRgb(hex) {
+  const clean = normalizeHex(hex).slice(1);
+  return {
+    r: parseInt(clean.slice(0, 2), 16),
+    g: parseInt(clean.slice(2, 4), 16),
+    b: parseInt(clean.slice(4, 6), 16)
+  };
+}
+
+function rgbToHex({ r, g, b }) {
+  const clamp = (n) => Math.max(0, Math.min(255, Math.round(n)));
+  return (
+    '#' +
+    [clamp(r), clamp(g), clamp(b)]
+      .map((c) => c.toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function shiftColor(hex, targetRgb, amount) {
+  const { r, g, b } = hexToRgb(hex);
+  return rgbToHex({
+    r: r + (targetRgb.r - r) * amount,
+    g: g + (targetRgb.g - g) * amount,
+    b: b + (targetRgb.b - b) * amount
+  });
+}
+
+function relativeLuminance(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  const toLinear = (v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+/**
+ * Resolve concrete CSS color tokens for a given accent ID, custom hex, and theme.
+ * @param {string} accentId
+ * @param {string} customHex
+ * @param {'dark'|'black'|'light'} resolvedTheme
+ * @returns {{ accent: string, hover: string, contrast: string, subtle: string, glow: string, borderActive: string }}
+ */
+export function resolveAccentTokens(accentId, customHex = DEFAULT_CUSTOM_HEX, resolvedTheme = 'dark') {
+  const isLight = resolvedTheme === 'light';
+  const preset = ACCENT_PRESETS.find((p) => p.id === accentId);
+
+  let accent;
+  let hover;
+  let contrast;
+
+  if (preset) {
+    const palette = isLight ? preset.light : preset.dark;
+    accent = palette.accent;
+    hover = palette.hover;
+    contrast = palette.contrast;
+  } else {
+    const validHex = normalizeHex(customHex, DEFAULT_CUSTOM_HEX);
+    const lum = relativeLuminance(validHex);
+    accent = isLight && lum > 0.62 ? shiftColor(validHex, { r: 0, g: 0, b: 0 }, 0.28) : validHex;
+    hover = isLight
+      ? shiftColor(accent, { r: 0, g: 0, b: 0 }, 0.14)
+      : shiftColor(accent, { r: 255, g: 255, b: 255 }, 0.18);
+    contrast = relativeLuminance(accent) > 0.34 ? '#121316' : '#ffffff';
+  }
+
+  const { r, g, b } = hexToRgb(accent);
+  return {
+    accent,
+    hover,
+    contrast,
+    subtle: `rgba(${r}, ${g}, ${b}, ${isLight ? 0.14 : 0.14})`,
+    glow: `rgba(${r}, ${g}, ${b}, ${isLight ? 0.28 : 0.3})`,
+    borderActive: `rgba(${r}, ${g}, ${b}, ${isLight ? 0.45 : 0.42})`
+  };
+}
+
+/**
+ * Apply resolved accent tokens as CSS custom properties on :root.
+ * @param {string} accentId
+ * @param {string} customHex
+ * @param {'dark'|'black'|'light'} resolvedTheme
+ */
+export function applyAccentToRoot(accentId, customHex = DEFAULT_CUSTOM_HEX, resolvedTheme = 'dark') {
+  const tokens = resolveAccentTokens(accentId, customHex, resolvedTheme);
+  const rootStyle = document.documentElement.style;
+  rootStyle.setProperty('--accent', tokens.accent);
+  rootStyle.setProperty('--accent-hover', tokens.hover);
+  rootStyle.setProperty('--accent-contrast', tokens.contrast);
+  rootStyle.setProperty('--accent-subtle', tokens.subtle);
+  rootStyle.setProperty('--accent-glow', tokens.glow);
+  rootStyle.setProperty('--border-active', tokens.borderActive);
+}

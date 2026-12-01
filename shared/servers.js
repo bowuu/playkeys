@@ -127,7 +127,7 @@ export async function saveCustomServer(normalized) {
       ...existing,
       displayName: normalized.displayName,
       displayUrl: normalized.displayUrl,
-      name: `Plex Server (${normalized.displayName})`
+      name: `Custom Server (${normalized.displayName})`
     };
     servers[existingIndex] = updatedServer;
     await chrome.storage.sync.set({ customServers: servers, customOrigins: origins });
@@ -139,7 +139,7 @@ export async function saveCustomServer(normalized) {
     pattern: normalized.pattern,
     displayName: normalized.displayName,
     displayUrl: normalized.displayUrl,
-    name: `Plex Server (${normalized.displayName})`,
+    name: `Custom Server (${normalized.displayName})`,
     addedAt: Date.now()
   };
 

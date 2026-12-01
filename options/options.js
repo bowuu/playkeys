@@ -5,6 +5,13 @@
  */
 
 import { normalizeServerInput, saveCustomServer } from '../shared/servers.js';
+import {
+  DEFAULT_ACCENT_ID,
+  DEFAULT_CUSTOM_HEX,
+  VALID_ACCENT_IDS,
+  applyAccentToRoot,
+  normalizeHex
+} from '../shared/accents.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   // Navigation references
@@ -17,12 +24,29 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   // Preferences references
+  const prefsSavedNotice = document.getElementById('prefsSavedNotice');
+  const prefsSavedNoticeText = document.getElementById('prefsSavedNoticeText');
+  const popupThemeGrid = document.getElementById('popupThemeGrid');
+  const popupThemeRadios = document.querySelectorAll('input[name="popupTheme"]');
+  const accentColorGrid = document.getElementById('accentColorGrid');
+  const accentColorRadios = document.querySelectorAll('input[name="accentColor"]');
+  const customAccentSwatch = document.getElementById('customAccentSwatch');
+  const customAccentHexEl = document.getElementById('customAccentHex');
+  const btnToggleCustomPicker = document.getElementById('btnToggleCustomPicker');
+  const customColorPopover = document.getElementById('customColorPopover');
+  const colorSvPad = document.getElementById('colorSvPad');
+  const colorSvThumb = document.getElementById('colorSvThumb');
+  const colorHueSlider = document.getElementById('colorHueSlider');
+  const popoverColorPreview = document.getElementById('popoverColorPreview');
+  const customAccentHexInput = document.getElementById('customAccentHexInput');
+  const btnEyedropper = document.getElementById('btnEyedropper');
+  const quickSwatches = document.querySelectorAll('.quick-swatch');
+  const popupBackgroundGrid = document.getElementById('popupBackgroundGrid');
+  const popupBackgroundRadios = document.querySelectorAll('input[name="popupBackground"]');
   const ratingModeGrid = document.getElementById('ratingModeGrid');
   const ratingModeRadios = document.querySelectorAll('input[name="ratingMode"]');
-  const prefsNotice = document.getElementById('prefsNotice');
   const progressBarStyleGrid = document.getElementById('progressBarStyleGrid');
   const progressBarStyleRadios = document.querySelectorAll('input[name="progressBarStyle"]');
-  const progressPrefsNotice = document.getElementById('progressPrefsNotice');
 
   // Server management references
   const addServerForm = document.getElementById('addServerForm');
@@ -36,7 +60,7 @@ document.addEventListener('DOMContentLoaded', () => {
    * Tab Navigation handler (supports URL hash & aria-current)
    */
   function activateTab(tabName) {
-    const targetTab = Object.prototype.hasOwnProperty.call(sections, tabName) ? tabName : 'servers';
+    const targetTab = Object.prototype.hasOwnProperty.call(sections, tabName) ? tabName : 'preferences';
 
     navItems.forEach((nav) => {
       const isMatch = nav.getAttribute('data-tab') === targetTab;
@@ -187,6 +211,12 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
+    if (normalized.pattern === 'https://app.plex.tv/*') {
+      showNotice('app.plex.tv is already built-in and enabled by default.');
+      serverUrlInput.value = '';
+      return;
+    }
+
     try {
       const granted = await chrome.permissions.request({
         origins: [normalized.pattern]
@@ -294,76 +324,348 @@ document.addEventListener('DOMContentLoaded', () => {
   /**
    * Load and bind Popup & Rating Preferences
    */
-  const noticeTimers = new WeakMap();
-  function showTimedNotice(el, message) {
-    if (!el) return;
-    el.textContent = message;
-    el.className = 'feedback-msg success';
-    el.classList.remove('hidden');
-    clearTimeout(noticeTimers.get(el));
-    noticeTimers.set(
-      el,
-      setTimeout(() => {
-        el.classList.add('hidden');
-      }, 3000)
-    );
+  let prefsToastTimer = null;
+  function showPrefsToast(message) {
+    if (!prefsSavedNotice || !prefsSavedNoticeText) return;
+    prefsSavedNoticeText.textContent = message;
+    prefsSavedNotice.classList.add('visible');
+    prefsSavedNotice.setAttribute('aria-hidden', 'false');
+    clearTimeout(prefsToastTimer);
+    prefsToastTimer = setTimeout(() => {
+      prefsSavedNotice.classList.remove('visible');
+      prefsSavedNotice.setAttribute('aria-hidden', 'true');
+    }, 2600);
   }
 
   function highlightSelectedCard(grid, attrName, value) {
     if (!grid) return;
-    grid.querySelectorAll('.mode-card').forEach((card) => {
+    grid.querySelectorAll('.mode-card, .accent-pill').forEach((card) => {
       card.classList.toggle('selected', card.getAttribute(attrName) === value);
+    });
+  }
+
+  const VALID_THEMES = new Set(['auto', 'dark', 'light', 'black']);
+  const VALID_BACKGROUNDS = new Set(['aura', 'gradient', 'solid', 'spotlight']);
+  const VALID_RATING_MODES = new Set(['half_stars', 'whole_stars', 'thumbs', 'off']);
+  const VALID_PROGRESS_STYLES = new Set(['flat', 'squiggle', 'minimal', 'dot']);
+  let currentAccentId = DEFAULT_ACCENT_ID;
+  let currentCustomHex = DEFAULT_CUSTOM_HEX;
+  let pickerHsv = { h: 350, s: 0.74, v: 0.96 };
+
+  function hexToHsv(hex) {
+    const clean = normalizeHex(hex, DEFAULT_CUSTOM_HEX).slice(1);
+    const r = parseInt(clean.slice(0, 2), 16) / 255;
+    const g = parseInt(clean.slice(2, 4), 16) / 255;
+    const b = parseInt(clean.slice(4, 6), 16) / 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const d = max - min;
+    let h = 0;
+    if (d !== 0) {
+      if (max === r) h = ((g - b) / d) % 6;
+      else if (max === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h = Math.round(h * 60);
+      if (h < 0) h += 360;
+    }
+    const s = max === 0 ? 0 : d / max;
+    const v = max;
+    return { h, s, v };
+  }
+
+  function hsvToHex(h, s, v) {
+    const c = v * s;
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = v - c;
+    let r = 0, g = 0, b = 0;
+    if (h < 60) { r = c; g = x; }
+    else if (h < 120) { r = x; g = c; }
+    else if (h < 180) { g = c; b = x; }
+    else if (h < 240) { g = x; b = c; }
+    else if (h < 300) { r = x; b = c; }
+    else { r = c; b = x; }
+    const toHex = (n) => Math.round((n + m) * 255).toString(16).padStart(2, '0');
+    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+  }
+
+  function applyCardSelection(grid, radios, attrName, value) {
+    radios.forEach((radio) => {
+      radio.checked = radio.value === value;
+    });
+    highlightSelectedCard(grid, attrName, value);
+  }
+
+  function renderPickerUi(hsv) {
+    if (colorSvPad) {
+      colorSvPad.style.backgroundColor = `hsl(${hsv.h}, 100%, 50%)`;
+      colorSvPad.setAttribute(
+        'aria-valuetext',
+        `Saturation ${Math.round(hsv.s * 100)}%, Brightness ${Math.round(hsv.v * 100)}%`
+      );
+    }
+    if (colorSvThumb) {
+      colorSvThumb.style.left = `${Math.round(hsv.s * 100)}%`;
+      colorSvThumb.style.top = `${Math.round((1 - hsv.v) * 100)}%`;
+    }
+    if (colorHueSlider) {
+      colorHueSlider.value = String(Math.round(hsv.h));
+    }
+  }
+
+  function syncCustomAccentDisplay(hex, updateHsv = true) {
+    const normalized = normalizeHex(hex, DEFAULT_CUSTOM_HEX);
+    currentCustomHex = normalized;
+    if (updateHsv) {
+      pickerHsv = hexToHsv(normalized);
+    }
+    if (customAccentSwatch) customAccentSwatch.style.background = normalized;
+    if (popoverColorPreview) popoverColorPreview.style.background = normalized;
+    if (customAccentHexEl) customAccentHexEl.textContent = normalized.toUpperCase();
+    if (customAccentHexInput && document.activeElement !== customAccentHexInput) {
+      customAccentHexInput.value = normalized.toUpperCase();
+    }
+    renderPickerUi(pickerHsv);
+  }
+
+  function bindCardPreference(grid, radios, attrName, storageKey, validSet, fallback, message) {
+    radios.forEach((radio) => {
+      radio.addEventListener('change', async () => {
+        if (!radio.checked) return;
+        const val = validSet.has(radio.value) ? radio.value : fallback;
+        highlightSelectedCard(grid, attrName, val);
+        try {
+          await chrome.storage.sync.set({ [storageKey]: val });
+          showPrefsToast(message);
+        } catch (err) {
+          console.warn(`[Playkeys Options] ${storageKey} save error:`, err);
+        }
+      });
     });
   }
 
   async function loadPreferences() {
     try {
       const data = await chrome.storage.sync.get({
+        popupTheme: 'dark',
+        accentColor: DEFAULT_ACCENT_ID,
+        customAccentHex: DEFAULT_CUSTOM_HEX,
+        popupBackground: 'aura',
         ratingMode: 'half_stars',
         progressBarStyle: 'flat'
       });
-      const mode = data.ratingMode || 'half_stars';
-      const style = data.progressBarStyle === 'squiggle' ? 'squiggle' : 'flat';
+      const theme = VALID_THEMES.has(data.popupTheme) ? data.popupTheme : 'dark';
+      const accentId = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
+      const customHex = normalizeHex(data.customAccentHex, DEFAULT_CUSTOM_HEX);
+      const background = VALID_BACKGROUNDS.has(data.popupBackground) ? data.popupBackground : 'aura';
+      const mode = VALID_RATING_MODES.has(data.ratingMode) ? data.ratingMode : 'half_stars';
+      const style = VALID_PROGRESS_STYLES.has(data.progressBarStyle) ? data.progressBarStyle : 'flat';
 
-      ratingModeRadios.forEach((radio) => {
-        radio.checked = radio.value === mode;
-      });
-      highlightSelectedCard(ratingModeGrid, 'data-mode', mode);
+      currentAccentId = accentId;
+      syncCustomAccentDisplay(customHex);
+      applyAccentToRoot(accentId, customHex, 'dark');
 
-      progressBarStyleRadios.forEach((radio) => {
-        radio.checked = radio.value === style;
-      });
-      highlightSelectedCard(progressBarStyleGrid, 'data-style', style);
+      applyCardSelection(popupThemeGrid, popupThemeRadios, 'data-theme', theme);
+      applyCardSelection(accentColorGrid, accentColorRadios, 'data-accent', accentId);
+      applyCardSelection(popupBackgroundGrid, popupBackgroundRadios, 'data-background', background);
+      applyCardSelection(ratingModeGrid, ratingModeRadios, 'data-mode', mode);
+      applyCardSelection(progressBarStyleGrid, progressBarStyleRadios, 'data-style', style);
     } catch (err) {
       console.warn('[Playkeys Options] Preferences load error:', err);
     }
   }
 
-  ratingModeRadios.forEach((radio) => {
+  async function saveCustomAccent(hex) {
+    try {
+      await chrome.storage.sync.set({
+        accentColor: 'custom',
+        customAccentHex: hex
+      });
+      showPrefsToast('Custom accent saved.');
+    } catch (err) {
+      console.warn('[Playkeys Options] customAccentHex save error:', err);
+    }
+  }
+
+  function previewCustomAccent(hex, updateHsv = true) {
+    const normalized = normalizeHex(hex, DEFAULT_CUSTOM_HEX);
+    currentAccentId = 'custom';
+    syncCustomAccentDisplay(normalized, updateHsv);
+    applyCardSelection(accentColorGrid, accentColorRadios, 'data-accent', 'custom');
+    applyAccentToRoot('custom', normalized, 'dark');
+    return normalized;
+  }
+
+  function setCustomPopoverOpen(isOpen) {
+    if (!customColorPopover || !btnToggleCustomPicker) return;
+    if (isOpen) {
+      const wrap = customColorPopover.closest('.custom-accent-wrap');
+      const rect = wrap ? wrap.getBoundingClientRect() : null;
+      const shouldAlignLeft = Boolean(rect && rect.right < 260);
+      customColorPopover.classList.toggle('align-left', shouldAlignLeft);
+    }
+    customColorPopover.classList.toggle('hidden', !isOpen);
+    btnToggleCustomPicker.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+  }
+
+  accentColorRadios.forEach((radio) => {
     radio.addEventListener('change', async () => {
       if (!radio.checked) return;
-      const mode = radio.value;
-      highlightSelectedCard(ratingModeGrid, 'data-mode', mode);
+      const accentId = VALID_ACCENT_IDS.has(radio.value) ? radio.value : DEFAULT_ACCENT_ID;
+      currentAccentId = accentId;
+      highlightSelectedCard(accentColorGrid, 'data-accent', accentId);
+      applyAccentToRoot(accentId, currentCustomHex, 'dark');
+      if (accentId !== 'custom') {
+        setCustomPopoverOpen(false);
+      }
       try {
-        await chrome.storage.sync.set({ ratingMode: mode });
-        showTimedNotice(prefsNotice, 'Rating preference saved.');
+        await chrome.storage.sync.set({
+          accentColor: accentId,
+          customAccentHex: currentCustomHex
+        });
+        showPrefsToast('Accent color saved.');
       } catch (err) {
-        console.warn('[Playkeys Options] Preferences save error:', err);
+        console.warn('[Playkeys Options] accentColor save error:', err);
       }
     });
   });
 
-  progressBarStyleRadios.forEach((radio) => {
-    radio.addEventListener('change', async () => {
-      if (!radio.checked) return;
-      const style = radio.value === 'squiggle' ? 'squiggle' : 'flat';
-      highlightSelectedCard(progressBarStyleGrid, 'data-style', style);
-      try {
-        await chrome.storage.sync.set({ progressBarStyle: style });
-        showTimedNotice(progressPrefsNotice, 'Progress bar style saved.');
-      } catch (err) {
-        console.warn('[Playkeys Options] Progress style save error:', err);
+  if (btnToggleCustomPicker && customColorPopover) {
+    btnToggleCustomPicker.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const willOpen = customColorPopover.classList.contains('hidden');
+      setCustomPopoverOpen(willOpen);
+    });
+
+    document.addEventListener('click', (e) => {
+      if (customColorPopover.classList.contains('hidden')) return;
+      if (!e.target.closest('.custom-accent-wrap')) {
+        setCustomPopoverOpen(false);
       }
     });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !customColorPopover.classList.contains('hidden')) {
+        setCustomPopoverOpen(false);
+      }
+    });
+  }
+
+  if (colorSvPad) {
+    let draggingSv = false;
+    const updateSvFromPointer = (clientX, clientY) => {
+      const rect = colorSvPad.getBoundingClientRect();
+      const s = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const v = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
+      pickerHsv = { ...pickerHsv, s, v };
+      const hex = hsvToHex(pickerHsv.h, s, v);
+      previewCustomAccent(hex, false);
+      return hex;
+    };
+
+    colorSvPad.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      draggingSv = true;
+      colorSvPad.setPointerCapture(e.pointerId);
+      updateSvFromPointer(e.clientX, e.clientY);
+    });
+
+    colorSvPad.addEventListener('pointermove', (e) => {
+      if (!draggingSv) return;
+      updateSvFromPointer(e.clientX, e.clientY);
+    });
+
+    colorSvPad.addEventListener('pointerup', (e) => {
+      if (!draggingSv) return;
+      draggingSv = false;
+      const hex = updateSvFromPointer(e.clientX, e.clientY);
+      saveCustomAccent(hex);
+    });
+
+    colorSvPad.addEventListener('keydown', (e) => {
+      const step = e.shiftKey ? 0.1 : 0.03;
+      let { s, v } = pickerHsv;
+      if (e.key === 'ArrowRight') s = Math.min(1, s + step);
+      else if (e.key === 'ArrowLeft') s = Math.max(0, s - step);
+      else if (e.key === 'ArrowUp') v = Math.min(1, v + step);
+      else if (e.key === 'ArrowDown') v = Math.max(0, v - step);
+      else return;
+
+      e.preventDefault();
+      pickerHsv = { ...pickerHsv, s, v };
+      const hex = hsvToHex(pickerHsv.h, s, v);
+      previewCustomAccent(hex, false);
+      saveCustomAccent(hex);
+    });
+  }
+
+  if (colorHueSlider) {
+    colorHueSlider.addEventListener('input', (e) => {
+      const h = Number(e.target.value) || 0;
+      pickerHsv = { ...pickerHsv, h };
+      const hex = hsvToHex(h, pickerHsv.s, pickerHsv.v);
+      previewCustomAccent(hex, false);
+    });
+
+    colorHueSlider.addEventListener('change', (e) => {
+      const h = Number(e.target.value) || 0;
+      pickerHsv = { ...pickerHsv, h };
+      const hex = hsvToHex(h, pickerHsv.s, pickerHsv.v);
+      previewCustomAccent(hex, false);
+      saveCustomAccent(hex);
+    });
+  }
+
+  quickSwatches.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const hex = previewCustomAccent(btn.dataset.hex, true);
+      saveCustomAccent(hex);
+    });
+  });
+
+  if (customAccentHexInput) {
+    customAccentHexInput.addEventListener('input', (e) => {
+      const raw = e.target.value.trim();
+      const withHash = raw.startsWith('#') ? raw : `#${raw}`;
+      if (/^#[0-9a-fA-F]{6}$/.test(withHash)) {
+        previewCustomAccent(withHash, true);
+      }
+    });
+
+    customAccentHexInput.addEventListener('change', (e) => {
+      const raw = e.target.value.trim();
+      const withHash = raw.startsWith('#') ? raw : `#${raw}`;
+      const hex = previewCustomAccent(withHash, true);
+      customAccentHexInput.value = hex.toUpperCase();
+      saveCustomAccent(hex);
+    });
+  }
+
+  if (btnEyedropper && 'EyeDropper' in window) {
+    btnEyedropper.classList.remove('hidden');
+    btnEyedropper.addEventListener('click', async () => {
+      try {
+        const eyeDropper = new window.EyeDropper();
+        const result = await eyeDropper.open();
+        if (result?.sRGBHex) {
+          const hex = previewCustomAccent(result.sRGBHex, true);
+          saveCustomAccent(hex);
+        }
+      } catch (_) {
+        // User cancelled eyedropper
+      }
+    });
+  }
+
+  bindCardPreference(popupThemeGrid, popupThemeRadios, 'data-theme', 'popupTheme', VALID_THEMES, 'dark', 'Theme preference saved.');
+  bindCardPreference(popupBackgroundGrid, popupBackgroundRadios, 'data-background', 'popupBackground', VALID_BACKGROUNDS, 'aura', 'Background style saved.');
+  bindCardPreference(ratingModeGrid, ratingModeRadios, 'data-mode', 'ratingMode', VALID_RATING_MODES, 'half_stars', 'Rating preference saved.');
+  bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, 'flat', 'Progress bar style saved.');
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'sync') return;
+    if (changes.customServers) {
+      loadServers();
+    }
   });
 });
