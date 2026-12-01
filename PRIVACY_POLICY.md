@@ -12,7 +12,7 @@ We believe that privacy is a fundamental right. Playkeys is built with a strict 
 
 Playkeys **does NOT collect, record, track, transmit, or monetize any user data**.
 Specifically:
-- **No Personal Information:** We do not collect names, email addresses, IP addresses, Plex account credentials, or tokens.
+- **No Personal Information:** We do not collect, store, or transmit names, email addresses, IP addresses, Plex account credentials, or session tokens (any token observed locally in page memory is used strictly in-browser to render queue artwork and metadata and is never persisted or sent externally).
 - **No Browsing History:** We do not track websites visited or history outside of detecting the active Plex Web tab for playback routing.
 - **No Media Consumption Analytics:** We do not track, log, or store what you watch or listen to. Media metadata (track title, artist, album, duration, artwork) is queried strictly in real-time in memory to populate the local popup UI and toolbar badge.
 - **No Third-Party Telemetry:** Playkeys contains zero third-party analytics (no Google Analytics, Mixpanel, Sentry, etc.), zero advertising networks, zero cookies, and zero external trackers.

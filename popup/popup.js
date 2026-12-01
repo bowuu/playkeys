@@ -6,6 +6,13 @@
  */
 
 import { normalizeServerInput, saveCustomServer } from '../shared/servers.js';
+import {
+  DEFAULT_ACCENT_ID,
+  DEFAULT_CUSTOM_HEX,
+  VALID_ACCENT_IDS,
+  applyAccentToRoot,
+  normalizeHex
+} from '../shared/accents.js';
 
 const STAR_FULL_PATH =
   'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z';
@@ -16,8 +23,16 @@ document.addEventListener('DOMContentLoaded', () => {
   // DOM References
   const playerCard = document.getElementById('playerCard');
   const emptyState = document.getElementById('emptyState');
+  const headerConnectionControl = document.getElementById('headerConnectionControl');
   const connectionBadge = document.getElementById('connectionBadge');
-  const focusTabBtn = document.getElementById('focusTabBtn');
+  const connectionChevron = document.getElementById('connectionChevron');
+  const tabSwitcherPopover = document.getElementById('tabSwitcherPopover');
+  const popoutBtn = document.getElementById('popoutBtn');
+  const isPopoutWindow = new URLSearchParams(window.location.search).get('popout') === '1';
+  if (isPopoutWindow) {
+    document.body.classList.add('popout-window');
+    if (popoutBtn) popoutBtn.classList.add('hidden');
+  }
   const optionsBtn = document.getElementById('optionsBtn');
 
   // Detected Unconfigured Server Banner
@@ -27,12 +42,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Track Metadata
   const trackArtwork = document.getElementById('trackArtwork');
+  const trackArtworkGlow = document.getElementById('trackArtworkGlow');
   const artworkPlaceholder = document.getElementById('artworkPlaceholder');
   const trackTitle = document.getElementById('trackTitle');
   const trackArtist = document.getElementById('trackArtist');
   const trackAlbum = document.getElementById('trackAlbum');
-  const qualityLeft = document.getElementById('qualityLeft');
-  const qualityRight = document.getElementById('qualityRight');
+  const qualityPillRow = document.getElementById('qualityPillRow');
+  const qualityPill = document.getElementById('qualityPill');
 
   // Rating Controls
   const ratingSection = document.getElementById('ratingSection');
@@ -98,6 +114,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let activeTab = null;
   let currentState = null;
   let detectedTab = null;
+  let availablePlexTabs = [];
   let isUserScrubbing = false;
   let isUserAdjustingVolume = false;
   let volumeLockUntil = 0;
@@ -106,6 +123,11 @@ document.addEventListener('DOMContentLoaded', () => {
   let lastArtworkUrl = '';
   let ratingMode = 'half_stars';
   let progressBarStyle = 'flat';
+  let popupTheme = 'dark';
+  let accentColor = DEFAULT_ACCENT_ID;
+  let customAccentHex = DEFAULT_CUSTOM_HEX;
+  let popupBackground = 'aura';
+  const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
   let hoverRating = null;
   let activeViewTab = 'player';
   let currentQueue = null;
@@ -114,6 +136,12 @@ document.addEventListener('DOMContentLoaded', () => {
   let seekPercent = 0;
   let seekWrapperWidth = 0;
   let seekWrapperHeight = 22;
+  let showRemainingTime = false;
+  let playbackAnchorTime = 0;
+  let playbackAnchorPerf = 0;
+  let playbackDuration = 0;
+  let interpAnimId = null;
+  let lastInterpPaint = 0;
   let squiggleAmpFactor = 0;
   let squiggleTargetAmp = 0;
   let squiggleAnimId = null;
@@ -190,23 +218,19 @@ document.addEventListener('DOMContentLoaded', () => {
    * Render rating section visibility and controls
    */
   function renderRating(state) {
-    const hasQuality = Boolean(qualityLeft.textContent || qualityRight.textContent);
+    const hasQuality = Boolean(qualityPill && qualityPill.textContent);
     const canShowRating = ratingMode !== 'off' && Boolean(state && state.canRate);
 
-    if (!canShowRating && !hasQuality) {
-      ratingSection.classList.add('hidden');
-      playerCard.classList.add('compact-panel');
-      return;
-    }
-
-    ratingSection.classList.remove('hidden');
-    playerCard.classList.remove('compact-panel');
+    playerCard.classList.toggle('compact-panel', !canShowRating && !hasQuality);
 
     if (!canShowRating) {
+      ratingSection.classList.add('hidden');
       starRatingRow.classList.add('hidden');
       thumbsRatingRow.classList.add('hidden');
       return;
     }
+
+    ratingSection.classList.remove('hidden');
 
     const actualVal = Number.isFinite(state.userRating) ? state.userRating : 0;
     const displayVal = hoverRating !== null ? hoverRating : actualVal;
@@ -247,9 +271,78 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
+   * Render current time and total/remaining duration labels
+   */
+  function renderTimeLabels(curTime, dur) {
+    currentTimeEl.textContent = formatTime(curTime);
+    if (showRemainingTime && dur > 0) {
+      const remaining = Math.max(0, dur - curTime);
+      totalDurationEl.textContent = `-${formatTime(remaining)}`;
+    } else {
+      totalDurationEl.textContent = formatTime(dur);
+    }
+  }
+
+  function stopTimelineInterpolation() {
+    if (interpAnimId !== null) {
+      cancelAnimationFrame(interpAnimId);
+      interpAnimId = null;
+    }
+  }
+
+  function startTimelineInterpolation() {
+    if (interpAnimId !== null) return;
+    lastInterpPaint = 0;
+
+    const tick = (now) => {
+      if (!currentState || !currentState.isPlaying || playbackDuration <= 0 || isUserScrubbing) {
+        interpAnimId = null;
+        return;
+      }
+
+      if (now - lastInterpPaint >= 100) {
+        lastInterpPaint = now;
+        const elapsed = Math.max(0, (now - playbackAnchorPerf) / 1000);
+        const interpTime = Math.min(playbackDuration, playbackAnchorTime + elapsed);
+        renderTimeLabels(interpTime, playbackDuration);
+
+        seekPercent = (interpTime / playbackDuration) * 100;
+        seekBar.value = seekPercent;
+        updateSliderFill(seekBar, seekPercent);
+        if (progressBarStyle === 'squiggle') {
+          drawSquiggleSeek();
+        }
+      }
+
+      interpAnimId = requestAnimationFrame(tick);
+    };
+
+    interpAnimId = requestAnimationFrame(tick);
+  }
+
+  const toggleRemainingTime = () => {
+    showRemainingTime = !showRemainingTime;
+    const dur = currentState?.duration || 0;
+    const cur = isUserScrubbing
+      ? (seekPercent / 100) * dur
+      : currentState?.isPlaying && dur > 0
+        ? Math.min(dur, playbackAnchorTime + Math.max(0, (performance.now() - playbackAnchorPerf) / 1000))
+        : currentState?.currentTime || 0;
+    renderTimeLabels(cur, dur);
+  };
+
+  totalDurationEl.addEventListener('click', toggleRemainingTime);
+  totalDurationEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggleRemainingTime();
+    }
+  });
+
+  /**
    * Update visual slider background gradient
    */
-  function updateSliderFill(slider, percent, fillColor = '#e5a00d', emptyColor = '#262830') {
+  function updateSliderFill(slider, percent, fillColor = 'var(--accent)', emptyColor = 'var(--bg-hover)') {
     const p = Math.max(0, Math.min(100, percent));
     const dir = slider === volumeSlider ? 'to top' : 'to right';
     slider.style.background = `linear-gradient(${dir}, ${fillColor} 0%, ${fillColor} ${p}%, ${emptyColor} ${p}%, ${emptyColor} 100%)`;
@@ -373,13 +466,39 @@ document.addEventListener('DOMContentLoaded', () => {
     squiggleAnimId = requestAnimationFrame(stepFrame);
   }
 
+  function getResolvedTheme() {
+    return popupTheme === 'auto' ? (systemDarkQuery.matches ? 'dark' : 'light') : popupTheme;
+  }
+
   /**
-   * Toggle between Classic Flat and Wavy Squiggle progress bar modes
+   * Apply popup theme (auto, dark, light, black)
+   */
+  function applyPopupTheme(theme) {
+    popupTheme = ['auto', 'dark', 'light', 'black'].includes(theme) ? theme : 'dark';
+    const resolved = getResolvedTheme();
+    document.documentElement.dataset.theme = resolved;
+    applyAccentToRoot(accentColor, customAccentHex, resolved);
+  }
+
+  /**
+   * Apply popup background style (aura, gradient, solid)
+   */
+  function applyPopupBackground(background) {
+    popupBackground = ['aura', 'gradient', 'solid', 'spotlight'].includes(background) ? background : 'aura';
+    document.body.dataset.background = popupBackground;
+  }
+
+  /**
+   * Toggle between Classic Flat, Wavy Squiggle, Minimal, and Classic Dot progress bar modes
    */
   function applyProgressBarStyle(style) {
-    progressBarStyle = style === 'squiggle' ? 'squiggle' : 'flat';
+    progressBarStyle = ['flat', 'squiggle', 'minimal', 'dot'].includes(style) ? style : 'flat';
     const isSquiggle = progressBarStyle === 'squiggle';
+    const isMinimal = progressBarStyle === 'minimal';
+    const isDot = progressBarStyle === 'dot';
     seekBarWrapper.classList.toggle('squiggle-mode', isSquiggle);
+    seekBarWrapper.classList.toggle('minimal-mode', isMinimal);
+    seekBarWrapper.classList.toggle('dot-mode', isDot);
     seekSquiggleSvg.classList.toggle('hidden', !isSquiggle);
 
     if (isSquiggle) {
@@ -407,6 +526,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!nextUrl) {
       lastArtworkUrl = '';
       trackArtwork.removeAttribute('src');
+      if (trackArtworkGlow) trackArtworkGlow.removeAttribute('src');
       showArtworkPlaceholder();
       return;
     }
@@ -416,21 +536,67 @@ document.addEventListener('DOMContentLoaded', () => {
 
     trackArtwork.onload = () => {
       trackArtwork.classList.remove('hidden');
+      if (trackArtworkGlow) trackArtworkGlow.classList.remove('hidden');
       artworkPlaceholder.classList.add('hidden');
     };
     trackArtwork.onerror = () => {
       showArtworkPlaceholder();
     };
     trackArtwork.src = nextUrl;
+    if (trackArtworkGlow) trackArtworkGlow.src = nextUrl;
+  }
+
+  /**
+   * Measure and apply ping-pong bounce animation if a metadata line overflows
+   */
+  function updateMetaBounce(el) {
+    if (!el) return;
+    const inner = el.querySelector('.meta-scroll-inner');
+    if (!inner) return;
+    const text = el.dataset.metaText || '';
+
+    el.classList.remove('is-bouncing');
+    el.style.removeProperty('--bounce-distance');
+    el.style.removeProperty('--bounce-duration');
+
+    if (!text || el.clientWidth <= 0) return;
+    const overflow = Math.ceil(inner.scrollWidth - el.clientWidth);
+    if (overflow > 2) {
+      const durationSec = Math.max(6, Math.min(18, 4 + overflow / 28));
+      el.style.setProperty('--bounce-distance', `-${overflow}px`);
+      el.style.setProperty('--bounce-duration', `${durationSec.toFixed(2)}s`);
+      el.classList.add('is-bouncing');
+    }
+  }
+
+  function refreshAllMetaBounces() {
+    updateMetaBounce(trackTitle);
+    updateMetaBounce(trackArtist);
+    updateMetaBounce(trackAlbum);
   }
 
   /**
    * Render state into UI
    */
-  function renderState(tab, state, unconfigured) {
+  function renderState(tab, state, unconfigured, plexTabs = null) {
+    const prevTabId = activeTab?.id ?? null;
     activeTab = tab;
     currentState = state;
     detectedTab = unconfigured;
+    if (Array.isArray(plexTabs)) {
+      availablePlexTabs = plexTabs;
+    }
+
+    if (prevTabId !== null && (!tab || tab.id !== prevTabId)) {
+      currentQueue = null;
+      lastRenderedQueueKey = '';
+      lastRenderedItemsKey = '';
+      if (tab) {
+        loadQueue(false);
+      } else {
+        renderQueue(null);
+      }
+    }
 
     if (unconfigured && !tab) {
       unconfiguredBanner.classList.remove('hidden');
@@ -447,16 +613,17 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!tab) {
       playerCard.classList.add('hidden');
       emptyState.classList.remove('hidden');
-      focusTabBtn.classList.add('hidden');
 
       connectionBadge.className = 'connection-badge disconnected';
       connectionBadge.querySelector('.status-label').textContent = 'Offline';
+      if (connectionChevron) connectionChevron.classList.add('hidden');
+      if (tabSwitcherPopover) tabSwitcherPopover.classList.add('hidden');
+      connectionBadge.setAttribute('aria-expanded', 'false');
       return;
     }
 
     playerCard.classList.remove('hidden');
     emptyState.classList.add('hidden');
-    focusTabBtn.classList.remove('hidden');
 
     let hostDisplay = 'Plex Web';
     try {
@@ -466,8 +633,20 @@ document.addEventListener('DOMContentLoaded', () => {
       // fallback
     }
 
-    connectionBadge.className = 'connection-badge connected';
+    const canSwitchTabs = availablePlexTabs.length > 1;
+    connectionBadge.className = 'connection-badge connected is-switchable';
     connectionBadge.querySelector('.status-label').textContent = hostDisplay;
+    connectionBadge.title = canSwitchTabs
+      ? `${hostDisplay} — Click to switch Plex tab`
+      : `${hostDisplay} — Click to focus Plex tab`;
+    if (connectionChevron) {
+      connectionChevron.classList.toggle('hidden', !canSwitchTabs);
+    }
+    if (!canSwitchTabs && tabSwitcherPopover && !tabSwitcherPopover.classList.contains('hidden')) {
+      tabSwitcherPopover.classList.add('hidden');
+      connectionBadge.classList.remove('active');
+      connectionBadge.setAttribute('aria-expanded', 'false');
+    }
 
     /**
      * Update a metadata line and enable ping-pong bounce only when it overflows.
@@ -486,32 +665,40 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
 
-      el.classList.remove('is-bouncing');
-      el.style.removeProperty('--bounce-distance');
-      el.style.removeProperty('--bounce-duration');
       inner.textContent = nextText;
-
-      if (!nextText) return;
-      const overflow = Math.ceil(inner.scrollWidth - el.clientWidth);
-      if (overflow > 2) {
-        const durationSec = Math.max(6, Math.min(18, 4 + overflow / 28));
-        el.style.setProperty('--bounce-distance', `-${overflow}px`);
-        el.style.setProperty('--bounce-duration', `${durationSec.toFixed(2)}s`);
-        el.classList.add('is-bouncing');
-      }
+      updateMetaBounce(el);
     };
 
     if (!state) {
       setMetaLine(trackTitle, 'Plex Connected');
       setMetaLine(trackArtist, 'Waiting for media to play...');
       setMetaLine(trackAlbum, '');
-      qualityLeft.textContent = '';
-      qualityRight.textContent = '';
+      trackTitle.classList.remove('is-clickable');
+      trackArtist.classList.remove('is-clickable');
+      trackAlbum.classList.remove('is-clickable');
+      trackTitle.removeAttribute('role');
+      trackTitle.removeAttribute('tabindex');
+      trackArtist.removeAttribute('role');
+      trackArtist.removeAttribute('tabindex');
+      trackAlbum.removeAttribute('role');
+      trackAlbum.removeAttribute('tabindex');
+      trackTitle.title = 'Track Title';
+      trackArtist.title = 'Artist';
+      trackAlbum.title = 'Album';
+      if (qualityPill) qualityPill.textContent = '';
+      if (qualityPillRow) qualityPillRow.classList.add('hidden');
       updateArtwork('');
       renderRating(null);
+      renderTimeLabels(0, 0);
       seekPercent = 0;
       seekBar.value = 0;
       updateSliderFill(seekBar, 0);
+      btnShuffle.classList.remove('active');
+      btnShuffle.setAttribute('aria-pressed', 'false');
+      btnRepeat.classList.remove('active');
+      btnRepeat.setAttribute('aria-pressed', 'false');
+      repeatOneGlyph.classList.add('hidden');
+      stopTimelineInterpolation();
       setSquigglePlaying(false);
       drawSquiggleSeek();
       return;
@@ -521,19 +708,53 @@ document.addEventListener('DOMContentLoaded', () => {
     setMetaLine(trackArtist, state.artist || (state.isPlaying ? 'Now Playing' : 'Plex Player'));
     setMetaLine(trackAlbum, state.album || '');
 
-    let leftText = '';
-    let rightText = '';
+    const canNavArtist = Boolean(state.hasMedia && state.artist);
+    const canNavAlbum = Boolean(state.hasMedia && state.album);
+    trackTitle.classList.toggle('is-clickable', canNavAlbum);
+    trackArtist.classList.toggle('is-clickable', canNavArtist);
+    trackAlbum.classList.toggle('is-clickable', canNavAlbum);
+    if (canNavAlbum) {
+      trackTitle.setAttribute('role', 'button');
+      trackTitle.setAttribute('tabindex', '0');
+      trackTitle.title = `Go to album: ${state.album}`;
+    } else {
+      trackTitle.removeAttribute('role');
+      trackTitle.removeAttribute('tabindex');
+      trackTitle.title = 'Track Title';
+    }
+    if (canNavArtist) {
+      trackArtist.setAttribute('role', 'button');
+      trackArtist.setAttribute('tabindex', '0');
+      trackArtist.title = `Go to artist: ${state.artist}`;
+    } else {
+      trackArtist.removeAttribute('role');
+      trackArtist.removeAttribute('tabindex');
+      trackArtist.title = 'Artist';
+    }
+    if (canNavAlbum) {
+      trackAlbum.setAttribute('role', 'button');
+      trackAlbum.setAttribute('tabindex', '0');
+      trackAlbum.title = `Go to album: ${state.album}`;
+    } else {
+      trackAlbum.removeAttribute('role');
+      trackAlbum.removeAttribute('tabindex');
+      trackAlbum.title = 'Album';
+    }
+
+    const qualityParts = [];
     if (state.hasMedia) {
       if (state.videoCodec && state.audioCodec) {
-        leftText = state.videoCodec;
-        rightText = state.audioCodec;
+        qualityParts.push(state.videoCodec, state.audioCodec);
       } else {
-        if (state.audioCodec) leftText = state.audioCodec;
-        if (state.bitrate > 0) rightText = `${state.bitrate} kbps`;
+        if (state.audioCodec) qualityParts.push(state.audioCodec);
+        if (state.bitrate > 0) qualityParts.push(`${state.bitrate} kbps`);
       }
     }
-    qualityLeft.textContent = leftText;
-    qualityRight.textContent = rightText;
+    const qualityText = qualityParts.join(' \u2022 ');
+    if (qualityPill && qualityPillRow) {
+      qualityPill.textContent = qualityText;
+      qualityPillRow.classList.toggle('hidden', !qualityText);
+    }
 
     updateArtwork(state.artworkUrl);
     renderRating(state);
@@ -553,8 +774,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const isActivelyPlaying = Boolean(state.isPlaying && state.hasMedia && dur > 0);
 
     if (!isUserScrubbing) {
-      currentTimeEl.textContent = formatTime(curTime);
-      totalDurationEl.textContent = formatTime(dur);
+      playbackAnchorTime = curTime;
+      playbackAnchorPerf = performance.now();
+      playbackDuration = dur;
+
+      renderTimeLabels(curTime, dur);
 
       if (dur > 0) {
         seekPercent = (curTime / dur) * 100;
@@ -564,6 +788,12 @@ document.addEventListener('DOMContentLoaded', () => {
         seekPercent = 0;
         seekBar.value = 0;
         updateSliderFill(seekBar, 0);
+      }
+
+      if (isActivelyPlaying && !prefersReducedMotion.matches) {
+        startTimelineInterpolation();
+      } else {
+        stopTimelineInterpolation();
       }
     }
 
@@ -601,6 +831,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function showArtworkPlaceholder() {
     trackArtwork.classList.add('hidden');
+    if (trackArtworkGlow) trackArtworkGlow.classList.add('hidden');
     artworkPlaceholder.classList.remove('hidden');
   }
 
@@ -627,7 +858,7 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const response = await chrome.runtime.sendMessage({ type: 'GET_ACTIVE_PLEX_TAB' });
       if (response) {
-        renderState(response.tab, response.state, response.unconfiguredTab);
+        renderState(response.tab, response.state, response.unconfiguredTab, response.plexTabs);
       } else {
         renderState(null, null, null);
       }
@@ -719,7 +950,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (currentState && currentState.duration > 0) {
       const scrubSeconds = (seekPercent / 100) * currentState.duration;
-      currentTimeEl.textContent = formatTime(scrubSeconds);
+      renderTimeLabels(scrubSeconds, currentState.duration);
     }
   });
 
@@ -748,7 +979,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   btnPlayPause.addEventListener('click', async () => {
-    if (currentState) {
+    if (currentState && currentState.hasMedia) {
       currentState.isPlaying = !currentState.isPlaying;
       currentState.isPaused = !currentState.isPlaying;
       renderState(activeTab, currentState, detectedTab);
@@ -855,6 +1086,109 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  // Header Connection Tab-Switcher Popover
+  if (headerConnectionControl && connectionBadge && tabSwitcherPopover) {
+    const renderTabSwitcherList = () => {
+      tabSwitcherPopover.innerHTML = '';
+      availablePlexTabs.forEach((t) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `tab-switcher-item${activeTab && activeTab.id === t.id ? ' active' : ''}`;
+        btn.setAttribute('role', 'menuitemradio');
+        btn.setAttribute('aria-checked', String(Boolean(activeTab && activeTab.id === t.id)));
+
+        const dot = document.createElement('span');
+        dot.className = `tab-switcher-dot${t.isPlaying ? ' playing' : t.hasMedia ? ' paused' : ''}`;
+
+        const textWrap = document.createElement('span');
+        textWrap.className = 'tab-switcher-text';
+
+        let host = 'Plex Web';
+        try {
+          const u = new URL(t.url);
+          host = u.port ? `${u.hostname}:${u.port}` : u.hostname.replace('www.', '');
+        } catch {
+          // fallback
+        }
+
+        const primary = document.createElement('span');
+        primary.className = 'tab-switcher-primary';
+        primary.textContent = t.trackTitle || host;
+
+        const secondary = document.createElement('span');
+        secondary.className = 'tab-switcher-secondary';
+        secondary.textContent = t.trackTitle ? `${host}${t.artist ? ` • ${t.artist}` : ''}` : t.title;
+
+        textWrap.appendChild(primary);
+        textWrap.appendChild(secondary);
+        btn.appendChild(dot);
+        btn.appendChild(textWrap);
+
+        if (activeTab && activeTab.id === t.id) {
+          const check = document.createElement('span');
+          check.className = 'tab-switcher-check';
+          check.textContent = '✓';
+          btn.appendChild(check);
+        }
+
+        btn.addEventListener('click', async () => {
+          setTabSwitcherOpen(false);
+          if (activeTab && t.id === activeTab.id) {
+            chrome.runtime.sendMessage({ type: 'FOCUS_PLEX_TAB', tabId: t.id });
+            return;
+          }
+          await chrome.runtime.sendMessage({ type: 'SET_PINNED_PLEX_TAB', tabId: t.id });
+          refreshActiveTab();
+        });
+
+        tabSwitcherPopover.appendChild(btn);
+      });
+    };
+
+    const setTabSwitcherOpen = (open) => {
+      if (open && availablePlexTabs.length <= 1) return;
+      if (open) {
+        renderTabSwitcherList();
+        if (volumePopover && !volumePopover.classList.contains('hidden')) {
+          volumePopover.classList.add('hidden');
+          btnVolumeTrigger.classList.remove('active');
+          btnVolumeTrigger.setAttribute('aria-expanded', 'false');
+        }
+      }
+      tabSwitcherPopover.classList.toggle('hidden', !open);
+      connectionBadge.classList.toggle('active', open);
+      connectionBadge.setAttribute('aria-expanded', String(open));
+    };
+
+    connectionBadge.addEventListener('click', (e) => {
+      if (availablePlexTabs.length <= 1) {
+        if (activeTab && activeTab.id) {
+          chrome.runtime.sendMessage({ type: 'FOCUS_PLEX_TAB', tabId: activeTab.id });
+        }
+        return;
+      }
+      e.stopPropagation();
+      const isOpen = !tabSwitcherPopover.classList.contains('hidden');
+      setTabSwitcherOpen(!isOpen);
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!headerConnectionControl.contains(e.target)) {
+        setTabSwitcherOpen(false);
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !tabSwitcherPopover.classList.contains('hidden')) {
+        const wasFocusedInside = headerConnectionControl.contains(document.activeElement);
+        setTabSwitcherOpen(false);
+        if (wasFocusedInside) {
+          connectionBadge.focus();
+        }
+      }
+    });
+  }
+
   // Header Volume Popover toggle & outside-click dismiss
   if (btnVolumeTrigger && volumePopover && headerVolumeControl) {
     const setVolumePopoverOpen = (open) => {
@@ -887,11 +1221,58 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Top Bar Actions
-  focusTabBtn.addEventListener('click', () => {
-    if (activeTab && activeTab.id) {
-      chrome.runtime.sendMessage({ type: 'FOCUS_PLEX_TAB', tabId: activeTab.id });
-    }
-  });
+  const bindMetaNavigation = (el, action, getValue) => {
+    if (!el) return;
+    const trigger = async () => {
+      if (!el.classList.contains('is-clickable')) return;
+      const value = getValue();
+      if (!value) return;
+      await sendPlayerAction(action, value);
+      if (activeTab && activeTab.id) {
+        await chrome.runtime.sendMessage({
+          type: 'FOCUS_PLEX_TAB',
+          tabId: activeTab.id,
+          preserveWindowOrder: isPopoutWindow
+        });
+      }
+    };
+    el.addEventListener('click', trigger);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        trigger();
+      }
+    });
+  };
+
+  bindMetaNavigation(trackTitle, 'navigateAlbum', () => currentState?.album || '');
+  bindMetaNavigation(trackArtist, 'navigateArtist', () => currentState?.artist || '');
+  bindMetaNavigation(trackAlbum, 'navigateAlbum', () => currentState?.album || '');
+
+  if (popoutBtn) {
+    popoutBtn.addEventListener('click', async () => {
+      const popoutUrl = chrome.runtime.getURL('popup/popup.html?popout=1');
+      try {
+        const popups = await chrome.windows.getAll({ populate: true, windowTypes: ['popup'] });
+        const existing = popups.find((w) => w.tabs && w.tabs.some((t) => t.url === popoutUrl));
+        if (existing) {
+          await chrome.windows.update(existing.id, { focused: true });
+          window.close();
+          return;
+        }
+        const contentHeight = Math.ceil(document.body.getBoundingClientRect().height) || 520;
+        await chrome.windows.create({
+          url: popoutUrl,
+          type: 'popup',
+          width: 352,
+          height: Math.max(400, Math.min(680, contentHeight + 38))
+        });
+        window.close();
+      } catch (err) {
+        console.warn('[Playkeys Popup] Failed to open popout window:', err);
+      }
+    });
+  }
 
   optionsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
   openOptionsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
@@ -941,6 +1322,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (isQueue && activeTab) {
       loadQueue(false);
+    } else if (!isQueue) {
+      refreshAllMetaBounces();
     }
   }
 
@@ -1159,9 +1542,25 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Sync rating & progress bar preference changes immediately
+  // Sync customization preference changes immediately
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
+    if (changes.popupTheme) {
+      applyPopupTheme(changes.popupTheme.newValue);
+    }
+    if (changes.accentColor || changes.customAccentHex) {
+      if (changes.accentColor) {
+        const nextAccent = changes.accentColor.newValue;
+        accentColor = VALID_ACCENT_IDS.has(nextAccent) ? nextAccent : DEFAULT_ACCENT_ID;
+      }
+      if (changes.customAccentHex) {
+        customAccentHex = normalizeHex(changes.customAccentHex.newValue, DEFAULT_CUSTOM_HEX);
+      }
+      applyAccentToRoot(accentColor, customAccentHex, getResolvedTheme());
+    }
+    if (changes.popupBackground) {
+      applyPopupBackground(changes.popupBackground.newValue);
+    }
     if (changes.ratingMode) {
       ratingMode = changes.ratingMode.newValue || 'half_stars';
       renderRating(currentState);
@@ -1171,26 +1570,60 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  if (typeof ResizeObserver === 'function' && seekBarWrapper) {
-    const seekResizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const nextW = entry.contentRect.width;
-        const nextH = entry.contentRect.height;
-        if (nextW > 0 && (nextW !== seekWrapperWidth || nextH !== seekWrapperHeight)) {
-          seekWrapperWidth = nextW;
-          seekWrapperHeight = nextH;
-          drawSquiggleSeek();
+  systemDarkQuery.addEventListener('change', () => {
+    if (popupTheme === 'auto') {
+      applyPopupTheme('auto');
+    }
+  });
+
+  if (typeof ResizeObserver === 'function') {
+    if (seekBarWrapper) {
+      const seekResizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const nextW = entry.contentRect.width;
+          const nextH = entry.contentRect.height;
+          if (nextW > 0 && (nextW !== seekWrapperWidth || nextH !== seekWrapperHeight)) {
+            seekWrapperWidth = nextW;
+            seekWrapperHeight = nextH;
+            drawSquiggleSeek();
+          }
         }
-      }
-    });
-    seekResizeObserver.observe(seekBarWrapper);
+      });
+      seekResizeObserver.observe(seekBarWrapper);
+    }
+
+    const metaDetailsEl = document.querySelector('.meta-details');
+    if (metaDetailsEl) {
+      let lastMetaWidth = 0;
+      const metaResizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const nextW = Math.round(entry.contentRect.width);
+          if (nextW > 0 && nextW !== lastMetaWidth) {
+            lastMetaWidth = nextW;
+            refreshAllMetaBounces();
+          }
+        }
+      });
+      metaResizeObserver.observe(metaDetailsEl);
+    }
   }
 
   // Initialization
   initStarSlots();
   chrome.storage.sync
-    .get({ ratingMode: 'half_stars', progressBarStyle: 'flat' })
+    .get({
+      popupTheme: 'dark',
+      accentColor: DEFAULT_ACCENT_ID,
+      customAccentHex: DEFAULT_CUSTOM_HEX,
+      popupBackground: 'aura',
+      ratingMode: 'half_stars',
+      progressBarStyle: 'flat'
+    })
     .then((data) => {
+      accentColor = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
+      customAccentHex = normalizeHex(data.customAccentHex, DEFAULT_CUSTOM_HEX);
+      applyPopupTheme(data.popupTheme);
+      applyPopupBackground(data.popupBackground);
       ratingMode = data.ratingMode || 'half_stars';
       renderRating(currentState);
       applyProgressBarStyle(data.progressBarStyle);

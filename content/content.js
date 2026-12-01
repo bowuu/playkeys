@@ -856,6 +856,16 @@
       return { success: false, error: 'Could not select queue item' };
     },
 
+    async navigateArtist(text) {
+      const handled = await dispatchToBridge('navigateArtist', text);
+      return { success: Boolean(handled) };
+    },
+
+    async navigateAlbum(text) {
+      const handled = await dispatchToBridge('navigateAlbum', text);
+      return { success: Boolean(handled) };
+    },
+
     getState() {
       return getPlayerState();
     }
@@ -909,7 +919,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'aria-label', 'aria-checked', 'src', 'data-testid']
+      attributeFilter: ['class', 'aria-label', 'aria-checked', 'aria-valuenow', 'src', 'data-testid']
     });
 
     if (heartbeatTimer) clearInterval(heartbeatTimer);

@@ -23,16 +23,15 @@
   window.__PLAYKEYS_MAIN_BRIDGE_INITIALIZED__ = true;
   window.__PLAYKEYS_MAIN_BRIDGE_VERSION__ = BRIDGE_VERSION;
 
-  // Preserve captured MediaSession handlers & Play Queue store across extension reloads
+  // Preserve captured MediaSession handlers across extension reloads; keep queue/token state closure-scoped
   const plexHandlers = (window.__PLAYKEYS_MEDIA_HANDLERS__ =
     window.__PLAYKEYS_MEDIA_HANDLERS__ || new Map());
-  const queueStore = (window.__PLAYKEYS_QUEUE_STORE__ =
-    window.__PLAYKEYS_QUEUE_STORE__ || {
-      queue: null,
-      lastQueueUrl: '',
-      serverOrigin: '',
-      token: ''
-    });
+  const queueStore = {
+    queue: null,
+    lastQueueUrl: '',
+    serverOrigin: '',
+    token: ''
+  };
   let lastReportedMeta = null;
   let queueRefreshTimer = null;
 
@@ -181,8 +180,12 @@
   function invokeHandler(actionName, extraDetails = {}) {
     const handler = plexHandlers.get(actionName);
     if (typeof handler !== 'function') return false;
-    handler({ action: actionName, ...extraDetails });
-    return true;
+    try {
+      handler({ action: actionName, ...extraDetails });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1378,6 +1381,82 @@
     return wasClosed ? withHiddenPlayQueueOverlay(executeSelection) : executeSelection();
   }
 
+  function navigateToMediaEntity(kind, hintText) {
+    const targetText = typeof hintText === 'string' ? hintText.trim().toLowerCase() : '';
+    const specificSelectors =
+      kind === 'artist'
+        ? [
+            'a[class*="ArtistLink"]',
+            '[data-testid="metadataSubtitle"] a',
+            '[data-testid="subtitle"] a',
+            '[class*="Metadata-subtitle"] a',
+            '[class*="ItemSubtitle"] a'
+          ]
+        : [
+            '[data-testid="itemGrandparentTitle"] a',
+            '[data-testid="grandparentTitle"] a',
+            'a[class*="grandparentTitle"]',
+            'a[class*="ItemGrandparentTitle"]',
+            'a[class*="AlbumLink"]'
+          ];
+
+    for (const sel of specificSelectors) {
+      const el = document.querySelector(sel);
+      if (el && el.textContent && el.textContent.trim()) {
+        el.click();
+        return true;
+      }
+    }
+
+    if (targetText) {
+      const barLinks = document.querySelectorAll(
+        '[class*="AudioVideoPlayerControls"] a, [class*="PlayerControls"] a, [class*="ControlsContainer"] a, [class*="MiniPlayer"] a'
+      );
+      for (const link of barLinks) {
+        if ((link.textContent || '').trim().toLowerCase() === targetText) {
+          link.click();
+          return true;
+        }
+      }
+    }
+
+    try {
+      const ctx = getPlexReduxContext();
+      const state = ctx?.store?.getState?.();
+      const pq = state?.ui?.audioVideoPlayer?.playQueue;
+      const pqEntities = state?.entities?.playQueueItems || {};
+      const metaEntities = state?.entities?.metadataItems || {};
+      const selectedId = pq?.playQueueSelectedItemID || queueStore.queue?.selectedItemID;
+      let activeMeta = null;
+
+      for (const rec of Object.values(pqEntities)) {
+        if (rec && Number(rec.playQueueItemID) === Number(selectedId) && rec.metadataItem) {
+          activeMeta = metaEntities[rec.metadataItem] || null;
+          break;
+        }
+      }
+
+      if (activeMeta) {
+        const key =
+          kind === 'artist'
+            ? activeMeta.grandparentKey ||
+              (activeMeta.grandparentRatingKey ? `/library/metadata/${activeMeta.grandparentRatingKey}` : '')
+            : activeMeta.parentKey ||
+              (activeMeta.parentRatingKey ? `/library/metadata/${activeMeta.parentRatingKey}` : '');
+        const serverMatch = /#!\/server\/([^/]+)/.exec(window.location.hash || '');
+        const serverId = serverMatch ? serverMatch[1] : '';
+        if (key && serverId) {
+          window.location.hash = `#!/server/${serverId}/details?key=${encodeURIComponent(key)}`;
+          return true;
+        }
+      }
+    } catch {
+      // ignore Redux fallback errors
+    }
+
+    return false;
+  }
+
   /**
    * Listen for action dispatches from the isolated content script
    */
@@ -1474,6 +1553,16 @@
           result = queueStore.queue;
           break;
         }
+
+        case 'navigateArtist': {
+          handled = navigateToMediaEntity('artist', value);
+          break;
+        }
+
+        case 'navigateAlbum': {
+          handled = navigateToMediaEntity('album', value);
+          break;
+        }
       }
     } catch (err) {
       console.warn('[Playkeys Bridge] Action execution notice:', action, err);
@@ -1497,6 +1586,10 @@
   window.__PLAYKEYS_MAIN_BRIDGE_CLEANUP__ = () => {
     clearInterval(metaTimerId);
     clearTimeout(queueRefreshTimer);
+    queueStore.queue = null;
+    queueStore.lastQueueUrl = '';
+    queueStore.serverOrigin = '';
+    queueStore.token = '';
     window.removeEventListener('message', onMessage);
   };
 

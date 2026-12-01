@@ -9,6 +9,7 @@ import { isOfficialPlexUrl, matchesOriginPattern } from '../shared/servers.js';
 // In-memory cache hydrated from chrome.storage.session on service worker wake-up
 const tabStates = new Map();
 let lastActivePlexTabId = null;
+let pinnedPlexTabId = null;
 let sessionLoaded = false;
 let sessionLoadPromise = null;
 
@@ -22,9 +23,9 @@ let dynamicScriptsQueue = Promise.resolve();
 
 // Badge appearance definitions
 const BADGE_COLORS = {
-  PLAY_BG: '#E5A00D',      // Plex Amber Gold
-  PLAY_TEXT: '#000000',    // Solid Black for play
-  PAUSE_BG: '#E53935',     // Vibrant Red for pause distinction
+  PLAY_BG: '#E04F26',      // Playkeys Crimson Orange
+  PLAY_TEXT: '#FFFFFF',    // Crisp White for play
+  PAUSE_BG: '#475569',     // Cool Slate for pause distinction
   PAUSE_TEXT: '#FFFFFF'    // Crisp White for pause bars
 };
 
@@ -40,7 +41,8 @@ async function ensureSessionLoaded() {
       if (chrome.storage.session) {
         const data = await chrome.storage.session.get({
           sessionTabStates: {},
-          lastActivePlexTabId: null
+          lastActivePlexTabId: null,
+          pinnedPlexTabId: null
         });
         for (const [idStr, state] of Object.entries(data.sessionTabStates || {})) {
           const id = Number(idStr);
@@ -50,6 +52,9 @@ async function ensureSessionLoaded() {
         }
         if (Number.isInteger(data.lastActivePlexTabId)) {
           lastActivePlexTabId = data.lastActivePlexTabId;
+        }
+        if (Number.isInteger(data.pinnedPlexTabId)) {
+          pinnedPlexTabId = data.pinnedPlexTabId;
         }
       }
     } catch (err) {
@@ -75,7 +80,8 @@ async function persistSessionState() {
     }
     await chrome.storage.session.set({
       sessionTabStates: serialized,
-      lastActivePlexTabId
+      lastActivePlexTabId,
+      pinnedPlexTabId
     });
   } catch (err) {
     console.warn('[Playkeys Background] Session persist error:', err);
@@ -218,6 +224,13 @@ async function getValidPlexTab(tabId) {
 async function findBestCachedPlexTab() {
   await ensureSessionLoaded();
 
+  if (pinnedPlexTabId) {
+    const pinnedTab = await getValidPlexTab(pinnedPlexTabId);
+    if (pinnedTab) return pinnedTab;
+    pinnedPlexTabId = null;
+    await persistSessionState();
+  }
+
   const orderedIds = Array.from(tabStates.keys());
   if (lastActivePlexTabId && tabStates.has(lastActivePlexTabId)) {
     orderedIds.sort((a, b) => (a === lastActivePlexTabId ? -1 : b === lastActivePlexTabId ? 1 : 0));
@@ -248,6 +261,30 @@ async function findBestCachedPlexTab() {
   }
 
   return null;
+}
+
+/**
+ * List all open configured Plex tabs with their cached playback summary
+ */
+async function listOpenPlexTabs() {
+  await ensureSessionLoaded();
+  const tabs = await chrome.tabs.query({});
+  const result = [];
+  for (const tab of tabs) {
+    if (tab.id && !tab.discarded && (await isConfiguredPlexUrl(tab.url))) {
+      const state = tabStates.get(tab.id) || null;
+      result.push({
+        id: tab.id,
+        title: tab.title || 'Plex Web',
+        url: tab.url,
+        isPlaying: Boolean(state?.isPlaying),
+        hasMedia: Boolean(state?.hasMedia),
+        trackTitle: state?.title || '',
+        artist: state?.artist || ''
+      });
+    }
+  }
+  return result;
 }
 
 /**
@@ -360,12 +397,20 @@ async function discoverBestPlexTab() {
 /**
  * Focus the window and tab containing Plex
  */
-async function focusTab(tabId) {
+async function focusTab(tabId, { preserveWindowOrder = false } = {}) {
   try {
     const tab = await chrome.tabs.get(tabId);
     if (!tab) return false;
 
     await chrome.tabs.update(tabId, { active: true });
+    if (preserveWindowOrder) {
+      const win = await chrome.windows.get(tab.windowId);
+      if (win && win.state === 'minimized') {
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+      return true;
+    }
+
     await chrome.windows.update(tab.windowId, { focused: true });
     return true;
   } catch (err) {
@@ -470,6 +515,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (lastActivePlexTabId === tabId) {
             lastActivePlexTabId = null;
           }
+          if (pinnedPlexTabId === tabId) {
+            pinnedPlexTabId = null;
+          }
           await persistSessionState();
           await refreshGlobalBadge();
         }
@@ -494,6 +542,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({
             tab: null,
             state: null,
+            plexTabs: [],
             unconfiguredTab: unconfiguredPlexTab
               ? { id: unconfiguredPlexTab.id, url: unconfiguredPlexTab.url }
               : null
@@ -514,7 +563,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
         }
 
-        sendResponse({ tab: { id: tab.id, title: tab.title, url: tab.url }, state });
+        const plexTabs = await listOpenPlexTabs();
+        sendResponse({
+          tab: { id: tab.id, title: tab.title, url: tab.url },
+          state,
+          plexTabs
+        });
+      })();
+      return true;
+    }
+
+    case 'SET_PINNED_PLEX_TAB': {
+      (async () => {
+        await ensureSessionLoaded();
+        const nextId = Number.isInteger(message.tabId) ? message.tabId : null;
+        if (nextId !== null) {
+          const valid = await getValidPlexTab(nextId);
+          if (!valid) {
+            sendResponse({ success: false, error: 'Tab not found' });
+            return;
+          }
+          pinnedPlexTabId = nextId;
+          lastActivePlexTabId = nextId;
+        } else {
+          pinnedPlexTabId = null;
+        }
+        await persistSessionState();
+        await refreshGlobalBadge();
+        sendResponse({ success: true, pinnedTabId: pinnedPlexTabId });
       })();
       return true;
     }
@@ -531,7 +607,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       (async () => {
         const targetTabId = message.tabId || (await discoverBestPlexTab())?.id;
         if (targetTabId) {
-          const ok = await focusTab(targetTabId);
+          const ok = await focusTab(targetTabId, {
+            preserveWindowOrder: Boolean(message.preserveWindowOrder)
+          });
           sendResponse({ success: ok });
         } else {
           sendResponse({ success: false, error: 'No tab found' });
@@ -608,10 +686,13 @@ function updateDynamicContentScripts() {
  */
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ensureSessionLoaded();
-  if (tabStates.has(tabId) || lastActivePlexTabId === tabId) {
+  if (tabStates.has(tabId) || lastActivePlexTabId === tabId || pinnedPlexTabId === tabId) {
     tabStates.delete(tabId);
     if (lastActivePlexTabId === tabId) {
       lastActivePlexTabId = null;
+    }
+    if (pinnedPlexTabId === tabId) {
+      pinnedPlexTabId = null;
     }
     await persistSessionState();
     await refreshGlobalBadge();
@@ -628,10 +709,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
   if (changeInfo.url) {
     const isPlex = await isConfiguredPlexUrl(changeInfo.url);
-    if (!isPlex && tabStates.has(tabId)) {
+    if (!isPlex && (tabStates.has(tabId) || lastActivePlexTabId === tabId || pinnedPlexTabId === tabId)) {
       tabStates.delete(tabId);
       if (lastActivePlexTabId === tabId) {
         lastActivePlexTabId = null;
+      }
+      if (pinnedPlexTabId === tabId) {
+        pinnedPlexTabId = null;
       }
       await persistSessionState();
       await refreshGlobalBadge();
