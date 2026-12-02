@@ -1,12 +1,12 @@
 # Playkeys for Plex Web
 
 <p align="center">
-  <img src="docs/images/playkeys-banner.png" alt="Playkeys — Global Media Keys for Plex Web" width="360" />
+  <img src="docs/images/playkeys-banner-1000x440.png" alt="Playkeys — Global Media Keys for Plex Web" width="680" />
 </p>
 
 <p align="center">
   <a href="https://chromewebstore.google.com/detail/playkeys-for-plex-web/pmkoebhamaccefjlpmjgnfckibhmfdpa">
-    <img src="docs/images/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="300" />
+    <img src="docs/images/chrome-web-store-badge.png" alt="Available in the Chrome Web Store" width="260" />
   </a>
 </p>
 
@@ -22,7 +22,7 @@ A Chrome extension that adds global media keys, playback status badges, and a po
 
 ## Screenshots
 
-![Playkeys Player and Play Queue](docs/images/cws-02-player-and-queue.png)
+![Playkeys Player and Play Queue](docs/images/cws-player-and-queue-1280x800.png)
 
 ## Keyboard Shortcuts
 
