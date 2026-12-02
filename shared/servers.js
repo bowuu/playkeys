@@ -5,11 +5,11 @@
  */
 
 /**
- * Check whether a URL points to the official Plex Web app.
+ * Check whether a URL points to the built-in Plex Web app (app.plex.tv).
  * @param {string} url
  * @returns {boolean}
  */
-export function isOfficialPlexUrl(url) {
+export function isDefaultPlexUrl(url) {
   return typeof url === 'string' && /^https:\/\/app\.plex\.tv(\/|$)/i.test(url);
 }
 

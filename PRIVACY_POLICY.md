@@ -1,6 +1,6 @@
 # Privacy Policy for Playkeys for Plex Web
 
-**Last Updated:** October 16, 2026
+**Last Updated:** December 1, 2026
 
 Playkeys for Plex Web ("the Extension") is an open-source Manifest V3 browser extension designed to provide global keyboard shortcuts, playback indicators, and media flyout controls specifically for Plex Web (`app.plex.tv`) and user-authorized custom Plex Media Servers.
 
@@ -31,7 +31,7 @@ Playkeys requests only the absolute minimum permissions necessary to fulfill its
 | `storage` | Local (`chrome.storage.sync`) | Persists your configured custom server origins and UI preferences across your synchronized browser sessions. No personal data is stored. |
 | `tabs` | Local | Identifies open tabs running Plex Web to forward media commands and support one-click window focusing from the popup flyout. |
 | `scripting` | Dynamic Injection | Dynamically registers content scripts on custom Plex Media Server origins that you explicitly authorize at runtime. |
-| `host_permissions` (`https://app.plex.tv/*`) | Scoped | Grants access only to the official Plex Web client to read media status and simulate playback actions. |
+| `host_permissions` (`https://app.plex.tv/*`) | Scoped | Grants access only to Plex Web (`app.plex.tv`) to read media status and simulate playback actions. |
 | `optional_host_permissions` (`*://*/*`) | Dynamic / On-Demand | Allows you to selectively grant origin access to your self-hosted Plex server (e.g., `http://192.168.1.100:32400/*` or `http://localhost:32400/*`) via Chrome's native `chrome.permissions.request` prompt without blanket permissions. |
 
 ---

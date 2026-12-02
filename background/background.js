@@ -4,7 +4,7 @@
  * command routing, toolbar squircle badges, and tab focusing.
  */
 
-import { isOfficialPlexUrl, matchesOriginPattern } from '../shared/servers.js';
+import { isDefaultPlexUrl, matchesOriginPattern } from '../shared/servers.js';
 
 // In-memory cache hydrated from chrome.storage.session on service worker wake-up
 const tabStates = new Map();
@@ -141,11 +141,11 @@ async function getGrantedCustomOrigins() {
 }
 
 /**
- * Determine if a URL is an authorized Plex Web URL (official or granted custom origin)
+ * Determine if a URL is an authorized Plex Web URL (built-in app.plex.tv or granted custom origin)
  */
 async function isConfiguredPlexUrl(url) {
   if (!url || !/^https?:\/\//i.test(url)) return false;
-  if (isOfficialPlexUrl(url)) return true;
+  if (isDefaultPlexUrl(url)) return true;
 
   const customOrigins = await getGrantedCustomOrigins();
   return customOrigins.some((origin) => matchesOriginPattern(url, origin));
@@ -613,6 +613,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ success: ok });
         } else {
           sendResponse({ success: false, error: 'No tab found' });
+        }
+      })();
+      return true;
+    }
+
+    case 'OPEN_POPOUT_WINDOW': {
+      (async () => {
+        const popoutUrl = chrome.runtime.getURL('popup/popup.html?popout=1');
+        try {
+          const popups = await chrome.windows.getAll({ populate: true, windowTypes: ['popup'] });
+          const existing = popups.find((w) => w.tabs && w.tabs.some((t) => t.url === popoutUrl));
+          if (existing) {
+            await chrome.windows.update(existing.id, { focused: true });
+            sendResponse({ success: true, reused: true });
+            return;
+          }
+          const requestedHeight = Number(message.height) || 558;
+          const created = await chrome.windows.create({
+            url: popoutUrl,
+            type: 'popup',
+            width: 352,
+            height: Math.max(400, Math.min(680, requestedHeight))
+          });
+          if (created?.id) {
+            setTimeout(() => {
+              chrome.windows.update(created.id, { focused: true }).catch(() => {});
+            }, 200);
+          }
+          sendResponse({ success: true, windowId: created?.id || null });
+        } catch (err) {
+          console.warn('[Playkeys Background] Failed to open popout window:', err);
+          sendResponse({ success: false, error: err.message });
         }
       })();
       return true;
