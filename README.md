@@ -10,14 +10,15 @@
   </a>
 </p>
 
-A Chrome extension that adds global media keys, playback status badges, and a popup controller for Plex Web (`app.plex.tv`) and self-hosted Plex servers.
+A Chrome extension that adds global media keys, dynamic playback status icons, and a customizable popup controller for Plex Web (`app.plex.tv`) and self-hosted Plex servers.
 
 ## Features
 
-- **Global media shortcuts:** Control playback with hardware media keys (`Play/Pause`, `Next`, `Previous`, `Stop`) or custom shortcuts from anywhere in your OS.
-- **Playback badge:** Extension icon displays current status (playing or paused) at a glance.
-- **Popup player:** Track info, album art, progress bar with scrubbing, volume slider, track ratings (5-star half/whole or thumbs up/down), Play Queue tab with track selection, and playback controls.
-- **Custom server support:** Connect local or self-hosted Plex Media Server instances on demand.
+- **Global media shortcuts:** Control playback with hardware media keys (`Play/Pause`, `Next`, `Previous`, `Stop`) or assign optional volume, mute, and ±15s seek shortcuts from anywhere in your OS.
+- **Dynamic toolbar state icon:** Extension keycap icon switches cleanly between idle, playing (centered ember play keycap), and paused (slate-bordered pause keycap) states—with options in Settings to use the classic corner squircle badge or a static icon.
+- **Popup & popout player:** Track info with clickable title/artist/album navigation, album art, codec/bitrate pill, progress bar (wavy squiggle, flat, dot, or minimal) with scrubbing and remaining-time toggle, volume control, track ratings (5-star half/whole or thumbs up/down), Play Queue tab with live filter and jump-to-current, and split-pill tab focusing/switching.
+- **Customizable appearance & WASD popup shortcuts:** Dark, Light, Black (OLED), and Auto themes; Album Aura, Spotlight, Gradient, and Solid backgrounds; preset or custom hex accent colors; and rebindable WASD-centered popup hotkeys.
+- **Custom server support:** Connect local or self-hosted Plex Media Server instances on demand with port-aware matching, enable/disable toggles, and default launch server selection.
 - **Lightweight & private:** Manifest V3, no external dependencies or build steps, and zero telemetry.
 
 ## Screenshots
@@ -26,17 +27,35 @@ A Chrome extension that adds global media keys, playback status badges, and a po
 
 ## Keyboard Shortcuts
 
+### Global / Browser Shortcuts
+
 | Action | Default Shortcut | Scope | Description |
 | :--- | :--- | :--- | :--- |
 | **Play / Pause** | `MediaPlayPause` | Global | Toggle playback in active Plex tab |
 | **Next Track** | `MediaNextTrack` | Global | Skip to next track or episode |
 | **Previous Track** | `MediaPrevTrack` | Global | Return to previous track or restart current |
-| **Stop** | `MediaStop` | Global | Stop playback and clear badge |
+| **Stop** | `MediaStop` | Global | Stop playback and reset toolbar icon |
 | **Volume Up** | *Unassigned* | In Chrome / Global | Increase volume by 5% |
 | **Volume Down** | *Unassigned* | In Chrome / Global | Decrease volume by 5% |
 | **Toggle Mute** | *Unassigned* | In Chrome / Global | Mute / unmute audio |
+| **Seek Forward 15s** | *Unassigned* | In Chrome / Global | Jump forward 15 seconds |
+| **Seek Back 15s** | *Unassigned* | In Chrome / Global | Jump back 15 seconds |
 
-Shortcuts (including optional volume keys, due to Chrome's 4-default-shortcut limit) can be customized at `chrome://extensions/shortcuts`.
+Global shortcuts (including optional keys, due to Chrome's 4-default-shortcut limit) can be customized at `chrome://extensions/shortcuts`.
+
+### Popup Shortcuts (When Focused)
+
+When the popup or popout mini-player is open and focused, you can control playback with WASD-centered keys (customizable in **Settings → Shortcuts**):
+
+| Action | Default Key | Description |
+| :--- | :--- | :--- |
+| **Play / Pause** | `Space` | Toggle playback |
+| **Volume Up / Down** | `W` / `S` | Adjust volume by ±5% |
+| **Previous / Next Track** | `A` / `D` | Skip to previous or next item |
+| **Seek Back / Forward** | `Q` / `E` | Jump backward or forward 10 seconds |
+| **Toggle Repeat / Shuffle** | `R` / `F` | Cycle repeat mode or toggle shuffle |
+| **Toggle Mute** | `M` | Mute / unmute audio |
+| **Quick Star Rating** | `1` – `5` | Rate active track 1–5 stars (press again to clear) |
 
 ## Installation
 
@@ -61,8 +80,9 @@ By default, Playkeys requests permissions only for `https://app.plex.tv/*`.
 
 To connect a local or self-hosted server:
 1. Open the Playkeys popup and click the settings icon (or right-click the extension icon and select **Options**).
-2. Enter your server address (e.g. `http://localhost:32400` or `http://192.168.1.100:32400/web`).
-3. Click **Request Permission & Add** and approve Chrome's origin prompt.
+2. Enter your server address including port if applicable (e.g. `http://localhost:32400` or `http://192.168.1.100:32400/web`).
+3. Click **Request Permission & Add** and approve Chrome's origin prompt (Playkeys matches against the configured port so other web apps on the same IP remain unaffected).
+4. Optionally click **Set Default** on any authorized server to make it the primary target of the popup's launch button (and use the split dropdown arrow to open any enabled server directly), or uncheck a server's checkbox to temporarily disable it without revoking permissions (`app.plex.tv` can also be disabled once a custom server is set as default).
 
 ## Privacy
 

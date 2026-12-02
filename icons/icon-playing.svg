@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="keycapBody" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#242834" />
+      <stop offset="100%" stop-color="#12141a" />
+    </linearGradient>
+    <linearGradient id="accentPlay" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f2643d" />
+      <stop offset="100%" stop-color="#c83e18" />
+    </linearGradient>
+    <filter id="accentGlow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="1" stdDeviation="2" flood-color="#e04f26" flood-opacity="0.35" />
+    </filter>
+  </defs>
+
+  <!-- Full-Bleed Keycap Silhouette (Matching Original Idle Icon) -->
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#keycapBody)" stroke="#e04f26" stroke-width="6" />
+
+  <!-- Centered Rounded Accent Play Triangle (No Right Bar) -->
+  <polygon points="43,31 93,64 43,97" fill="url(#accentPlay)" stroke="url(#accentPlay)" stroke-width="7" stroke-linejoin="round" filter="url(#accentGlow)" />
+</svg>

@@ -21,7 +21,7 @@
   let mutationDebounceTimer = null;
   let domObserver = null;
 
-  const MEDIA_EVENTS = ['play', 'pause', 'timeupdate', 'volumechange', 'ended', 'loadedmetadata', 'seeked'];
+  const MEDIA_EVENTS = ['play', 'pause', 'volumechange', 'ended', 'loadedmetadata', 'seeked'];
 
   /**
    * Check whether the extension runtime context is still valid
@@ -34,6 +34,7 @@
    * Tear down timers, observers, and media listeners if extension reloads/unloads
    */
   function teardown() {
+    window.__PLAYKEYS_CONTENT_INITIALIZED__ = false;
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
@@ -47,6 +48,14 @@
       domObserver = null;
     }
     window.removeEventListener('message', onBridgeMessage);
+    window.removeEventListener('pagehide', onPageHide);
+    if (isExtensionContextValid() && chrome.runtime?.onMessage) {
+      try {
+        chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+      } catch {
+        // Ignore
+      }
+    }
     detachMediaListeners();
   }
 
@@ -143,8 +152,11 @@
     const list = Array.from(document.querySelectorAll('video, audio'));
     if (!list.length) return null;
 
-    // 1. Actively playing
-    const playing = list.find((m) => !m.paused && m.currentTime > 0);
+    // 1. Actively playing (prefer unmuted media over muted background previews)
+    const playingUnmuted = list.find((m) => !m.paused && !m.ended && !m.muted && m.currentTime > 0);
+    if (playingUnmuted) return playingUnmuted;
+
+    const playing = list.find((m) => !m.paused && !m.ended && m.currentTime > 0);
     if (playing) return playing;
 
     // 2. Ready media with duration
@@ -183,13 +195,15 @@
         'button[data-testid="playButton"]',
         'button[data-testid="resumeButton"]',
         'button[data-testid="playerPlayButton"]',
-        'button[aria-label*="Play" i]',
-        'button[aria-label*="Resume" i]'
+        '[class*="PlayerControls-"] button[aria-label*="Play" i]:not([aria-label*="Queue" i])',
+        'button[aria-label="Play" i]',
+        'button[aria-label="Resume" i]'
       ],
       pause: [
         'button[data-testid="pauseButton"]',
         'button[data-testid="playerPauseButton"]',
-        'button[aria-label*="Pause" i]'
+        '[class*="PlayerControls-"] button[aria-label*="Pause" i]',
+        'button[aria-label="Pause" i]'
       ],
       next: [
         'button[data-testid="nextButton"]',
@@ -397,13 +411,15 @@
 
     let isPlaying = false;
     let isPaused = true;
+    let isEnded = false;
     let currentTime = 0;
     let duration = 0;
     let volume = 1;
     let isMuted = false;
 
     if (media) {
-      isPlaying = !media.paused && !media.ended && (media.readyState > 1 || media.currentTime > 0);
+      isEnded = Boolean(media.ended);
+      isPlaying = !media.paused && !isEnded && (media.readyState > 1 || media.currentTime > 0);
       isPaused = media.paused;
       currentTime = media.currentTime || 0;
       duration = isFinite(media.duration) ? media.duration : 0;
@@ -463,6 +479,7 @@
       hasMedia,
       isPlaying,
       isPaused,
+      isEnded,
       currentTime,
       duration,
       volume,
@@ -471,7 +488,7 @@
       repeatMode,
       canRate,
       userRating,
-      title: meta.title || (isPlaying ? 'Plex Playback' : 'Idle'),
+      title: meta.title || (isPlaying ? 'Plex Playback' : hasMedia ? 'Plex Media' : 'Idle'),
       artist: meta.artist || '',
       album: meta.album || '',
       artworkUrl: meta.artworkUrl || '',
@@ -500,6 +517,7 @@
       lastBroadcastState.hasMedia === state.hasMedia &&
       lastBroadcastState.isPlaying === state.isPlaying &&
       lastBroadcastState.isPaused === state.isPaused &&
+      lastBroadcastState.isEnded === state.isEnded &&
       lastBroadcastState.title === state.title &&
       lastBroadcastState.artist === state.artist &&
       lastBroadcastState.album === state.album &&
@@ -512,7 +530,7 @@
       lastBroadcastState.canRate === state.canRate &&
       lastBroadcastState.userRating === state.userRating &&
       lastBroadcastState.duration === state.duration &&
-      Math.abs(lastBroadcastState.currentTime - state.currentTime) < 0.9 &&
+      Math.abs(lastBroadcastState.currentTime - state.currentTime) < 4.5 &&
       lastBroadcastState.isMuted === state.isMuted &&
       lastBroadcastState.volume === state.volume
     ) {
@@ -573,85 +591,91 @@
   }
 
   /**
+   * Read current volume (0..1) from active media element or Plex DOM volume slider
+   */
+  function getCurrentVolumeLevel() {
+    const media = findActiveMediaElement();
+    if (media) return media.volume;
+    const slider = document.querySelector(
+      '[class*="PlayerControls-volumeSlider-"] [role="slider"], [class*="VolumeSlider-slider-"] [role="slider"]'
+    );
+    if (slider) {
+      const val = parseFloat(slider.getAttribute('aria-valuenow'));
+      if (Number.isFinite(val)) return Math.max(0, Math.min(1, val / 100));
+    }
+    return null;
+  }
+
+  /**
+   * Execute an explicit play or pause transition with verification & fallbacks
+   */
+  async function runPlayOrPause(shouldPlay) {
+    const mediaBefore = findActiveMediaElement();
+    const bridgeAction = shouldPlay ? 'play' : 'pause';
+
+    // 1. Try Main-World MediaSession bridge
+    const handledByBridge = await dispatchToBridge(bridgeAction);
+    if (handledByBridge) {
+      if (mediaBefore) {
+        await new Promise((r) => setTimeout(r, 80));
+        const mediaAfter = findActiveMediaElement();
+        const transitionOk = shouldPlay
+          ? !mediaAfter || !mediaAfter.paused || Boolean(findButton('pause'))
+          : !mediaAfter || mediaAfter.paused;
+        if (transitionOk) {
+          setTimeout(() => broadcastState(true), 120);
+          return { success: true, method: 'bridge-mediasession' };
+        }
+      } else {
+        setTimeout(() => broadcastState(true), 150);
+        return { success: true, method: 'bridge-mediasession' };
+      }
+    }
+
+    // 2. Try explicit UI Button in Plex DOM
+    const primaryBtn = findButton(bridgeAction);
+    const oppositeVisible = Boolean(findButton(shouldPlay ? 'pause' : 'play'));
+    const targetBtn = primaryBtn || (!oppositeVisible ? findButton('playPause') : null);
+    if (targetBtn && simulateClick(targetBtn)) {
+      setTimeout(() => broadcastState(true), 150);
+      return { success: true, method: 'ui-button' };
+    }
+
+    // 3. Direct HTML5 Media element fallback
+    const media = findActiveMediaElement();
+    if (media) {
+      try {
+        if (shouldPlay && media.paused) {
+          await media.play();
+        } else if (!shouldPlay && !media.paused) {
+          media.pause();
+        }
+        setTimeout(() => broadcastState(true), 150);
+        return { success: true, method: 'html5-media' };
+      } catch (err) {
+        console.warn('[Playkeys] HTML5 media play/pause error:', err);
+      }
+    }
+
+    return { success: false, error: 'No player found' };
+  }
+
+  /**
    * Playback Control Actions
    */
   const actions = {
     async playPause() {
-      // 1. Try Main-World MediaSession bridge
-      const handledByBridge = await dispatchToBridge('playPause');
-      if (handledByBridge) {
-        setTimeout(() => broadcastState(true), 150);
-        return { success: true, method: 'bridge-mediasession' };
-      }
-
-      // 2. Try UI Button in Plex DOM
       const media = findActiveMediaElement();
-      const isCurrentlyPlaying = media ? !media.paused : false;
-
-      const targetBtn = isCurrentlyPlaying
-        ? findButton('pause') || findButton('playPause')
-        : findButton('play') || findButton('playPause');
-      if (targetBtn && simulateClick(targetBtn)) {
-        setTimeout(() => broadcastState(true), 150);
-        return { success: true, method: 'ui-button' };
-      }
-
-      // 3. Direct HTML5 Media element fallback
-      if (media) {
-        try {
-          if (media.paused) {
-            await media.play();
-          } else {
-            media.pause();
-          }
-          setTimeout(() => broadcastState(true), 150);
-          return { success: true, method: 'html5-media' };
-        } catch (err) {
-          console.warn('[Playkeys] HTML5 media play/pause error:', err);
-        }
-      }
-
-      return { success: false, error: 'No player found' };
+      const isCurrentlyPlaying = media ? !media.paused : Boolean(findButton('pause'));
+      return runPlayOrPause(!isCurrentlyPlaying);
     },
 
     async play() {
-      const handled = await dispatchToBridge('play');
-      if (handled) {
-        setTimeout(() => broadcastState(true), 150);
-        return { success: true };
-      }
-      const btn = findButton('play') || findButton('playPause');
-      if (btn && simulateClick(btn)) {
-        setTimeout(() => broadcastState(true), 150);
-        return { success: true };
-      }
-      const media = findActiveMediaElement();
-      if (media && media.paused) {
-        media.play().catch(() => {});
-        setTimeout(() => broadcastState(true), 150);
-        return { success: true };
-      }
-      return { success: false };
+      return runPlayOrPause(true);
     },
 
     async pause() {
-      const handled = await dispatchToBridge('pause');
-      if (handled) {
-        setTimeout(() => broadcastState(true), 150);
-        return { success: true };
-      }
-      const btn = findButton('pause') || findButton('playPause');
-      if (btn && simulateClick(btn)) {
-        setTimeout(() => broadcastState(true), 150);
-        return { success: true };
-      }
-      const media = findActiveMediaElement();
-      if (media && !media.paused) {
-        media.pause();
-        setTimeout(() => broadcastState(true), 150);
-        return { success: true };
-      }
-      return { success: false };
+      return runPlayOrPause(false);
     },
 
     async next() {
@@ -717,9 +741,9 @@
     },
 
     async volumeUp() {
-      const media = findActiveMediaElement();
-      if (media) {
-        const nextVol = Math.min(1, Math.round((media.volume + 0.05) * 100) / 100);
+      const current = getCurrentVolumeLevel();
+      if (current !== null) {
+        const nextVol = Math.min(1, Math.round((current + 0.05) * 100) / 100);
         await actions.setVolume(nextVol);
         return { success: true, volume: nextVol };
       }
@@ -727,9 +751,9 @@
     },
 
     async volumeDown() {
-      const media = findActiveMediaElement();
-      if (media) {
-        const nextVol = Math.max(0, Math.round((media.volume - 0.05) * 100) / 100);
+      const current = getCurrentVolumeLevel();
+      if (current !== null) {
+        const nextVol = Math.max(0, Math.round((current - 0.05) * 100) / 100);
         await actions.setVolume(nextVol);
         return { success: true, volume: nextVol };
       }
@@ -803,6 +827,15 @@
       return { success: false };
     },
 
+    async seekBy(deltaSeconds) {
+      const delta = parseFloat(deltaSeconds) || 0;
+      const state = getPlayerState();
+      const dur = state.duration || 0;
+      const cur = state.currentTime || 0;
+      const nextTime = dur > 0 ? Math.max(0, Math.min(dur, cur + delta)) : Math.max(0, cur + delta);
+      return actions.seek(nextTime);
+    },
+
     toggleShuffle() {
       const btn = findButton('shuffle');
       if (btn && simulateClick(btn)) {
@@ -874,11 +907,21 @@
   /**
    * Listen for messages from background service worker or popup
    */
-  chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  const onRuntimeMessage = (request, sender, sendResponse) => {
     if (!request || !request.action) return;
 
     if (request.action === 'getState') {
       sendResponse(actions.getState());
+      return;
+    }
+
+    if (request.action === 'disableIfUnauthorized') {
+      teardown();
+      window.postMessage(
+        { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
+        '*'
+      );
+      sendResponse({ disabled: true });
       return;
     }
 
@@ -890,7 +933,9 @@
     }
 
     sendResponse({ success: false, error: `Unknown action: ${request.action}` });
-  });
+  };
+
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
   /**
    * Observe DOM mutations (debounced) for dynamically mounted media or control bars
@@ -912,7 +957,7 @@
           attachMediaListeners(media);
         }
         broadcastState();
-      }, 150);
+      }, 220);
     });
 
     domObserver.observe(targetNode, {
@@ -932,26 +977,45 @@
       if (media && !media.paused) {
         broadcastState();
       }
-    }, 1000);
+    }, 2500);
   }
 
   // Page unload / navigation listener to clear badges without disabling BFCache
-  window.addEventListener('pagehide', () => {
+  const onPageHide = () => {
     if (!isExtensionContextValid()) return;
     try {
       chrome.runtime.sendMessage({ type: 'PLEX_TAB_CLOSING' }).catch(() => {});
     } catch {
       // Ignore
     }
-  });
+  };
 
-  // Initialization
-  const initMedia = findActiveMediaElement();
-  if (initMedia) {
-    attachMediaListeners(initMedia);
+  function startPlayerSync() {
+    window.addEventListener('pagehide', onPageHide);
+    const initMedia = findActiveMediaElement();
+    if (initMedia) {
+      attachMediaListeners(initMedia);
+    }
+    setupDOMObserver();
+    broadcastState(true);
+    console.log('[Playkeys] Enhanced content script active on', window.location.href);
   }
-  setupDOMObserver();
-  broadcastState(true);
 
-  console.log('[Playkeys] Enhanced content script active on', window.location.href);
+  // Initialization: verify server authorization (built-in toggle & port-matched custom hosts) before activating
+  chrome.runtime
+    .sendMessage({ type: 'VERIFY_PLEX_TAB' })
+    .then((res) => {
+      if (res && res.authorized === false) {
+        teardown();
+        window.postMessage(
+          { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
+          '*'
+        );
+        return;
+      }
+      startPlayerSync();
+    })
+    .catch(() => {
+      startPlayerSync();
+    });
 })();

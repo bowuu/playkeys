@@ -6,7 +6,7 @@
  */
 
 (() => {
-  const BRIDGE_VERSION = 10;
+  const BRIDGE_VERSION = 11;
 
   if (window.__PLAYKEYS_MAIN_BRIDGE_VERSION__ === BRIDGE_VERSION && typeof window.__PLAYKEYS_MAIN_BRIDGE_CLEANUP__ === 'function') {
     return;
@@ -48,6 +48,7 @@
     const originalSetActionHandler = window.navigator.mediaSession.setActionHandler.bind(
       window.navigator.mediaSession
     );
+    window.__PLAYKEYS_ORIG_MEDIA_SETTER__ = window.navigator.mediaSession.setActionHandler;
 
     window.navigator.mediaSession.setActionHandler = function (action, handler) {
       if (typeof handler === 'function') {
@@ -172,7 +173,10 @@
   }
 
   // Periodic metadata check (Plex updates mediaSession when tracks start/change/stop)
-  const metaTimerId = setInterval(checkAndBroadcastMetadata, 800);
+  const metaTimerId = setInterval(() => {
+    if (document.hidden && !hasPlayingMedia()) return;
+    checkAndBroadcastMetadata();
+  }, 900);
 
   /**
    * Invoke a registered MediaSession action handler with standard details payload
@@ -531,7 +535,12 @@
       const res = await fetchFn(queueStore.lastQueueUrl, {
         headers: { Accept: 'application/json' }
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          queueStore.lastQueueUrl = '';
+        }
+        return null;
+      }
       const data = await res.json();
       if (data?.MediaContainer) {
         const parsedUrl = new URL(queueStore.lastQueueUrl);
@@ -667,6 +676,8 @@
 
     const origOpen = XMLHttpRequest.prototype.open;
     const origSend = XMLHttpRequest.prototype.send;
+    window.__PLAYKEYS_ORIG_XHR_OPEN__ = origOpen;
+    window.__PLAYKEYS_ORIG_XHR_SEND__ = origSend;
 
     XMLHttpRequest.prototype.open = function (method, url, ...rest) {
       this.__playkeysReqUrl = typeof url === 'string' ? url : String(url || '');
@@ -674,10 +685,10 @@
     };
 
     XMLHttpRequest.prototype.send = function (...args) {
-      const reqUrl = this.__playkeysReqUrl || '';
-      if (!this.__playkeysHooked && (/\/playQueues(\/|\?|$)/i.test(reqUrl) || /\/:\/timeline/i.test(reqUrl))) {
+      if (!this.__playkeysHooked) {
         this.__playkeysHooked = true;
         this.addEventListener('load', function () {
+          const reqUrl = this.__playkeysReqUrl || '';
           try {
             if (/\/playQueues(\/|\?|$)/i.test(reqUrl)) {
               let data = null;
@@ -1170,28 +1181,39 @@
     return null;
   }
 
-  function getPlexReduxContext() {
-    const plexRoot = document.querySelector('#plex');
-    const rootKey =
-      plexRoot &&
-      Object.keys(plexRoot).find(
-        (k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber')
-      );
-    if (!rootKey) return null;
+  let cachedReduxStore = null;
 
-    let store = null;
-    const stack = [plexRoot[rootKey]];
-    let steps = 0;
-    while (stack.length > 0 && steps < 300) {
-      const node = stack.pop();
-      steps += 1;
-      const p = node.memoizedProps;
-      if (p && p.store && typeof p.store.getState === 'function' && typeof p.store.dispatch === 'function') {
-        store = p.store;
-        break;
+  function getPlexReduxContext() {
+    let store =
+      cachedReduxStore &&
+      typeof cachedReduxStore.getState === 'function' &&
+      typeof cachedReduxStore.dispatch === 'function'
+        ? cachedReduxStore
+        : null;
+
+    if (!store) {
+      const plexRoot = document.querySelector('#plex');
+      const rootKey =
+        plexRoot &&
+        Object.keys(plexRoot).find(
+          (k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber')
+        );
+      if (!rootKey) return null;
+
+      const stack = [plexRoot[rootKey]];
+      let steps = 0;
+      while (stack.length > 0 && steps < 300) {
+        const node = stack.pop();
+        steps += 1;
+        const p = node.memoizedProps;
+        if (p && p.store && typeof p.store.getState === 'function' && typeof p.store.dispatch === 'function') {
+          store = p.store;
+          cachedReduxStore = store;
+          break;
+        }
+        if (node.child) stack.push(node.child);
+        if (node.sibling) stack.push(node.sibling);
       }
-      if (node.child) stack.push(node.child);
-      if (node.sibling) stack.push(node.sibling);
     }
     if (!store) return null;
 
@@ -1563,6 +1585,27 @@
           handled = navigateToMediaEntity('album', value);
           break;
         }
+
+        case '__disableBridge__': {
+          if (window.__PLAYKEYS_ORIG_MEDIA_SETTER__ && window.navigator?.mediaSession) {
+            window.navigator.mediaSession.setActionHandler = window.__PLAYKEYS_ORIG_MEDIA_SETTER__;
+            window.__PLAYKEYS_MEDIA_SESSION_HOOKED__ = false;
+          }
+          if (window.__PLAYKEYS_ORIG_FETCH__) {
+            window.fetch = window.__PLAYKEYS_ORIG_FETCH__;
+          }
+          if (window.__PLAYKEYS_ORIG_XHR_OPEN__) {
+            XMLHttpRequest.prototype.open = window.__PLAYKEYS_ORIG_XHR_OPEN__;
+          }
+          if (window.__PLAYKEYS_ORIG_XHR_SEND__) {
+            XMLHttpRequest.prototype.send = window.__PLAYKEYS_ORIG_XHR_SEND__;
+          }
+          window.__PLAYKEYS_NET_HOOKED__ = false;
+          window.__PLAYKEYS_MAIN_BRIDGE_INITIALIZED__ = false;
+          window.__PLAYKEYS_MAIN_BRIDGE_VERSION__ = null;
+          window.__PLAYKEYS_MAIN_BRIDGE_CLEANUP__?.();
+          return;
+        }
       }
     } catch (err) {
       console.warn('[Playkeys Bridge] Action execution notice:', action, err);
@@ -1586,6 +1629,7 @@
   window.__PLAYKEYS_MAIN_BRIDGE_CLEANUP__ = () => {
     clearInterval(metaTimerId);
     clearTimeout(queueRefreshTimer);
+    cachedReduxStore = null;
     queueStore.queue = null;
     queueStore.lastQueueUrl = '';
     queueStore.serverOrigin = '';

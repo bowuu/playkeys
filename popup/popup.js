@@ -11,8 +11,14 @@ import {
   DEFAULT_CUSTOM_HEX,
   VALID_ACCENT_IDS,
   applyAccentToRoot,
-  normalizeHex
+  normalizeHex,
+  resolveAccentTokens
 } from '../shared/accents.js';
+import {
+  DEFAULT_POPUP_SHORTCUTS,
+  resolvePopupShortcuts,
+  serializeKeyEvent
+} from '../shared/shortcuts.js';
 
 const STAR_FULL_PATH =
   'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z';
@@ -24,8 +30,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const playerCard = document.getElementById('playerCard');
   const emptyState = document.getElementById('emptyState');
   const headerConnectionControl = document.getElementById('headerConnectionControl');
+  const connectionPillGroup = document.getElementById('connectionPillGroup');
   const connectionBadge = document.getElementById('connectionBadge');
-  const connectionChevron = document.getElementById('connectionChevron');
+  const btnTabSwitcher = document.getElementById('btnTabSwitcher');
   const tabSwitcherPopover = document.getElementById('tabSwitcherPopover');
   const popoutBtn = document.getElementById('popoutBtn');
   const isPopoutWindow = new URLSearchParams(window.location.search).get('popout') === '1';
@@ -120,7 +127,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const volumePercent = document.getElementById('volumePercent');
 
   // Empty State Actions
+  const launchSplitGroup = document.getElementById('launchSplitGroup');
   const openPlexWebBtn = document.getElementById('openPlexWebBtn');
+  const btnLaunchMenu = document.getElementById('btnLaunchMenu');
+  const launchServerPopover = document.getElementById('launchServerPopover');
   const openOptionsBtn = document.getElementById('openOptionsBtn');
 
   // View Tabs & Play Queue
@@ -131,6 +141,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const tabQueuePanel = document.getElementById('tabQueuePanel');
   const queueTitle = document.getElementById('queueTitle');
   const queueMeta = document.getElementById('queueMeta');
+  const btnLocateQueue = document.getElementById('btnLocateQueue');
+  const btnToggleQueueFilter = document.getElementById('btnToggleQueueFilter');
+  const queueFilterRow = document.getElementById('queueFilterRow');
+  const queueFilterInput = document.getElementById('queueFilterInput');
   const btnRefreshQueue = document.getElementById('btnRefreshQueue');
   const queueList = document.getElementById('queueList');
   const queueEmpty = document.getElementById('queueEmpty');
@@ -141,8 +155,14 @@ document.addEventListener('DOMContentLoaded', () => {
   let currentState = null;
   let detectedTab = null;
   let availablePlexTabs = [];
+  let launchableServers = [
+    { id: 'builtin', name: 'Plex Web', host: 'app.plex.tv', url: 'https://app.plex.tv/desktop' }
+  ];
+  let defaultLaunchServer = launchableServers[0];
   let isUserScrubbing = false;
+  let isPointerScrubbing = false;
   let isUserAdjustingVolume = false;
+  let isPointerAdjustingVolume = false;
   let volumeLockUntil = 0;
   let lastVolumeSendAt = 0;
   let pendingVolumeTimer = null;
@@ -153,10 +173,12 @@ document.addEventListener('DOMContentLoaded', () => {
   let accentColor = DEFAULT_ACCENT_ID;
   let customAccentHex = DEFAULT_CUSTOM_HEX;
   let popupBackground = 'aura';
+  let popupShortcuts = { ...DEFAULT_POPUP_SHORTCUTS };
   const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
   let hoverRating = null;
   let activeViewTab = 'player';
   let currentQueue = null;
+  let queueFilterQuery = '';
   let lastRenderedQueueKey = '';
   let lastRenderedItemsKey = '';
   let seekPercent = 0;
@@ -170,6 +192,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let lastTimelineTimestamp = 0;
   let wasActivelyPlaying = false;
   let seekCommitAt = 0;
+  let actionRefreshLockUntil = 0;
   let interpAnimId = null;
   let lastInterpPaint = 0;
   let squiggleAmpFactor = 0;
@@ -248,10 +271,7 @@ document.addEventListener('DOMContentLoaded', () => {
    * Render rating section visibility and controls
    */
   function renderRating(state) {
-    const hasQuality = Boolean(qualityPill && qualityPill.textContent);
     const canShowRating = ratingMode !== 'off' && Boolean(state && state.canRate);
-
-    playerCard.classList.toggle('compact-panel', !canShowRating && !hasQuality);
 
     if (!canShowRating) {
       ratingSection.classList.add('hidden');
@@ -350,6 +370,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const toggleRemainingTime = () => {
     showRemainingTime = !showRemainingTime;
+    totalDurationEl.setAttribute('aria-pressed', String(showRemainingTime));
     const dur = currentState?.duration || 0;
     const cur = isUserScrubbing
       ? (seekPercent / 100) * dur
@@ -360,12 +381,6 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   totalDurationEl.addEventListener('click', toggleRemainingTime);
-  totalDurationEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      toggleRemainingTime();
-    }
-  });
 
   /**
    * Update visual slider background gradient
@@ -498,6 +513,22 @@ document.addEventListener('DOMContentLoaded', () => {
     return popupTheme === 'auto' ? (systemDarkQuery.matches ? 'dark' : 'light') : popupTheme;
   }
 
+  function persistThemeCache() {
+    try {
+      const tokens = resolveAccentTokens(accentColor, customAccentHex, getResolvedTheme());
+      localStorage.setItem(
+        'playkeys_theme_cache',
+        JSON.stringify({
+          popupTheme,
+          popupBackground,
+          tokens
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
   /**
    * Apply popup theme (auto, dark, light, black)
    */
@@ -506,14 +537,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const resolved = getResolvedTheme();
     document.documentElement.dataset.theme = resolved;
     applyAccentToRoot(accentColor, customAccentHex, resolved);
+    persistThemeCache();
   }
 
   /**
-   * Apply popup background style (aura, gradient, solid)
+   * Apply popup background style (aura, gradient, solid, spotlight)
    */
   function applyPopupBackground(background) {
     popupBackground = ['aura', 'gradient', 'solid', 'spotlight'].includes(background) ? background : 'aura';
-    document.body.dataset.background = popupBackground;
+    document.documentElement.dataset.background = popupBackground;
+    persistThemeCache();
   }
 
   /**
@@ -603,6 +636,15 @@ document.addEventListener('DOMContentLoaded', () => {
     updateMetaBounce(trackAlbum);
   }
 
+  function formatHostDisplay(urlStr, fallback = 'Plex Web') {
+    try {
+      const url = new URL(urlStr);
+      return url.port ? `${url.hostname}:${url.port}` : url.hostname.replace('www.', '');
+    } catch {
+      return fallback;
+    }
+  }
+
   /**
    * Render state into UI
    */
@@ -646,38 +688,40 @@ document.addEventListener('DOMContentLoaded', () => {
       playerCard.classList.add('hidden');
       emptyState.classList.remove('hidden');
 
-      connectionBadge.className = 'connection-badge disconnected';
+      if (connectionPillGroup) connectionPillGroup.className = 'connection-pill-group disconnected';
+      connectionBadge.className = 'connection-badge';
+      connectionBadge.title = 'Offline';
       connectionBadge.querySelector('.status-label').textContent = 'Offline';
-      if (connectionChevron) connectionChevron.classList.add('hidden');
+      if (btnTabSwitcher) {
+        btnTabSwitcher.classList.add('hidden');
+        btnTabSwitcher.classList.remove('active');
+        btnTabSwitcher.setAttribute('aria-expanded', 'false');
+      }
       if (tabSwitcherPopover) tabSwitcherPopover.classList.add('hidden');
-      connectionBadge.setAttribute('aria-expanded', 'false');
       return;
     }
 
     playerCard.classList.remove('hidden');
     emptyState.classList.add('hidden');
 
-    let hostDisplay = 'Plex Web';
-    try {
-      const url = new URL(tab.url);
-      hostDisplay = url.port ? `${url.hostname}:${url.port}` : url.hostname.replace('www.', '');
-    } catch {
-      // fallback
-    }
+    const hostDisplay = formatHostDisplay(tab.url);
 
     const canSwitchTabs = availablePlexTabs.length > 1;
-    connectionBadge.className = 'connection-badge connected is-switchable';
+    if (connectionPillGroup) {
+      connectionPillGroup.className = `connection-pill-group connected${canSwitchTabs ? ' has-switcher' : ''}`;
+    }
+    connectionBadge.className = 'connection-badge is-focusable';
     connectionBadge.querySelector('.status-label').textContent = hostDisplay;
-    connectionBadge.title = canSwitchTabs
-      ? `${hostDisplay} — Click to switch Plex tab`
-      : `${hostDisplay} — Click to focus Plex tab`;
-    if (connectionChevron) {
-      connectionChevron.classList.toggle('hidden', !canSwitchTabs);
+    connectionBadge.title = `${hostDisplay} — Focus active Plex tab`;
+    if (btnTabSwitcher) {
+      btnTabSwitcher.classList.toggle('hidden', !canSwitchTabs);
     }
     if (!canSwitchTabs && tabSwitcherPopover && !tabSwitcherPopover.classList.contains('hidden')) {
       tabSwitcherPopover.classList.add('hidden');
-      connectionBadge.classList.remove('active');
-      connectionBadge.setAttribute('aria-expanded', 'false');
+      if (btnTabSwitcher) {
+        btnTabSwitcher.classList.remove('active');
+        btnTabSwitcher.setAttribute('aria-expanded', 'false');
+      }
     }
 
     /**
@@ -712,10 +756,13 @@ document.addEventListener('DOMContentLoaded', () => {
       trackAlbum.classList.remove('is-clickable');
       trackTitle.removeAttribute('role');
       trackTitle.removeAttribute('tabindex');
+      trackTitle.removeAttribute('aria-label');
       trackArtist.removeAttribute('role');
       trackArtist.removeAttribute('tabindex');
+      trackArtist.removeAttribute('aria-label');
       trackAlbum.removeAttribute('role');
       trackAlbum.removeAttribute('tabindex');
+      trackAlbum.removeAttribute('aria-label');
       if (qualityPill) qualityPill.textContent = '';
       if (qualityPillRow) qualityPillRow.classList.add('hidden');
       updateArtwork('');
@@ -747,23 +794,29 @@ document.addEventListener('DOMContentLoaded', () => {
     if (canNavAlbum) {
       trackTitle.setAttribute('role', 'button');
       trackTitle.setAttribute('tabindex', '0');
+      trackTitle.setAttribute('aria-label', `View album: ${state.album}`);
     } else {
       trackTitle.removeAttribute('role');
       trackTitle.removeAttribute('tabindex');
+      trackTitle.removeAttribute('aria-label');
     }
     if (canNavArtist) {
       trackArtist.setAttribute('role', 'button');
       trackArtist.setAttribute('tabindex', '0');
+      trackArtist.setAttribute('aria-label', `View artist: ${state.artist}`);
     } else {
       trackArtist.removeAttribute('role');
       trackArtist.removeAttribute('tabindex');
+      trackArtist.removeAttribute('aria-label');
     }
     if (canNavAlbum) {
       trackAlbum.setAttribute('role', 'button');
       trackAlbum.setAttribute('tabindex', '0');
+      trackAlbum.setAttribute('aria-label', `View album: ${state.album}`);
     } else {
       trackAlbum.removeAttribute('role');
       trackAlbum.removeAttribute('tabindex');
+      trackAlbum.removeAttribute('aria-label');
     }
 
     const qualityParts = [];
@@ -919,7 +972,8 @@ document.addEventListener('DOMContentLoaded', () => {
       return await chrome.runtime.sendMessage({
         type: 'EXECUTE_PLAYER_ACTION',
         action,
-        value
+        value,
+        tabId: activeTab?.id ?? null
       });
     } catch (err) {
       console.warn('[Playkeys Popup] Action send error:', err);
@@ -930,9 +984,12 @@ document.addEventListener('DOMContentLoaded', () => {
   /**
    * Fetch active tab and state
    */
-  async function refreshActiveTab() {
+  async function refreshActiveTab(forceFresh = false) {
     try {
-      const response = await chrome.runtime.sendMessage({ type: 'GET_ACTIVE_PLEX_TAB' });
+      const response = await chrome.runtime.sendMessage({
+        type: 'GET_ACTIVE_PLEX_TAB',
+        forceFresh
+      });
       if (response) {
         renderState(response.tab, response.state, response.unconfiguredTab, response.plexTabs);
       } else {
@@ -1012,14 +1069,28 @@ document.addEventListener('DOMContentLoaded', () => {
     commitRating(current >= 1 && current <= 4 ? 0 : 2);
   });
 
-  // Handle Timeline Scrubbing
+  // Handle Timeline Scrubbing (pointer drag + keyboard arrows)
+  const commitSeekPercent = async (percentValue) => {
+    if (!currentState || currentState.duration <= 0) return;
+    const targetSeconds = (percentValue / 100) * currentState.duration;
+    seekCommitAt = Date.now();
+    playbackAnchorTime = targetSeconds;
+    playbackAnchorPerf = performance.now();
+    playbackDuration = currentState.duration;
+    currentState.currentTime = targetSeconds;
+    await sendPlayerAction('seek', targetSeconds);
+  };
+
   seekBar.addEventListener('pointerdown', () => {
+    isPointerScrubbing = true;
     isUserScrubbing = true;
     seekBarWrapper.classList.add('scrubbing');
   });
 
   seekBar.addEventListener('input', () => {
-    isUserScrubbing = true;
+    if (isPointerScrubbing) {
+      isUserScrubbing = true;
+    }
     seekPercent = parseFloat(seekBar.value) || 0;
     updateSliderFill(seekBar, seekPercent);
     drawSquiggleSeek();
@@ -1030,20 +1101,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  seekBar.addEventListener('change', async () => {
+    if (!isPointerScrubbing) {
+      isUserScrubbing = false;
+      await commitSeekPercent(parseFloat(seekBar.value) || 0);
+    }
+  });
+
   const endScrubbing = async () => {
-    if (isUserScrubbing) {
+    if (isPointerScrubbing || isUserScrubbing) {
+      isPointerScrubbing = false;
       isUserScrubbing = false;
       seekBarWrapper.classList.remove('scrubbing');
-      if (currentState && currentState.duration > 0) {
-        const percent = parseFloat(seekBar.value);
-        const targetSeconds = (percent / 100) * currentState.duration;
-        seekCommitAt = Date.now();
-        playbackAnchorTime = targetSeconds;
-        playbackAnchorPerf = performance.now();
-        playbackDuration = currentState.duration;
-        currentState.currentTime = targetSeconds;
-        await sendPlayerAction('seek', targetSeconds);
-      }
+      await commitSeekPercent(parseFloat(seekBar.value) || 0);
     }
   };
 
@@ -1055,8 +1125,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Handle Controls Click Events
   async function dispatchAndRefresh(action, delayMs = 180) {
-    await sendPlayerAction(action);
-    setTimeout(refreshActiveTab, delayMs);
+    actionRefreshLockUntil = Date.now() + 900;
+    try {
+      await sendPlayerAction(action);
+    } finally {
+      setTimeout(() => {
+        actionRefreshLockUntil = 0;
+        refreshActiveTab(true);
+      }, delayMs);
+    }
   }
 
   btnPlayPause.addEventListener('click', async () => {
@@ -1099,6 +1176,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   volumeSlider.addEventListener('pointerdown', () => {
+    isPointerAdjustingVolume = true;
     isUserAdjustingVolume = true;
     volumeLockUntil = Date.now() + 450;
   });
@@ -1126,7 +1204,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   volumeSlider.addEventListener('input', () => {
-    isUserAdjustingVolume = true;
+    if (isPointerAdjustingVolume) {
+      isUserAdjustingVolume = true;
+    }
     volumeLockUntil = Date.now() + 450;
     const val = parseInt(volumeSlider.value, 10);
     volumePercent.textContent = `${val}%`;
@@ -1135,8 +1215,16 @@ document.addEventListener('DOMContentLoaded', () => {
     scheduleVolumeSend(val);
   });
 
+  volumeSlider.addEventListener('change', () => {
+    if (!isPointerAdjustingVolume) {
+      isUserAdjustingVolume = false;
+      volumeLockUntil = Date.now() + 450;
+    }
+  });
+
   const endVolumeAdjust = async () => {
-    if (isUserAdjustingVolume) {
+    if (isPointerAdjustingVolume || isUserAdjustingVolume) {
+      isPointerAdjustingVolume = false;
       isUserAdjustingVolume = false;
       volumeLockUntil = Date.now() + 450;
       clearTimeout(pendingVolumeTimer);
@@ -1166,6 +1254,7 @@ document.addEventListener('DOMContentLoaded', () => {
         await saveCustomServer(normalized);
         await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
         unconfiguredBanner.classList.add('hidden');
+        await loadLaunchableServers();
         await refreshActiveTab();
       }
     } catch (err) {
@@ -1173,8 +1262,27 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Header Connection Tab-Switcher Popover
-  if (headerConnectionControl && connectionBadge && tabSwitcherPopover) {
+  // Header Popovers Mutual Exclusion Helpers
+  const closeVolumePopover = () => {
+    if (volumePopover && !volumePopover.classList.contains('hidden')) {
+      volumePopover.classList.add('hidden');
+      btnVolumeTrigger.classList.remove('active');
+      btnVolumeTrigger.setAttribute('aria-expanded', 'false');
+    }
+  };
+
+  const closeTabSwitcherPopover = () => {
+    if (tabSwitcherPopover && !tabSwitcherPopover.classList.contains('hidden')) {
+      tabSwitcherPopover.classList.add('hidden');
+      if (btnTabSwitcher) {
+        btnTabSwitcher.classList.remove('active');
+        btnTabSwitcher.setAttribute('aria-expanded', 'false');
+      }
+    }
+  };
+
+  // Header Connection Split Control: Badge focuses active tab; Caret switches applet tab
+  if (headerConnectionControl && connectionBadge && btnTabSwitcher && tabSwitcherPopover) {
     const renderTabSwitcherList = () => {
       tabSwitcherPopover.innerHTML = '';
       availablePlexTabs.forEach((t) => {
@@ -1185,18 +1293,15 @@ document.addEventListener('DOMContentLoaded', () => {
         btn.setAttribute('aria-checked', String(Boolean(activeTab && activeTab.id === t.id)));
 
         const dot = document.createElement('span');
+        const statusLabel = t.isPlaying ? 'Playing' : t.hasMedia ? 'Paused' : 'Idle';
         dot.className = `tab-switcher-dot${t.isPlaying ? ' playing' : t.hasMedia ? ' paused' : ''}`;
+        dot.title = statusLabel;
+        btn.title = `${statusLabel} • Switch Playkeys control to this tab`;
 
         const textWrap = document.createElement('span');
         textWrap.className = 'tab-switcher-text';
 
-        let host = 'Plex Web';
-        try {
-          const u = new URL(t.url);
-          host = u.port ? `${u.hostname}:${u.port}` : u.hostname.replace('www.', '');
-        } catch {
-          // fallback
-        }
+        const host = formatHostDisplay(t.url);
 
         const primary = document.createElement('span');
         primary.className = 'tab-switcher-primary';
@@ -1221,11 +1326,10 @@ document.addEventListener('DOMContentLoaded', () => {
         btn.addEventListener('click', async () => {
           setTabSwitcherOpen(false);
           if (activeTab && t.id === activeTab.id) {
-            chrome.runtime.sendMessage({ type: 'FOCUS_PLEX_TAB', tabId: t.id });
             return;
           }
           await chrome.runtime.sendMessage({ type: 'SET_PINNED_PLEX_TAB', tabId: t.id });
-          refreshActiveTab();
+          await refreshActiveTab(true);
         });
 
         tabSwitcherPopover.appendChild(btn);
@@ -1236,24 +1340,48 @@ document.addEventListener('DOMContentLoaded', () => {
       if (open && availablePlexTabs.length <= 1) return;
       if (open) {
         renderTabSwitcherList();
-        if (volumePopover && !volumePopover.classList.contains('hidden')) {
-          volumePopover.classList.add('hidden');
-          btnVolumeTrigger.classList.remove('active');
-          btnVolumeTrigger.setAttribute('aria-expanded', 'false');
-        }
+        closeVolumePopover();
       }
       tabSwitcherPopover.classList.toggle('hidden', !open);
-      connectionBadge.classList.toggle('active', open);
-      connectionBadge.setAttribute('aria-expanded', String(open));
+      btnTabSwitcher.classList.toggle('active', open);
+      btnTabSwitcher.setAttribute('aria-expanded', String(open));
+      if (open) {
+        const focusTarget =
+          tabSwitcherPopover.querySelector('.tab-switcher-item.active') ||
+          tabSwitcherPopover.querySelector('.tab-switcher-item');
+        if (focusTarget) focusTarget.focus();
+      }
     };
 
-    connectionBadge.addEventListener('click', (e) => {
-      if (availablePlexTabs.length <= 1) {
-        if (activeTab && activeTab.id) {
-          chrome.runtime.sendMessage({ type: 'FOCUS_PLEX_TAB', tabId: activeTab.id });
-        }
-        return;
+    tabSwitcherPopover.addEventListener('keydown', (e) => {
+      const items = Array.from(tabSwitcherPopover.querySelectorAll('.tab-switcher-item'));
+      if (!items.length) return;
+      const curIdx = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        items[(curIdx + 1 + items.length) % items.length].focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(curIdx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      } else if (e.key === 'Tab') {
+        setTabSwitcherOpen(false);
       }
+    });
+
+    connectionBadge.addEventListener('click', () => {
+      setTabSwitcherOpen(false);
+      if (activeTab && activeTab.id) {
+        chrome.runtime.sendMessage({ type: 'FOCUS_PLEX_TAB', tabId: activeTab.id });
+      }
+    });
+
+    btnTabSwitcher.addEventListener('click', (e) => {
       e.stopPropagation();
       const isOpen = !tabSwitcherPopover.classList.contains('hidden');
       setTabSwitcherOpen(!isOpen);
@@ -1270,7 +1398,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const wasFocusedInside = headerConnectionControl.contains(document.activeElement);
         setTabSwitcherOpen(false);
         if (wasFocusedInside) {
-          connectionBadge.focus();
+          btnTabSwitcher.focus();
         }
       }
     });
@@ -1279,6 +1407,9 @@ document.addEventListener('DOMContentLoaded', () => {
   // Header Volume Popover toggle & outside-click dismiss
   if (btnVolumeTrigger && volumePopover && headerVolumeControl) {
     const setVolumePopoverOpen = (open) => {
+      if (open) {
+        closeTabSwitcherPopover();
+      }
       volumePopover.classList.toggle('hidden', !open);
       btnVolumeTrigger.classList.toggle('active', open);
       btnVolumeTrigger.setAttribute('aria-expanded', String(open));
@@ -1339,7 +1470,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (popoutBtn) {
     popoutBtn.addEventListener('click', async () => {
       try {
-        const contentHeight = Math.ceil(document.body.getBoundingClientRect().height) || 520;
+        const contentHeight = Math.ceil(document.body.getBoundingClientRect().height) || 580;
         const res = await chrome.runtime.sendMessage({
           type: 'OPEN_POPOUT_WINDOW',
           height: contentHeight + 38
@@ -1356,10 +1487,176 @@ document.addEventListener('DOMContentLoaded', () => {
   optionsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
   openOptionsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
 
+  function openPlexServerUrl(url) {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    chrome.tabs.create({ url });
+    if (!isPopoutWindow) {
+      window.close();
+    }
+  }
+
+  function setLaunchMenuOpen(open) {
+    if (!launchServerPopover || !btnLaunchMenu) return;
+    if (open && launchableServers.length <= 1) return;
+    launchServerPopover.classList.toggle('hidden', !open);
+    btnLaunchMenu.setAttribute('aria-expanded', String(open));
+    if (open) {
+      const firstItem = launchServerPopover.querySelector('.launch-server-item');
+      if (firstItem) firstItem.focus();
+    }
+  }
+
+  function renderLaunchServers() {
+    if (!openPlexWebBtn) return;
+    const isBuiltin = defaultLaunchServer.id === 'builtin';
+    openPlexWebBtn.textContent = isBuiltin ? 'Open Plex Web' : 'Open Custom Plex';
+    openPlexWebBtn.title = `Open ${defaultLaunchServer.url}`;
+
+    const hasMenu = launchableServers.length > 1;
+    if (launchSplitGroup) launchSplitGroup.classList.toggle('has-menu', hasMenu);
+    if (btnLaunchMenu) btnLaunchMenu.classList.toggle('hidden', !hasMenu);
+
+    if (!launchServerPopover) return;
+    launchServerPopover.replaceChildren();
+    if (!hasMenu) {
+      setLaunchMenuOpen(false);
+      return;
+    }
+
+    for (const srv of launchableServers) {
+      const itemBtn = document.createElement('button');
+      itemBtn.type = 'button';
+      itemBtn.className = 'launch-server-item';
+      itemBtn.setAttribute('role', 'menuitem');
+
+      const textWrap = document.createElement('span');
+      textWrap.className = 'launch-server-item-text';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'launch-server-item-name';
+      nameEl.textContent = srv.name;
+
+      const urlEl = document.createElement('span');
+      urlEl.className = 'launch-server-item-url';
+      urlEl.textContent = srv.host;
+
+      textWrap.appendChild(nameEl);
+      textWrap.appendChild(urlEl);
+      itemBtn.appendChild(textWrap);
+
+      if (srv.id === defaultLaunchServer.id) {
+        const pill = document.createElement('span');
+        pill.className = 'launch-server-default-pill';
+        pill.textContent = 'Default';
+        itemBtn.appendChild(pill);
+      }
+
+      itemBtn.addEventListener('click', () => {
+        setLaunchMenuOpen(false);
+        openPlexServerUrl(srv.url);
+      });
+
+      launchServerPopover.appendChild(itemBtn);
+    }
+  }
+
+  async function loadLaunchableServers() {
+    const builtin = {
+      id: 'builtin',
+      name: 'Plex Web',
+      host: 'app.plex.tv',
+      url: 'https://app.plex.tv/desktop'
+    };
+
+    try {
+      const data = await chrome.storage.sync.get({
+        customServers: [],
+        builtinServerEnabled: true,
+        defaultLaunchServerId: 'builtin'
+      });
+      const builtinEnabled = data.builtinServerEnabled !== false;
+      const customList = Array.isArray(data.customServers) ? data.customServers : [];
+      const authorized = [];
+
+      for (const srv of customList) {
+        if (!srv?.pattern || srv.enabled === false) continue;
+        try {
+          const ok = await chrome.permissions.contains({ origins: [srv.pattern] });
+          if (!ok) continue;
+        } catch {
+          continue;
+        }
+        const launchUrl = srv.displayUrl || srv.pattern.replace(/\*$/, '');
+        if (!/^https?:\/\//i.test(launchUrl)) continue;
+        authorized.push({
+          id: srv.id || srv.pattern,
+          name: srv.displayName || formatHostDisplay(launchUrl),
+          host: formatHostDisplay(launchUrl),
+          url: launchUrl
+        });
+      }
+
+      const combined = builtinEnabled ? [builtin, ...authorized] : authorized;
+      launchableServers = combined.length > 0 ? combined : [builtin];
+      defaultLaunchServer =
+        launchableServers.find((s) => s.id === data.defaultLaunchServerId) || launchableServers[0];
+    } catch {
+      launchableServers = [builtin];
+      defaultLaunchServer = builtin;
+    }
+
+    renderLaunchServers();
+  }
+
   openPlexWebBtn.addEventListener('click', () => {
-    chrome.tabs.create({ url: 'https://app.plex.tv/desktop' });
-    window.close();
+    setLaunchMenuOpen(false);
+    openPlexServerUrl(defaultLaunchServer.url);
   });
+
+  if (btnLaunchMenu && launchServerPopover && launchSplitGroup) {
+    btnLaunchMenu.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const isOpen = !launchServerPopover.classList.contains('hidden');
+      setLaunchMenuOpen(!isOpen);
+    });
+
+    launchServerPopover.addEventListener('keydown', (e) => {
+      const items = Array.from(launchServerPopover.querySelectorAll('.launch-server-item'));
+      if (!items.length) return;
+      const curIdx = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        items[(curIdx + 1 + items.length) % items.length].focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(curIdx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      } else if (e.key === 'Tab') {
+        setLaunchMenuOpen(false);
+      }
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!launchSplitGroup.contains(e.target)) {
+        setLaunchMenuOpen(false);
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !launchServerPopover.classList.contains('hidden')) {
+        const wasFocusedInside = launchSplitGroup.contains(document.activeElement);
+        setLaunchMenuOpen(false);
+        if (wasFocusedInside) {
+          btnLaunchMenu.focus();
+        }
+      }
+    });
+  }
 
   function createMusicNoteSvg() {
     const svgNS = 'http://www.w3.org/2000/svg';
@@ -1385,8 +1682,11 @@ document.addEventListener('DOMContentLoaded', () => {
     activeViewTab = tabName === 'queue' ? 'queue' : 'player';
     const isQueue = activeViewTab === 'queue';
 
-    if (isQueue && !tabPlayerPanel.classList.contains('hidden') && tabPlayerPanel.offsetHeight > 0) {
-      playerCard.style.setProperty('--queue-panel-height', `${tabPlayerPanel.offsetHeight}px`);
+    if (isQueue && !isPopoutWindow && !tabPlayerPanel.classList.contains('hidden')) {
+      const playerHeight = Math.round(document.body.getBoundingClientRect().height);
+      if (playerHeight > 0) {
+        document.documentElement.style.setProperty('--queue-body-height', `${playerHeight}px`);
+      }
     }
 
     tabBtnPlayer.classList.toggle('active', !isQueue);
@@ -1407,6 +1707,23 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
+   * Filter rendered queue rows by query without rebuilding DOM
+   */
+  function applyQueueFilter() {
+    if (!queueList) return;
+    const q = queueFilterQuery.trim().toLowerCase();
+    const rows = queueList.querySelectorAll('.queue-item');
+    rows.forEach((row) => {
+      if (!q) {
+        row.classList.remove('hidden');
+        return;
+      }
+      const haystack = row.dataset.searchText || '';
+      row.classList.toggle('hidden', !haystack.includes(q));
+    });
+  }
+
+  /**
    * Render Play Queue list into the Queue tab
    */
   function renderQueue(queue) {
@@ -1416,6 +1733,7 @@ document.addEventListener('DOMContentLoaded', () => {
       queueCountBadge.classList.add('hidden');
       queueTitle.textContent = 'Play Queue';
       queueMeta.textContent = 'No active queue loaded';
+      if (btnLocateQueue) btnLocateQueue.classList.add('hidden');
       queueList.innerHTML = '';
       queueList.classList.add('hidden');
       queueEmpty.classList.remove('hidden');
@@ -1430,6 +1748,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     queueTitle.textContent = queue.playQueueTitle || 'Play Queue';
     queueMeta.textContent = `${totalCount.toLocaleString()} item${totalCount === 1 ? '' : 's'}${queue.shuffled ? ' • Shuffled' : ''}`;
+    if (btnLocateQueue) {
+      btnLocateQueue.classList.toggle('hidden', queue.selectedItemID === null || queue.selectedItemID === undefined);
+    }
 
     queueEmpty.classList.add('hidden');
     queueList.classList.remove('hidden');
@@ -1460,6 +1781,7 @@ document.addEventListener('DOMContentLoaded', () => {
       rowBtn.type = 'button';
       rowBtn.className = `queue-item${isSelected ? ' active' : ''}`;
       rowBtn.dataset.itemId = String(item.playQueueItemID);
+      rowBtn.dataset.searchText = `${item.title || ''} ${item.artist || ''} ${item.album || ''}`.toLowerCase();
       if (isSelected) {
         rowBtn.setAttribute('aria-current', 'true');
       }
@@ -1503,6 +1825,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       rowBtn.addEventListener('click', async () => {
         rowBtn.disabled = true;
+        actionRefreshLockUntil = Date.now() + 1200;
         const res = await sendPlayerAction('playQueueItem', {
           playQueueItemID: item.playQueueItemID,
           title: item.title,
@@ -1520,9 +1843,11 @@ document.addEventListener('DOMContentLoaded', () => {
             renderQueue(currentQueue);
           }
           setTimeout(() => {
-            refreshActiveTab();
+            actionRefreshLockUntil = 0;
+            refreshActiveTab(true);
           }, 350);
         } else {
+          actionRefreshLockUntil = 0;
           console.warn('[Playkeys Popup] Failed to switch queue item:', res?.error || item.title);
           loadQueue(true);
         }
@@ -1532,6 +1857,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     queueList.appendChild(fragment);
+    if (queueFilterQuery) applyQueueFilter();
 
     const activeRow = queueList.querySelector('.queue-item.active');
     if (isInitialRender) {
@@ -1586,6 +1912,61 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
   });
+
+  if (btnLocateQueue) {
+    btnLocateQueue.addEventListener('click', () => {
+      const activeRow = queueList?.querySelector('.queue-item.active');
+      if (activeRow) {
+        if (activeRow.classList.contains('hidden') && queueFilterInput) {
+          queueFilterQuery = '';
+          queueFilterInput.value = '';
+          applyQueueFilter();
+        }
+        activeRow.scrollIntoView({
+          block: 'center',
+          behavior: prefersReducedMotion.matches ? 'auto' : 'smooth'
+        });
+      }
+    });
+  }
+
+  if (btnToggleQueueFilter && queueFilterRow && queueFilterInput) {
+    btnToggleQueueFilter.addEventListener('click', () => {
+      const isOpen = !queueFilterRow.classList.contains('hidden');
+      if (isOpen) {
+        queueFilterRow.classList.add('hidden');
+        btnToggleQueueFilter.classList.remove('active');
+        btnToggleQueueFilter.setAttribute('aria-expanded', 'false');
+        queueFilterQuery = '';
+        queueFilterInput.value = '';
+        applyQueueFilter();
+      } else {
+        queueFilterRow.classList.remove('hidden');
+        btnToggleQueueFilter.classList.add('active');
+        btnToggleQueueFilter.setAttribute('aria-expanded', 'true');
+        queueFilterInput.focus();
+      }
+    });
+
+    queueFilterInput.addEventListener('input', () => {
+      queueFilterQuery = queueFilterInput.value || '';
+      applyQueueFilter();
+    });
+
+    queueFilterInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        queueFilterQuery = '';
+        queueFilterInput.value = '';
+        applyQueueFilter();
+        queueFilterRow.classList.add('hidden');
+        btnToggleQueueFilter.classList.remove('active');
+        btnToggleQueueFilter.setAttribute('aria-expanded', 'false');
+        btnToggleQueueFilter.focus();
+      }
+    });
+  }
+
   btnRefreshQueue.addEventListener('click', async () => {
     btnRefreshQueue.disabled = true;
     btnRefreshQueue.classList.add('spinning');
@@ -1600,6 +1981,89 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   btnLoadQueue.addEventListener('click', () => loadQueue(true));
 
+  // Customizable WASD-Centered In-Focus Popup Shortcuts
+  document.addEventListener('keydown', (e) => {
+    if (!activeTab) return;
+    const target = e.target;
+    if (
+      target &&
+      (target.tagName === 'TEXTAREA' ||
+        (target.tagName === 'INPUT' && target.type !== 'range') ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    const combo = serializeKeyEvent(e);
+    if (!combo) return;
+
+    // Quick 1-5 star ratings (when not typing or adjusting a slider)
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && /^Digit([1-5])$/.test(e.code) && target?.type !== 'range') {
+      if (currentState?.canRate && ratingMode !== 'off') {
+        e.preventDefault();
+        const stars = parseInt(e.code.slice(5), 10);
+        const val = stars * 2;
+        commitRating(currentState.userRating === val ? 0 : val);
+        return;
+      }
+    }
+
+    const matchedEntry = Object.entries(popupShortcuts).find(([, binding]) => binding && binding === combo);
+    if (!matchedEntry) return;
+
+    const [actionId] = matchedEntry;
+    // Allow Space/Enter to activate focused buttons, tabs, sliders, or links naturally
+    if (
+      (e.code === 'Space' || e.code === 'Enter') &&
+      target &&
+      target.closest('button, a, [role="button"], [role="tab"], [role="menuitemradio"], [role="slider"], input[type="range"]')
+    ) {
+      return;
+    }
+    // Allow arrow keys to operate range sliders, rating slider, and tablist naturally
+    if (
+      e.code.startsWith('Arrow') &&
+      target &&
+      target.closest('input[type="range"], [role="slider"], [role="tablist"], [role="menu"]')
+    ) {
+      return;
+    }
+
+    e.preventDefault();
+    switch (actionId) {
+      case 'playPause':
+        btnPlayPause.click();
+        break;
+      case 'next':
+        dispatchAndRefresh('next', 250);
+        break;
+      case 'previous':
+        dispatchAndRefresh('previous', 250);
+        break;
+      case 'volumeUp':
+        dispatchAndRefresh('volumeUp', 120);
+        break;
+      case 'volumeDown':
+        dispatchAndRefresh('volumeDown', 120);
+        break;
+      case 'toggleMute':
+        dispatchAndRefresh('toggleMute', 150);
+        break;
+      case 'toggleShuffle':
+        dispatchAndRefresh('toggleShuffle', 200);
+        break;
+      case 'toggleRepeat':
+        dispatchAndRefresh('toggleRepeat', 200);
+        break;
+      case 'seekForward':
+        sendPlayerAction('seekBy', 10).then(() => setTimeout(() => refreshActiveTab(true), 150));
+        break;
+      case 'seekBack':
+        sendPlayerAction('seekBy', -10).then(() => setTimeout(() => refreshActiveTab(true), 150));
+        break;
+    }
+  });
+
   // Real-time state & queue listeners from content scripts
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (!message) return;
@@ -1612,6 +2076,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (message.type !== 'PLEX_STATE_UPDATE') return;
+
+    if (Date.now() < actionRefreshLockUntil) {
+      return;
+    }
 
     if (sender.tab && activeTab && sender.tab.id === activeTab.id && message.state) {
       renderState(activeTab, message.state, detectedTab);
@@ -1635,6 +2103,7 @@ document.addEventListener('DOMContentLoaded', () => {
         customAccentHex = normalizeHex(changes.customAccentHex.newValue, DEFAULT_CUSTOM_HEX);
       }
       applyAccentToRoot(accentColor, customAccentHex, getResolvedTheme());
+      persistThemeCache();
     }
     if (changes.popupBackground) {
       applyPopupBackground(changes.popupBackground.newValue);
@@ -1645,6 +2114,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (changes.progressBarStyle) {
       applyProgressBarStyle(changes.progressBarStyle.newValue);
+    }
+    if (changes.popupShortcuts) {
+      popupShortcuts = resolvePopupShortcuts(changes.popupShortcuts.newValue);
+    }
+    if (changes.customServers || changes.defaultLaunchServerId || changes.builtinServerEnabled) {
+      loadLaunchableServers();
     }
   });
 
@@ -1695,11 +2170,13 @@ document.addEventListener('DOMContentLoaded', () => {
       customAccentHex: DEFAULT_CUSTOM_HEX,
       popupBackground: 'aura',
       ratingMode: 'half_stars',
-      progressBarStyle: 'squiggle'
+      progressBarStyle: 'squiggle',
+      popupShortcuts: DEFAULT_POPUP_SHORTCUTS
     })
     .then((data) => {
       accentColor = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
       customAccentHex = normalizeHex(data.customAccentHex, DEFAULT_CUSTOM_HEX);
+      popupShortcuts = resolvePopupShortcuts(data.popupShortcuts);
       applyPopupTheme(data.popupTheme);
       applyPopupBackground(data.popupBackground);
       ratingMode = data.ratingMode || 'half_stars';
@@ -1708,6 +2185,11 @@ document.addEventListener('DOMContentLoaded', () => {
     })
     .catch(() => {});
 
-  setInterval(refreshActiveTab, 1000);
-  refreshActiveTab().then(() => loadQueue(false));
+  loadLaunchableServers();
+  setInterval(() => {
+    if (Date.now() >= actionRefreshLockUntil) {
+      refreshActiveTab(true);
+    }
+  }, 2500);
+  refreshActiveTab(true).then(() => loadQueue(false));
 });

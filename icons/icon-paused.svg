@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="keycapBody" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#242834" />
+      <stop offset="100%" stop-color="#12141a" />
+    </linearGradient>
+    <filter id="pauseGlow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="1" stdDeviation="2" flood-color="#000000" flood-opacity="0.35" />
+    </filter>
+  </defs>
+
+  <!-- Full-Bleed Keycap Silhouette with Muted Slate Border -->
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#keycapBody)" stroke="#64748b" stroke-width="6" />
+
+  <!-- Centered Crisp White Dual Pause Bars (16px-grid aligned: 5..7 & 9..11) -->
+  <rect x="40" y="30" width="16" height="68" rx="6" fill="#f8fafc" filter="url(#pauseGlow)" />
+  <rect x="72" y="30" width="16" height="68" rx="6" fill="#f8fafc" filter="url(#pauseGlow)" />
+</svg>

@@ -45,6 +45,10 @@ export function normalizeServerInput(rawInput) {
     throw new Error('Invalid URL format: missing hostname.');
   }
 
+  if (parsed.hostname.startsWith('[') || parsed.hostname.includes(':')) {
+    throw new Error('IPv6 literal addresses are not supported by Chrome origin permissions.');
+  }
+
   const pattern = `${scheme}://${parsed.hostname}/*`;
   const displayName = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
   const displayUrl = parsed.origin + (parsed.pathname !== '/' ? parsed.pathname : '');
@@ -107,6 +111,29 @@ export function matchesOriginPattern(url, pattern) {
 }
 
 /**
+ * Match a tab URL against a saved custom server entry, enforcing port & scheme
+ * from displayUrl when available (so sharing a host IP with TrueNAS/etc. on another port stays isolated).
+ * @param {string} url
+ * @param {{ pattern?: string, displayUrl?: string }} server
+ * @returns {boolean}
+ */
+export function matchesConfiguredServer(url, server) {
+  if (!url || !server || !server.pattern) return false;
+  if (!matchesOriginPattern(url, server.pattern)) return false;
+  if (!server.displayUrl) return true;
+
+  try {
+    const tabUrl = new URL(url);
+    const srvUrl = new URL(server.displayUrl);
+    const tabPort = tabUrl.port || (tabUrl.protocol === 'https:' ? '443' : '80');
+    const srvPort = srvUrl.port || (srvUrl.protocol === 'https:' ? '443' : '80');
+    return tabUrl.protocol === srvUrl.protocol && tabPort === srvPort;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Save or update a custom server entry in chrome.storage.sync.
  * @param {{ pattern: string, displayName: string, displayUrl: string }} normalized
  * @returns {Promise<{ added: boolean, updated: boolean, server: object }>}
@@ -127,7 +154,8 @@ export async function saveCustomServer(normalized) {
       ...existing,
       displayName: normalized.displayName,
       displayUrl: normalized.displayUrl,
-      name: `Custom Server (${normalized.displayName})`
+      name: `Custom Server (${normalized.displayName})`,
+      enabled: true
     };
     servers[existingIndex] = updatedServer;
     await chrome.storage.sync.set({ customServers: servers, customOrigins: origins });
@@ -140,6 +168,7 @@ export async function saveCustomServer(normalized) {
     displayName: normalized.displayName,
     displayUrl: normalized.displayUrl,
     name: `Custom Server (${normalized.displayName})`,
+    enabled: true,
     addedAt: Date.now()
   };
 
