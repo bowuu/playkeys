@@ -954,11 +954,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ success: true, reused: true });
             return;
           }
-          const requestedHeight = Number(message.height) || 618;
+          const requestedWidth = Number(message.width) || 386;
+          const requestedHeight = Number(message.height) || 619;
           const created = await chrome.windows.create({
             url: popoutUrl,
             type: 'popup',
-            width: 396,
+            width: Math.max(320, Math.min(600, requestedWidth)),
             height: Math.max(460, Math.min(720, requestedHeight))
           });
           if (created?.id) {
