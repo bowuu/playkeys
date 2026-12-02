@@ -1470,9 +1470,12 @@ document.addEventListener('DOMContentLoaded', () => {
   if (popoutBtn) {
     popoutBtn.addEventListener('click', async () => {
       try {
-        const contentHeight = Math.ceil(document.body.getBoundingClientRect().height) || 580;
+        const rect = document.body.getBoundingClientRect();
+        const contentWidth = Math.ceil(rect.width) || 370;
+        const contentHeight = Math.ceil(rect.height) || 581;
         const res = await chrome.runtime.sendMessage({
           type: 'OPEN_POPOUT_WINDOW',
+          width: contentWidth + 16,
           height: contentHeight + 38
         });
         if (res?.success) {

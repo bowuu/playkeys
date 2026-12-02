@@ -145,35 +145,39 @@ body.popout-window .app-container {
   width: 100%;
   max-width: 720px;
   margin: 0 auto;
-  padding: clamp(14px, 3vmin, 28px);
+  padding: clamp(12px, 3vmin, 28px) clamp(14px, 3vmin, 28px);
 }
 
 body.popout-window .player-card {
   flex: 1;
   min-height: 0;
+  gap: clamp(13px, 2.2vh, 22px);
 }
 
 body.popout-window #tabPlayerPanel {
   flex: 1;
   min-height: 0;
-  justify-content: center;
-  gap: clamp(12px, 2.2vh, 22px);
+  justify-content: flex-start;
+  gap: clamp(12px, 2.1vh, 22px);
 }
 
 body.popout-window .media-info-block {
-  flex: 0 0 auto;
-  justify-content: center;
-  gap: clamp(12px, 2vh, 20px);
+  flex: 1 1 0;
+  min-height: 0;
+  justify-content: flex-start;
+  gap: clamp(10px, 1.8vh, 20px);
 }
 
 body.popout-window .artwork-slot {
-  flex: 0 0 auto;
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
   padding: 0;
-  container-type: normal;
+  container-type: size;
 }
 
 body.popout-window .artwork-wrapper {
-  width: clamp(92px, min(68vw, 50vh, calc(100vh - 332px)), 500px);
+  width: clamp(92px, min(71vw, 100cqw, 100cqh), 500px);
   height: auto;
   aspect-ratio: 1 / 1;
   flex-shrink: 0;
@@ -250,7 +254,7 @@ body.popout-window #totalDuration {
 }
 
 body.popout-window .single-row-controls {
-  padding: clamp(4px, 1vh, 10px) 0 2px;
+  padding: 0;
 }
 
 body.popout-window .transport-pill {
