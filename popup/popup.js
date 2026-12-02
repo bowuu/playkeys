@@ -32,6 +32,32 @@ document.addEventListener('DOMContentLoaded', () => {
   if (isPopoutWindow) {
     document.body.classList.add('popout-window');
     if (popoutBtn) popoutBtn.classList.add('hidden');
+
+    // Re-commit popout favicons after initial window creation so Windows taskbar binds ICON_BIG on cold starts
+    window.addEventListener(
+      'load',
+      () => {
+        const preload = new Image();
+        preload.src = '../icons/icon48.png';
+        const refreshFavicons = () => {
+          setTimeout(() => {
+            document.querySelectorAll('link[rel="icon"]').forEach((link) => {
+              const baseHref = (link.getAttribute('href') || '').split('?')[0];
+              if (!baseHref) return;
+              const next = link.cloneNode(true);
+              next.setAttribute('href', `${baseHref}?popout=1`);
+              link.replaceWith(next);
+            });
+          }, 180);
+        };
+        if (typeof preload.decode === 'function') {
+          preload.decode().then(refreshFavicons).catch(refreshFavicons);
+        } else {
+          refreshFavicons();
+        }
+      },
+      { once: true }
+    );
   }
   const optionsBtn = document.getElementById('optionsBtn');
 
@@ -347,7 +373,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
-   * Render the Android Auto-style squiggle progress SVG
+   * Render the wavy squiggle progress SVG
    */
   function drawSquiggleSeek() {
     if (progressBarStyle !== 'squiggle' || !seekSquiggleSvg || !seekBarWrapper) return;
@@ -1237,23 +1263,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (popoutBtn) {
     popoutBtn.addEventListener('click', async () => {
-      const popoutUrl = chrome.runtime.getURL('popup/popup.html?popout=1');
       try {
-        const popups = await chrome.windows.getAll({ populate: true, windowTypes: ['popup'] });
-        const existing = popups.find((w) => w.tabs && w.tabs.some((t) => t.url === popoutUrl));
-        if (existing) {
-          await chrome.windows.update(existing.id, { focused: true });
-          window.close();
-          return;
-        }
         const contentHeight = Math.ceil(document.body.getBoundingClientRect().height) || 520;
-        await chrome.windows.create({
-          url: popoutUrl,
-          type: 'popup',
-          width: 352,
-          height: Math.max(400, Math.min(680, contentHeight + 38))
+        const res = await chrome.runtime.sendMessage({
+          type: 'OPEN_POPOUT_WINDOW',
+          height: contentHeight + 38
         });
-        window.close();
+        if (res?.success) {
+          window.close();
+        }
       } catch (err) {
         console.warn('[Playkeys Popup] Failed to open popout window:', err);
       }
