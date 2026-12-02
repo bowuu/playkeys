@@ -166,6 +166,10 @@ document.addEventListener('DOMContentLoaded', () => {
   let playbackAnchorTime = 0;
   let playbackAnchorPerf = 0;
   let playbackDuration = 0;
+  let lastTimelineKey = '';
+  let lastTimelineTimestamp = 0;
+  let wasActivelyPlaying = false;
+  let seekCommitAt = 0;
   let interpAnimId = null;
   let lastInterpPaint = 0;
   let squiggleAmpFactor = 0;
@@ -635,6 +639,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (!tab) {
+      lastTimelineKey = '';
+      lastTimelineTimestamp = 0;
+      wasActivelyPlaying = false;
+      stopTimelineInterpolation();
       playerCard.classList.add('hidden');
       emptyState.classList.remove('hidden');
 
@@ -693,6 +701,9 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     if (!state) {
+      lastTimelineKey = '';
+      lastTimelineTimestamp = 0;
+      wasActivelyPlaying = false;
       setMetaLine(trackTitle, 'Plex Connected');
       setMetaLine(trackArtist, 'Waiting for media to play...');
       setMetaLine(trackAlbum, '');
@@ -784,29 +795,82 @@ document.addEventListener('DOMContentLoaded', () => {
     const curTime = state.currentTime || 0;
     const dur = state.duration || 0;
     const isActivelyPlaying = Boolean(state.isPlaying && state.hasMedia && dur > 0);
+    const timelineKey = `${tab.id}|${state.title || ''}|${state.artist || ''}|${dur}`;
+    const sameTrack = timelineKey === lastTimelineKey;
 
     if (!isUserScrubbing) {
-      playbackAnchorTime = curTime;
-      playbackAnchorPerf = performance.now();
-      playbackDuration = dur;
+      const ignoringPreSeekSnapshot =
+        seekCommitAt > 0 &&
+        Date.now() - seekCommitAt < 1000 &&
+        (!state.timestamp || state.timestamp < seekCommitAt);
 
-      renderTimeLabels(curTime, dur);
+      if (!ignoringPreSeekSnapshot) {
+        if (isActivelyPlaying) {
+          const ageSec = state.timestamp
+            ? Math.max(0, Math.min(2.0, (Date.now() - state.timestamp) / 1000))
+            : 0;
+          const liveTime = Math.min(dur, curTime + ageSec);
+          const currentInterp =
+            sameTrack && wasActivelyPlaying
+              ? Math.min(
+                  dur,
+                  playbackAnchorTime + Math.max(0, (performance.now() - playbackAnchorPerf) / 1000)
+                )
+              : liveTime;
 
-      if (dur > 0) {
-        seekPercent = (curTime / dur) * 100;
-        seekBar.value = seekPercent;
-        updateSliderFill(seekBar, seekPercent);
-      } else {
-        seekPercent = 0;
-        seekBar.value = 0;
-        updateSliderFill(seekBar, 0);
+          const isStaleRepeat =
+            sameTrack &&
+            wasActivelyPlaying &&
+            Boolean(state.timestamp) &&
+            state.timestamp <= lastTimelineTimestamp;
+          const isMinorBackwardDrift =
+            sameTrack &&
+            wasActivelyPlaying &&
+            liveTime < currentInterp &&
+            currentInterp - liveTime < 1.1;
+
+          if (!isStaleRepeat && !isMinorBackwardDrift) {
+            playbackAnchorTime = liveTime;
+            playbackAnchorPerf = performance.now();
+            playbackDuration = dur;
+            renderTimeLabels(liveTime, dur);
+            seekPercent = (liveTime / dur) * 100;
+            seekBar.value = seekPercent;
+            updateSliderFill(seekBar, seekPercent);
+          }
+
+          if (state.timestamp && state.timestamp > lastTimelineTimestamp) {
+            lastTimelineTimestamp = state.timestamp;
+          }
+
+          if (!prefersReducedMotion.matches) {
+            startTimelineInterpolation();
+          } else {
+            stopTimelineInterpolation();
+          }
+        } else {
+          stopTimelineInterpolation();
+          playbackAnchorTime = curTime;
+          playbackAnchorPerf = performance.now();
+          playbackDuration = dur;
+          lastTimelineTimestamp = state.timestamp || 0;
+
+          renderTimeLabels(curTime, dur);
+
+          if (dur > 0) {
+            seekPercent = (curTime / dur) * 100;
+            seekBar.value = seekPercent;
+            updateSliderFill(seekBar, seekPercent);
+          } else {
+            seekPercent = 0;
+            seekBar.value = 0;
+            updateSliderFill(seekBar, 0);
+          }
+        }
       }
 
-      if (isActivelyPlaying && !prefersReducedMotion.matches) {
-        startTimelineInterpolation();
-      } else {
-        stopTimelineInterpolation();
-      }
+      lastTimelineKey = timelineKey;
+      wasActivelyPlaying = isActivelyPlaying;
     }
 
     setSquigglePlaying(isActivelyPlaying);
@@ -973,6 +1037,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (currentState && currentState.duration > 0) {
         const percent = parseFloat(seekBar.value);
         const targetSeconds = (percent / 100) * currentState.duration;
+        seekCommitAt = Date.now();
+        playbackAnchorTime = targetSeconds;
+        playbackAnchorPerf = performance.now();
+        playbackDuration = currentState.duration;
+        currentState.currentTime = targetSeconds;
         await sendPlayerAction('seek', targetSeconds);
       }
     }
@@ -992,6 +1061,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   btnPlayPause.addEventListener('click', async () => {
     if (currentState && currentState.hasMedia) {
+      if (currentState.isPlaying && currentState.duration > 0) {
+        currentState.currentTime = Math.min(
+          currentState.duration,
+          playbackAnchorTime + Math.max(0, (performance.now() - playbackAnchorPerf) / 1000)
+        );
+      }
       currentState.isPlaying = !currentState.isPlaying;
       currentState.isPaused = !currentState.isPlaying;
       renderState(activeTab, currentState, detectedTab);

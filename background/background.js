@@ -551,12 +551,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         let state = tabStates.get(tab.id) || null;
-        if (!state) {
+        const hadCachedState = Boolean(state);
+        if (!state || (state.isPlaying && Date.now() - (state.timestamp || 0) > 400)) {
           try {
-            state = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
-            if (state) {
-              tabStates.set(tab.id, state);
-              await persistSessionState();
+            const freshState = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
+            if (freshState) {
+              state = freshState;
+              tabStates.set(tab.id, freshState);
+              if (!hadCachedState) {
+                await persistSessionState();
+              }
             }
           } catch {
             // Script initializing
