@@ -122,7 +122,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let pendingVolumeTimer = null;
   let lastArtworkUrl = '';
   let ratingMode = 'half_stars';
-  let progressBarStyle = 'flat';
+  let progressBarStyle = 'squiggle';
   let popupTheme = 'dark';
   let accentColor = DEFAULT_ACCENT_ID;
   let customAccentHex = DEFAULT_CUSTOM_HEX;
@@ -244,12 +244,10 @@ document.addEventListener('DOMContentLoaded', () => {
       btnThumbUp.setAttribute('aria-pressed', String(isLiked));
       btnThumbDown.classList.toggle('active', isDisliked);
       btnThumbDown.setAttribute('aria-pressed', String(isDisliked));
-      thumbsRatingRow.title = formatRatingLabel(actualVal);
     } else {
       thumbsRatingRow.classList.add('hidden');
       starRatingRow.classList.remove('hidden');
       paintStars(displayVal);
-      starRatingRow.title = formatRatingLabel(displayVal);
     }
   }
 
@@ -492,7 +490,7 @@ document.addEventListener('DOMContentLoaded', () => {
    * Toggle between Classic Flat, Wavy Squiggle, Minimal, and Classic Dot progress bar modes
    */
   function applyProgressBarStyle(style) {
-    progressBarStyle = ['flat', 'squiggle', 'minimal', 'dot'].includes(style) ? style : 'flat';
+    progressBarStyle = ['flat', 'squiggle', 'minimal', 'dot'].includes(style) ? style : 'squiggle';
     const isSquiggle = progressBarStyle === 'squiggle';
     const isMinimal = progressBarStyle === 'minimal';
     const isDot = progressBarStyle === 'dot';
@@ -657,7 +655,6 @@ document.addEventListener('DOMContentLoaded', () => {
       const nextText = text || '';
       if (el.dataset.metaText === nextText) return;
       el.dataset.metaText = nextText;
-      el.title = nextText;
 
       const inner = el.querySelector('.meta-scroll-inner');
       if (!inner) {
@@ -682,9 +679,6 @@ document.addEventListener('DOMContentLoaded', () => {
       trackArtist.removeAttribute('tabindex');
       trackAlbum.removeAttribute('role');
       trackAlbum.removeAttribute('tabindex');
-      trackTitle.title = 'Track Title';
-      trackArtist.title = 'Artist';
-      trackAlbum.title = 'Album';
       if (qualityPill) qualityPill.textContent = '';
       if (qualityPillRow) qualityPillRow.classList.add('hidden');
       updateArtwork('');
@@ -716,29 +710,23 @@ document.addEventListener('DOMContentLoaded', () => {
     if (canNavAlbum) {
       trackTitle.setAttribute('role', 'button');
       trackTitle.setAttribute('tabindex', '0');
-      trackTitle.title = `Go to album: ${state.album}`;
     } else {
       trackTitle.removeAttribute('role');
       trackTitle.removeAttribute('tabindex');
-      trackTitle.title = 'Track Title';
     }
     if (canNavArtist) {
       trackArtist.setAttribute('role', 'button');
       trackArtist.setAttribute('tabindex', '0');
-      trackArtist.title = `Go to artist: ${state.artist}`;
     } else {
       trackArtist.removeAttribute('role');
       trackArtist.removeAttribute('tabindex');
-      trackArtist.title = 'Artist';
     }
     if (canNavAlbum) {
       trackAlbum.setAttribute('role', 'button');
       trackAlbum.setAttribute('tabindex', '0');
-      trackAlbum.title = `Go to album: ${state.album}`;
     } else {
       trackAlbum.removeAttribute('role');
       trackAlbum.removeAttribute('tabindex');
-      trackAlbum.title = 'Album';
     }
 
     const qualityParts = [];
@@ -762,11 +750,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (state.isPlaying) {
       iconPlay.classList.add('hidden');
       iconPause.classList.remove('hidden');
-      btnPlayPause.title = 'Pause (MediaPlayPause)';
     } else {
       iconPlay.classList.remove('hidden');
       iconPause.classList.add('hidden');
-      btnPlayPause.title = 'Play (MediaPlayPause)';
     }
 
     const curTime = state.currentTime || 0;
@@ -1381,7 +1367,6 @@ document.addEventListener('DOMContentLoaded', () => {
       rowBtn.type = 'button';
       rowBtn.className = `queue-item${isSelected ? ' active' : ''}`;
       rowBtn.dataset.itemId = String(item.playQueueItemID);
-      rowBtn.title = `Play ${item.title}`;
       if (isSelected) {
         rowBtn.setAttribute('aria-current', 'true');
       }
@@ -1617,7 +1602,7 @@ document.addEventListener('DOMContentLoaded', () => {
       customAccentHex: DEFAULT_CUSTOM_HEX,
       popupBackground: 'aura',
       ratingMode: 'half_stars',
-      progressBarStyle: 'flat'
+      progressBarStyle: 'squiggle'
     })
     .then((data) => {
       accentColor = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
