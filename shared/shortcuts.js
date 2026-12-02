@@ -1,0 +1,113 @@
+/**
+ * Playkeys - Shared Popup In-Focus Keyboard Shortcuts
+ * Provides WASD-centered defaults, key serialization, and formatting shared
+ * between the popup controller and the options page.
+ */
+
+export const POPUP_SHORTCUT_ACTIONS = [
+  { id: 'playPause', label: 'Play / Pause', description: 'Toggle playback', defaultKey: 'Space' },
+  { id: 'volumeUp', label: 'Volume Up', description: 'Increase volume by 5%', defaultKey: 'KeyW' },
+  { id: 'volumeDown', label: 'Volume Down', description: 'Decrease volume by 5%', defaultKey: 'KeyS' },
+  { id: 'previous', label: 'Previous Track', description: 'Skip to previous item or restart', defaultKey: 'KeyA' },
+  { id: 'next', label: 'Next Track', description: 'Skip to next item', defaultKey: 'KeyD' },
+  { id: 'seekBack', label: 'Seek Back 10s', description: 'Rewind playback by 10 seconds', defaultKey: 'KeyQ' },
+  { id: 'seekForward', label: 'Seek Forward 10s', description: 'Advance playback by 10 seconds', defaultKey: 'KeyE' },
+  { id: 'toggleRepeat', label: 'Toggle Repeat', description: 'Cycle repeat mode', defaultKey: 'KeyR' },
+  { id: 'toggleShuffle', label: 'Toggle Shuffle', description: 'Toggle shuffle mode', defaultKey: 'KeyF' },
+  { id: 'toggleMute', label: 'Toggle Mute', description: 'Mute or unmute audio', defaultKey: 'KeyM' }
+];
+
+export const DEFAULT_POPUP_SHORTCUTS = Object.fromEntries(
+  POPUP_SHORTCUT_ACTIONS.map((item) => [item.id, item.defaultKey])
+);
+
+const MODIFIER_CODES = new Set([
+  'ShiftLeft',
+  'ShiftRight',
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+  'MetaLeft',
+  'MetaRight'
+]);
+
+const CODE_DISPLAY_MAP = {
+  Space: 'Space',
+  ArrowUp: '↑',
+  ArrowDown: '↓',
+  ArrowLeft: '←',
+  ArrowRight: '→',
+  Enter: 'Enter',
+  Backspace: 'Backspace',
+  Tab: 'Tab',
+  Minus: '-',
+  Equal: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Backquote: '`'
+};
+
+/**
+ * Normalize stored shortcut map against valid action IDs.
+ * Allows empty string '' to represent an explicitly unassigned shortcut.
+ * @param {object} rawMap
+ * @returns {Record<string, string>}
+ */
+export function resolvePopupShortcuts(rawMap) {
+  const resolved = { ...DEFAULT_POPUP_SHORTCUTS };
+  if (!rawMap || typeof rawMap !== 'object') return resolved;
+
+  for (const action of POPUP_SHORTCUT_ACTIONS) {
+    if (Object.prototype.hasOwnProperty.call(rawMap, action.id)) {
+      const val = rawMap[action.id];
+      resolved[action.id] = typeof val === 'string' ? val.trim() : '';
+    }
+  }
+  return resolved;
+}
+
+/**
+ * Serialize a KeyboardEvent into a canonical binding string (e.g. "KeyW", "Space", "Shift+ArrowLeft").
+ * Returns null for standalone modifier keys.
+ * @param {KeyboardEvent} event
+ * @returns {string|null}
+ */
+export function serializeKeyEvent(event) {
+  if (!event || !event.code || MODIFIER_CODES.has(event.code)) {
+    return null;
+  }
+  const parts = [];
+  if (event.ctrlKey) parts.push('Ctrl');
+  if (event.altKey) parts.push('Alt');
+  if (event.shiftKey) parts.push('Shift');
+  if (event.metaKey) parts.push('Meta');
+  parts.push(event.code);
+  return parts.join('+');
+}
+
+/**
+ * Format a canonical binding string into a human-friendly keycap label.
+ * @param {string} binding
+ * @returns {string}
+ */
+export function formatShortcutLabel(binding) {
+  if (!binding) return '';
+  const parts = binding.split('+');
+  const code = parts.pop();
+  let keyLabel = CODE_DISPLAY_MAP[code] || code;
+  if (/^Key([A-Z])$/.test(code)) {
+    keyLabel = code.slice(3);
+  } else if (/^Digit(\d)$/.test(code)) {
+    keyLabel = code.slice(5);
+  } else if (/^Numpad(\d)$/.test(code)) {
+    keyLabel = `Num ${code.slice(6)}`;
+  }
+  return [...parts, keyLabel].join(' + ');
+}

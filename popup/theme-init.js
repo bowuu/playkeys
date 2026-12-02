@@ -1,0 +1,38 @@
+/**
+ * Playkeys - Pre-Paint Theme Initializer
+ * Synchronously restores cached theme & accent tokens before first paint to prevent theme flash.
+ */
+(() => {
+  try {
+    const raw = localStorage.getItem('playkeys_theme_cache');
+    if (!raw) return;
+    const cached = JSON.parse(raw);
+    if (!cached || typeof cached !== 'object') return;
+
+    const themePref = cached.popupTheme || 'dark';
+    const resolved =
+      themePref === 'auto'
+        ? window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light'
+        : ['dark', 'light', 'black'].includes(themePref)
+          ? themePref
+          : 'dark';
+    document.documentElement.dataset.theme = resolved;
+
+    if (cached.popupBackground) {
+      document.documentElement.dataset.background = cached.popupBackground;
+    }
+    if (cached.tokens && typeof cached.tokens === 'object') {
+      const s = document.documentElement.style;
+      if (cached.tokens.accent) s.setProperty('--accent', cached.tokens.accent);
+      if (cached.tokens.hover) s.setProperty('--accent-hover', cached.tokens.hover);
+      if (cached.tokens.contrast) s.setProperty('--accent-contrast', cached.tokens.contrast);
+      if (cached.tokens.subtle) s.setProperty('--accent-subtle', cached.tokens.subtle);
+      if (cached.tokens.glow) s.setProperty('--accent-glow', cached.tokens.glow);
+      if (cached.tokens.borderActive) s.setProperty('--border-active', cached.tokens.borderActive);
+    }
+  } catch {
+    // Ignore storage parse errors
+  }
+})();

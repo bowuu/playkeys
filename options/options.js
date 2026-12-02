@@ -12,6 +12,13 @@ import {
   applyAccentToRoot,
   normalizeHex
 } from '../shared/accents.js';
+import {
+  POPUP_SHORTCUT_ACTIONS,
+  DEFAULT_POPUP_SHORTCUTS,
+  resolvePopupShortcuts,
+  serializeKeyEvent,
+  formatShortcutLabel
+} from '../shared/shortcuts.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   // Navigation references
@@ -47,11 +54,18 @@ document.addEventListener('DOMContentLoaded', () => {
   const ratingModeRadios = document.querySelectorAll('input[name="ratingMode"]');
   const progressBarStyleGrid = document.getElementById('progressBarStyleGrid');
   const progressBarStyleRadios = document.querySelectorAll('input[name="progressBarStyle"]');
+  const toolbarIndicatorGrid = document.getElementById('toolbarIndicatorGrid');
+  const toolbarIndicatorRadios = document.querySelectorAll('input[name="toolbarIndicatorStyle"]');
+  const popupShortcutsBody = document.getElementById('popupShortcutsBody');
+  const btnResetPopupShortcuts = document.getElementById('btnResetPopupShortcuts');
 
   // Server management references
   const addServerForm = document.getElementById('addServerForm');
   const serverUrlInput = document.getElementById('serverUrlInput');
   const originNotice = document.getElementById('originNotice');
+  const builtinServerRow = document.getElementById('builtinServerRow');
+  const builtinServerToggle = document.getElementById('builtinServerToggle');
+  const builtinServerBadges = document.getElementById('builtinServerBadges');
   const customServerList = document.getElementById('customServerList');
   const serverCountBadge = document.getElementById('serverCountBadge');
   const btnOpenChromeShortcuts = document.getElementById('btnOpenChromeShortcuts');
@@ -113,28 +127,225 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 5000);
   }
 
+  function createLaunchDefaultButton(serverId, activeDefaultId) {
+    const isDefault = serverId === activeDefaultId;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `launch-default-btn${isDefault ? ' is-default' : ''}`;
+    btn.textContent = isDefault ? 'Default Launch' : 'Set Default';
+    btn.setAttribute('aria-pressed', String(isDefault));
+    btn.title = isDefault
+      ? 'Used by the "Open Plex" button when no Plex tab is open'
+      : 'Set as default server for "Open Plex" button';
+    if (!isDefault) {
+      btn.addEventListener('click', async () => {
+        try {
+          await chrome.storage.sync.set({ defaultLaunchServerId: serverId });
+          showNotice('Default launch server updated.');
+          await loadServers();
+        } catch (err) {
+          console.warn('[Playkeys Options] Default launch update error:', err);
+        }
+      });
+    }
+    return btn;
+  }
+
+  async function getPermissionsById(servers) {
+    const permissionsById = new Map();
+    for (const s of servers) {
+      try {
+        permissionsById.set(
+          s.id,
+          await chrome.permissions.contains({ origins: [s.pattern] })
+        );
+      } catch {
+        permissionsById.set(s.id, false);
+      }
+    }
+    return permissionsById;
+  }
+
+  function resolveActiveServerConfig(servers, permissionsById, builtinEnabled, requestedDefaultId) {
+    const enabledCustom = servers.filter((s) => s.enabled !== false && permissionsById.get(s.id));
+    let nextBuiltinEnabled = builtinEnabled !== false;
+    if (!nextBuiltinEnabled && enabledCustom.length === 0) {
+      nextBuiltinEnabled = true;
+    }
+
+    const defaultIsValid =
+      (requestedDefaultId === 'builtin' && nextBuiltinEnabled) ||
+      enabledCustom.some((s) => s.id === requestedDefaultId);
+
+    const nextDefaultId = defaultIsValid
+      ? requestedDefaultId
+      : nextBuiltinEnabled
+        ? 'builtin'
+        : enabledCustom[0].id;
+
+    return { nextBuiltinEnabled, nextDefaultId, enabledCustom };
+  }
+
+  async function toggleCustomServerEnabled(server, enabled) {
+    try {
+      const data = await chrome.storage.sync.get({
+        customServers: [],
+        builtinServerEnabled: true,
+        defaultLaunchServerId: 'builtin'
+      });
+      const updatedServers = (data.customServers || []).map((s) =>
+        s.id === server.id ? { ...s, enabled } : s
+      );
+
+      const permissionsById = await getPermissionsById(updatedServers);
+      const { nextBuiltinEnabled, nextDefaultId } = resolveActiveServerConfig(
+        updatedServers,
+        permissionsById,
+        data.builtinServerEnabled !== false,
+        data.defaultLaunchServerId || 'builtin'
+      );
+
+      await chrome.storage.sync.set({
+        customServers: updatedServers,
+        builtinServerEnabled: nextBuiltinEnabled,
+        defaultLaunchServerId: nextDefaultId
+      });
+      await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
+
+      if (!enabled && nextBuiltinEnabled && data.builtinServerEnabled === false) {
+        showNotice(`Disabled ${server.displayName} and re-enabled Plex Web (app.plex.tv).`);
+      } else {
+        showNotice(`${enabled ? 'Enabled' : 'Disabled'} ${server.displayName || server.pattern}.`);
+      }
+      await loadServers();
+    } catch (err) {
+      console.error('[Playkeys Options] Toggle server error:', err);
+      showNotice(`Error updating server: ${err.message}`, true);
+    }
+  }
+
+  if (builtinServerToggle) {
+    builtinServerToggle.addEventListener('change', async () => {
+      const wantEnabled = builtinServerToggle.checked;
+      try {
+        const data = await chrome.storage.sync.get({
+          customServers: [],
+          defaultLaunchServerId: 'builtin'
+        });
+        const servers = data.customServers || [];
+        const permissionsById = await getPermissionsById(servers);
+
+        const requestedDefaultId = data.defaultLaunchServerId || 'builtin';
+        const { nextBuiltinEnabled, nextDefaultId } = resolveActiveServerConfig(
+          servers,
+          permissionsById,
+          wantEnabled,
+          requestedDefaultId
+        );
+
+        await chrome.storage.sync.set({
+          builtinServerEnabled: nextBuiltinEnabled,
+          defaultLaunchServerId: nextDefaultId
+        });
+        await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
+
+        showNotice(
+          nextBuiltinEnabled
+            ? 'Enabled Plex Web (app.plex.tv).'
+            : 'Disabled Plex Web (app.plex.tv).'
+        );
+        await loadServers();
+      } catch (err) {
+        console.error('[Playkeys Options] Built-in toggle error:', err);
+        showNotice(`Error updating app.plex.tv: ${err.message}`, true);
+      }
+    });
+  }
+
   /**
    * Load and render configured servers
    */
   async function loadServers() {
     try {
-      const data = await chrome.storage.sync.get({ customServers: [] });
+      const data = await chrome.storage.sync.get({
+        customServers: [],
+        builtinServerEnabled: true,
+        defaultLaunchServerId: 'builtin'
+      });
       const servers = data.customServers || [];
 
+      const permissionsById = await getPermissionsById(servers);
+
+      const rawBuiltinEnabled = data.builtinServerEnabled !== false;
+      const rawDefaultId = data.defaultLaunchServerId || 'builtin';
+      const { nextBuiltinEnabled: builtinEnabled, nextDefaultId: activeDefaultId, enabledCustom } =
+        resolveActiveServerConfig(servers, permissionsById, rawBuiltinEnabled, rawDefaultId);
+
+      if (builtinEnabled !== rawBuiltinEnabled || activeDefaultId !== rawDefaultId) {
+        await chrome.storage.sync.set({
+          builtinServerEnabled: builtinEnabled,
+          defaultLaunchServerId: activeDefaultId
+        });
+      }
+
+      const canDisableBuiltin = activeDefaultId !== 'builtin' && enabledCustom.length > 0;
+      if (builtinServerRow) {
+        builtinServerRow.classList.toggle('is-disabled', !builtinEnabled);
+      }
+      if (builtinServerToggle) {
+        builtinServerToggle.checked = builtinEnabled;
+        builtinServerToggle.disabled = builtinEnabled && !canDisableBuiltin;
+        builtinServerToggle.title =
+          builtinEnabled && !canDisableBuiltin
+            ? 'Set a custom server as Default Launch before disabling app.plex.tv'
+            : builtinEnabled
+              ? 'Disable Plex Web (app.plex.tv)'
+              : 'Enable Plex Web (app.plex.tv)';
+      }
+
+      if (builtinServerBadges) {
+        builtinServerBadges.replaceChildren();
+        const defaultTag = document.createElement('span');
+        defaultTag.className = `status-tag ${builtinEnabled ? 'default-tag' : 'disabled-tag'}`;
+        defaultTag.textContent = builtinEnabled ? 'Built-in (Scoped)' : 'Disabled';
+        builtinServerBadges.appendChild(defaultTag);
+        if (builtinEnabled && enabledCustom.length > 0) {
+          builtinServerBadges.appendChild(createLaunchDefaultButton('builtin', activeDefaultId));
+        }
+      }
+
+      const totalCount = servers.length + 1;
+      const enabledCount =
+        (builtinEnabled ? 1 : 0) + servers.filter((s) => s.enabled !== false).length;
       customServerList.innerHTML = '';
-      serverCountBadge.textContent = `${servers.length + 1} Server${servers.length === 0 ? '' : 's'}`;
+      serverCountBadge.textContent =
+        enabledCount === totalCount
+          ? `${totalCount} Server${totalCount === 1 ? '' : 's'}`
+          : `${enabledCount} / ${totalCount} Enabled`;
 
       if (servers.length === 0) {
         return;
       }
 
       for (const server of servers) {
-        const hasPermission = await chrome.permissions.contains({
-          origins: [server.pattern]
-        });
+        const hasPermission = Boolean(permissionsById.get(server.id));
+        const isEnabled = server.enabled !== false;
 
         const itemEl = document.createElement('div');
-        itemEl.className = 'server-item';
+        itemEl.className = `server-item${isEnabled ? '' : ' is-disabled'}`;
+
+        const mainEl = document.createElement('div');
+        mainEl.className = 'server-main';
+
+        const toggleEl = document.createElement('input');
+        toggleEl.type = 'checkbox';
+        toggleEl.className = 'server-enable-checkbox';
+        toggleEl.checked = isEnabled;
+        toggleEl.setAttribute('aria-label', `Enable ${server.displayName || 'custom server'}`);
+        toggleEl.title = isEnabled ? 'Disable this server' : 'Enable this server';
+        toggleEl.addEventListener('change', () => {
+          toggleCustomServerEnabled(server, toggleEl.checked);
+        });
 
         const infoEl = document.createElement('div');
         infoEl.className = 'server-info';
@@ -153,13 +364,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
         infoEl.appendChild(nameEl);
         infoEl.appendChild(patternEl);
+        mainEl.appendChild(toggleEl);
+        mainEl.appendChild(infoEl);
 
         const badgesEl = document.createElement('div');
         badgesEl.className = 'server-badges';
 
         const statusEl = document.createElement('span');
-        statusEl.className = `status-tag ${hasPermission ? 'granted-tag' : 'default-tag'}`;
-        statusEl.textContent = hasPermission ? 'Authorized' : 'Permission Revoked';
+        if (!hasPermission) {
+          statusEl.className = 'status-tag default-tag';
+          statusEl.textContent = 'Permission Revoked';
+        } else if (!isEnabled) {
+          statusEl.className = 'status-tag disabled-tag';
+          statusEl.textContent = 'Disabled';
+        } else {
+          statusEl.className = 'status-tag granted-tag';
+          statusEl.textContent = 'Authorized';
+        }
+
+        badgesEl.appendChild(statusEl);
+        if (hasPermission && isEnabled && server.id) {
+          badgesEl.appendChild(createLaunchDefaultButton(server.id, activeDefaultId));
+        }
 
         const removeBtn = document.createElement('button');
         removeBtn.type = 'button';
@@ -184,10 +410,9 @@ document.addEventListener('DOMContentLoaded', () => {
           removeServer(server);
         });
 
-        badgesEl.appendChild(statusEl);
         badgesEl.appendChild(removeBtn);
 
-        itemEl.appendChild(infoEl);
+        itemEl.appendChild(mainEl);
         itemEl.appendChild(badgesEl);
         customServerList.appendChild(itemEl);
       }
@@ -261,13 +486,28 @@ document.addEventListener('DOMContentLoaded', () => {
         console.warn('[Playkeys Options] Permission revoke notice:', permErr);
       }
 
-      const data = await chrome.storage.sync.get({ customServers: [], customOrigins: [] });
+      const data = await chrome.storage.sync.get({
+        customServers: [],
+        customOrigins: [],
+        builtinServerEnabled: true,
+        defaultLaunchServerId: 'builtin'
+      });
       const filteredServers = (data.customServers || []).filter((s) => s.id !== server.id);
       const filteredOrigins = (data.customOrigins || []).filter((orig) => orig !== server.pattern);
 
+      const permissionsById = await getPermissionsById(filteredServers);
+      const { nextBuiltinEnabled, nextDefaultId } = resolveActiveServerConfig(
+        filteredServers,
+        permissionsById,
+        data.builtinServerEnabled !== false,
+        data.defaultLaunchServerId || 'builtin'
+      );
+
       await chrome.storage.sync.set({
         customServers: filteredServers,
-        customOrigins: filteredOrigins
+        customOrigins: filteredOrigins,
+        builtinServerEnabled: nextBuiltinEnabled,
+        defaultLaunchServerId: nextDefaultId
       });
 
       await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
@@ -348,6 +588,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const VALID_BACKGROUNDS = new Set(['aura', 'gradient', 'solid', 'spotlight']);
   const VALID_RATING_MODES = new Set(['half_stars', 'whole_stars', 'thumbs', 'off']);
   const VALID_PROGRESS_STYLES = new Set(['flat', 'squiggle', 'minimal', 'dot']);
+  const VALID_INDICATOR_STYLES = new Set(['icon', 'badge', 'off']);
+  let currentPopupShortcuts = { ...DEFAULT_POPUP_SHORTCUTS };
+  let listeningShortcutActionId = null;
   let currentAccentId = DEFAULT_ACCENT_ID;
   let currentCustomHex = DEFAULT_CUSTOM_HEX;
   let pickerHsv = { h: 350, s: 0.74, v: 0.96 };
@@ -398,6 +641,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderPickerUi(hsv) {
     if (colorSvPad) {
       colorSvPad.style.backgroundColor = `hsl(${hsv.h}, 100%, 50%)`;
+      colorSvPad.setAttribute('aria-valuenow', String(Math.round(hsv.v * 100)));
       colorSvPad.setAttribute(
         'aria-valuetext',
         `Saturation ${Math.round(hsv.s * 100)}%, Brightness ${Math.round(hsv.v * 100)}%`
@@ -451,7 +695,9 @@ document.addEventListener('DOMContentLoaded', () => {
         customAccentHex: DEFAULT_CUSTOM_HEX,
         popupBackground: 'aura',
         ratingMode: 'half_stars',
-        progressBarStyle: 'squiggle'
+        progressBarStyle: 'squiggle',
+        toolbarIndicatorStyle: 'icon',
+        popupShortcuts: DEFAULT_POPUP_SHORTCUTS
       });
       const theme = VALID_THEMES.has(data.popupTheme) ? data.popupTheme : 'dark';
       const accentId = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
@@ -459,8 +705,12 @@ document.addEventListener('DOMContentLoaded', () => {
       const background = VALID_BACKGROUNDS.has(data.popupBackground) ? data.popupBackground : 'aura';
       const mode = VALID_RATING_MODES.has(data.ratingMode) ? data.ratingMode : 'half_stars';
       const style = VALID_PROGRESS_STYLES.has(data.progressBarStyle) ? data.progressBarStyle : 'squiggle';
+      const indicator = VALID_INDICATOR_STYLES.has(data.toolbarIndicatorStyle)
+        ? data.toolbarIndicatorStyle
+        : 'icon';
 
       currentAccentId = accentId;
+      currentPopupShortcuts = resolvePopupShortcuts(data.popupShortcuts);
       syncCustomAccentDisplay(customHex);
       applyAccentToRoot(accentId, customHex, 'dark');
 
@@ -469,6 +719,8 @@ document.addEventListener('DOMContentLoaded', () => {
       applyCardSelection(popupBackgroundGrid, popupBackgroundRadios, 'data-background', background);
       applyCardSelection(ratingModeGrid, ratingModeRadios, 'data-mode', mode);
       applyCardSelection(progressBarStyleGrid, progressBarStyleRadios, 'data-style', style);
+      applyCardSelection(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', indicator);
+      renderPopupShortcutsTable();
     } catch (err) {
       console.warn('[Playkeys Options] Preferences load error:', err);
     }
@@ -661,6 +913,118 @@ document.addEventListener('DOMContentLoaded', () => {
   bindCardPreference(popupBackgroundGrid, popupBackgroundRadios, 'data-background', 'popupBackground', VALID_BACKGROUNDS, 'aura', 'Background style saved.');
   bindCardPreference(ratingModeGrid, ratingModeRadios, 'data-mode', 'ratingMode', VALID_RATING_MODES, 'half_stars', 'Rating preference saved.');
   bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, 'squiggle', 'Progress bar style saved.');
+  bindCardPreference(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', 'toolbarIndicatorStyle', VALID_INDICATOR_STYLES, 'icon', 'Toolbar indicator saved.');
+
+  /**
+   * Render & Bind Customizable Popup Shortcuts
+   */
+  function renderPopupShortcutsTable() {
+    if (!popupShortcutsBody) return;
+    popupShortcutsBody.replaceChildren();
+
+    for (const action of POPUP_SHORTCUT_ACTIONS) {
+      const tr = document.createElement('tr');
+
+      const actionTd = document.createElement('td');
+      actionTd.className = 'action-cell';
+      actionTd.textContent = action.label;
+
+      const keyTd = document.createElement('td');
+      const bindBtn = document.createElement('button');
+      bindBtn.type = 'button';
+      const currentBinding = currentPopupShortcuts[action.id] || '';
+      const isListening = listeningShortcutActionId === action.id;
+      bindBtn.className = `shortcut-bind-btn${isListening ? ' is-listening' : ''}${!isListening && !currentBinding ? ' is-unassigned' : ''}`;
+      bindBtn.textContent = isListening
+        ? 'Press key...'
+        : currentBinding
+          ? formatShortcutLabel(currentBinding)
+          : 'Unassigned';
+      bindBtn.setAttribute('aria-label', `${action.label} shortcut: ${currentBinding ? formatShortcutLabel(currentBinding) : 'Unassigned'}. Click to change.`);
+
+      bindBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        listeningShortcutActionId = listeningShortcutActionId === action.id ? null : action.id;
+        renderPopupShortcutsTable();
+        if (listeningShortcutActionId) {
+          const activeBtn = popupShortcutsBody.querySelector('.shortcut-bind-btn.is-listening');
+          if (activeBtn) activeBtn.focus();
+        }
+      });
+
+      keyTd.appendChild(bindBtn);
+
+      const descTd = document.createElement('td');
+      descTd.textContent = action.description;
+
+      tr.appendChild(actionTd);
+      tr.appendChild(keyTd);
+      tr.appendChild(descTd);
+      popupShortcutsBody.appendChild(tr);
+    }
+  }
+
+  async function savePopupShortcuts(nextMap, toastMsg = 'Popup shortcut updated.') {
+    currentPopupShortcuts = resolvePopupShortcuts(nextMap);
+    renderPopupShortcutsTable();
+    try {
+      await chrome.storage.sync.set({ popupShortcuts: currentPopupShortcuts });
+      showPrefsToast(toastMsg);
+    } catch (err) {
+      console.warn('[Playkeys Options] popupShortcuts save error:', err);
+    }
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (!listeningShortcutActionId) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const targetId = listeningShortcutActionId;
+    if (e.key === 'Escape') {
+      listeningShortcutActionId = null;
+      renderPopupShortcutsTable();
+      return;
+    }
+
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      listeningShortcutActionId = null;
+      savePopupShortcuts({ ...currentPopupShortcuts, [targetId]: '' }, 'Popup shortcut cleared.');
+      return;
+    }
+
+    const combo = serializeKeyEvent(e);
+    if (!combo) return;
+
+    const updated = { ...currentPopupShortcuts };
+    let clearedActionLabel = '';
+    for (const action of POPUP_SHORTCUT_ACTIONS) {
+      if (action.id !== targetId && updated[action.id] === combo) {
+        updated[action.id] = '';
+        clearedActionLabel = action.label;
+      }
+    }
+    updated[targetId] = combo;
+    listeningShortcutActionId = null;
+    const msg = clearedActionLabel
+      ? `Bound ${formatShortcutLabel(combo)} (cleared ${clearedActionLabel}).`
+      : `Bound ${formatShortcutLabel(combo)}.`;
+    savePopupShortcuts(updated, msg);
+  });
+
+  document.addEventListener('click', () => {
+    if (listeningShortcutActionId) {
+      listeningShortcutActionId = null;
+      renderPopupShortcutsTable();
+    }
+  });
+
+  if (btnResetPopupShortcuts) {
+    btnResetPopupShortcuts.addEventListener('click', () => {
+      listeningShortcutActionId = null;
+      savePopupShortcuts({ ...DEFAULT_POPUP_SHORTCUTS }, 'Popup shortcuts reset to WASD defaults.');
+    });
+  }
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;

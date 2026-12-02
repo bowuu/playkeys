@@ -1,10 +1,10 @@
 /**
  * Playkeys - Background Service Worker (Manifest V3)
  * Handles tab discovery, session state persistence, auto-injection,
- * command routing, toolbar squircle badges, and tab focusing.
+ * command routing, dynamic toolbar state icons, and tab focusing.
  */
 
-import { isDefaultPlexUrl, matchesOriginPattern } from '../shared/servers.js';
+import { isDefaultPlexUrl, matchesConfiguredServer } from '../shared/servers.js';
 
 // In-memory cache hydrated from chrome.storage.session on service worker wake-up
 const tabStates = new Map();
@@ -17,20 +17,50 @@ const DYNAMIC_SCRIPT_MAIN_ID = 'playkeys-custom-origins-main';
 const DYNAMIC_SCRIPT_ISOLATED_ID = 'playkeys-custom-origins-isolated';
 const LEGACY_DYNAMIC_SCRIPT_ID = 'playkeys-custom-origins';
 
-// Serialized promise chains to avoid concurrent update races
+// Serialized promise chains & locks to avoid concurrent update races
 let badgeQueue = Promise.resolve();
 let dynamicScriptsQueue = Promise.resolve();
+const injectingTabs = new Map();
 
-// Badge appearance definitions
+// Cached preferences & toolbar state signature
+let toolbarIndicatorStyle = null; // 'icon' | 'badge' | 'off'
+let lastToolbarSignature = '';
+let lastRenderedVisualState = 'idle';
+let pendingIdleTimer = null;
+let immediateIdleUntil = 0;
+const IDLE_DEBOUNCE_MS = 900;
+
+const STATE_ICONS = {
+  idle: {
+    16: '/icons/icon16.png',
+    32: '/icons/icon32.png',
+    48: '/icons/icon48.png',
+    128: '/icons/icon128.png'
+  },
+  playing: {
+    16: '/icons/icon-playing16.png',
+    32: '/icons/icon-playing32.png',
+    48: '/icons/icon-playing48.png',
+    128: '/icons/icon-playing128.png'
+  },
+  paused: {
+    16: '/icons/icon-paused16.png',
+    32: '/icons/icon-paused32.png',
+    48: '/icons/icon-paused48.png',
+    128: '/icons/icon-paused128.png'
+  }
+};
+
+// Legacy badge appearance definitions (when user opts into Corner Badge)
 const BADGE_COLORS = {
-  PLAY_BG: '#E04F26',      // Playkeys Crimson Orange
-  PLAY_TEXT: '#FFFFFF',    // Crisp White for play
-  PAUSE_BG: '#475569',     // Cool Slate for pause distinction
-  PAUSE_TEXT: '#FFFFFF'    // Crisp White for pause bars
+  PLAY_BG: '#E04F26',
+  PLAY_TEXT: '#FFFFFF',
+  PAUSE_BG: '#475569',
+  PAUSE_TEXT: '#FFFFFF'
 };
 
 /**
- * Hydrate tabStates and lastActivePlexTabId from chrome.storage.session
+ * Hydrate tabStates and tab pointers from chrome.storage.session
  */
 async function ensureSessionLoaded() {
   if (sessionLoaded) return;
@@ -69,7 +99,7 @@ async function ensureSessionLoaded() {
 }
 
 /**
- * Persist tabStates and lastActivePlexTabId to chrome.storage.session
+ * Persist session state to chrome.storage.session
  */
 async function persistSessionState() {
   try {
@@ -88,16 +118,70 @@ async function persistSessionState() {
   }
 }
 
+/**
+ * Remove cached state and tab pointers for a closed or navigated tab
+ */
+function clearTabState(tabId, { clearPinned = false } = {}) {
+  let changed = false;
+  if (tabStates.delete(tabId)) changed = true;
+  if (lastActivePlexTabId === tabId) {
+    lastActivePlexTabId = null;
+    changed = true;
+  }
+  if (clearPinned && pinnedPlexTabId === tabId) {
+    pinnedPlexTabId = null;
+    changed = true;
+  }
+  return changed;
+}
+
 let cachedCustomOrigins = null;
+let cachedCustomServers = null;
+let cachedAllGrantedServers = null;
+let cachedBuiltinServerEnabled = null;
 
 function invalidateCustomOriginsCache() {
   cachedCustomOrigins = null;
+  cachedCustomServers = null;
+  cachedAllGrantedServers = null;
+  cachedBuiltinServerEnabled = null;
+}
+
+async function getBuiltinServerEnabled() {
+  if (cachedBuiltinServerEnabled !== null) return cachedBuiltinServerEnabled;
+  try {
+    const data = await chrome.storage.sync.get({ builtinServerEnabled: true });
+    cachedBuiltinServerEnabled = data.builtinServerEnabled !== false;
+  } catch {
+    cachedBuiltinServerEnabled = true;
+  }
+  return cachedBuiltinServerEnabled;
+}
+
+async function getToolbarIndicatorStyle() {
+  if (toolbarIndicatorStyle !== null) return toolbarIndicatorStyle;
+  try {
+    const data = await chrome.storage.sync.get({ toolbarIndicatorStyle: 'icon' });
+    toolbarIndicatorStyle = ['icon', 'badge', 'off'].includes(data.toolbarIndicatorStyle)
+      ? data.toolbarIndicatorStyle
+      : 'icon';
+  } catch {
+    toolbarIndicatorStyle = 'icon';
+  }
+  return toolbarIndicatorStyle;
 }
 
 if (chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'sync' && changes.customOrigins) {
+    if (area !== 'sync') return;
+    if (changes.customOrigins || changes.customServers || changes.builtinServerEnabled) {
       invalidateCustomOriginsCache();
+    }
+    if (changes.toolbarIndicatorStyle) {
+      const next = changes.toolbarIndicatorStyle.newValue;
+      toolbarIndicatorStyle = ['icon', 'badge', 'off'].includes(next) ? next : 'icon';
+      lastToolbarSignature = '';
+      refreshGlobalBadge();
     }
   });
 }
@@ -110,29 +194,37 @@ if (chrome.permissions?.onRemoved) {
 }
 
 /**
- * Get configured custom origins whose runtime host permissions are currently granted
+ * Get all configured custom servers whose runtime host permissions are currently granted (including disabled)
  */
-async function getGrantedCustomOrigins() {
-  if (cachedCustomOrigins !== null) return cachedCustomOrigins;
+async function getAllGrantedCustomServers() {
+  if (cachedAllGrantedServers !== null) return cachedAllGrantedServers;
 
   try {
-    const data = await chrome.storage.sync.get({ customOrigins: [] });
-    const configured = Array.isArray(data.customOrigins) ? data.customOrigins : [];
-    if (configured.length === 0) {
-      cachedCustomOrigins = [];
-      return cachedCustomOrigins;
+    const data = await chrome.storage.sync.get({ customServers: [], customOrigins: [] });
+    const servers = Array.isArray(data.customServers) ? data.customServers : [];
+    const origins = Array.isArray(data.customOrigins) ? data.customOrigins : [];
+
+    // Backfill patterns from customOrigins if any legacy entry lacks a customServers record
+    const serverByPattern = new Map();
+    for (const srv of servers) {
+      if (srv && srv.pattern) serverByPattern.set(srv.pattern, srv);
+    }
+    for (const origin of origins) {
+      if (origin && !serverByPattern.has(origin)) {
+        serverByPattern.set(origin, { pattern: origin, enabled: true });
+      }
     }
 
     const granted = [];
-    for (const origin of configured) {
+    for (const srv of serverByPattern.values()) {
       try {
-        const ok = await chrome.permissions.contains({ origins: [origin] });
-        if (ok) granted.push(origin);
+        const ok = await chrome.permissions.contains({ origins: [srv.pattern] });
+        if (ok) granted.push(srv);
       } catch {
         // Ignore malformed pattern
       }
     }
-    cachedCustomOrigins = granted;
+    cachedAllGrantedServers = granted;
     return granted;
   } catch (err) {
     console.warn('[Playkeys Background] Storage access error:', err);
@@ -141,61 +233,168 @@ async function getGrantedCustomOrigins() {
 }
 
 /**
- * Determine if a URL is an authorized Plex Web URL (built-in app.plex.tv or granted custom origin)
+ * Get configured and enabled custom servers whose runtime host permissions are currently granted
+ */
+async function getGrantedCustomServers() {
+  if (cachedCustomServers !== null) return cachedCustomServers;
+  const allGranted = await getAllGrantedCustomServers();
+  cachedCustomServers = allGranted.filter((srv) => srv.enabled !== false);
+  return cachedCustomServers;
+}
+
+/**
+ * Get configured and enabled custom origins whose runtime host permissions are currently granted
+ */
+async function getGrantedCustomOrigins() {
+  if (cachedCustomOrigins !== null) return cachedCustomOrigins;
+
+  const grantedServers = await getGrantedCustomServers();
+  cachedCustomOrigins = grantedServers.map((s) => s.pattern);
+  return cachedCustomOrigins;
+}
+
+/**
+ * Determine if a URL is an enabled, authorized Plex Web URL
  */
 async function isConfiguredPlexUrl(url) {
   if (!url || !/^https?:\/\//i.test(url)) return false;
-  if (isDefaultPlexUrl(url)) return true;
+  if (isDefaultPlexUrl(url)) {
+    return await getBuiltinServerEnabled();
+  }
 
-  const customOrigins = await getGrantedCustomOrigins();
-  return customOrigins.some((origin) => matchesOriginPattern(url, origin));
+  const customServers = await getGrantedCustomServers();
+  return customServers.some((server) => matchesConfiguredServer(url, server));
 }
 
 /**
- * Detect tabs that look like a local/self-hosted Plex server without granted permissions
+ * Determine if a URL matches a known server origin that the user explicitly disabled
  */
-function isLikelyUnconfiguredPlexUrl(url) {
+async function isKnownDisabledPlexUrl(url) {
   if (!url || !/^https?:\/\//i.test(url)) return false;
-  return url.includes(':32400') || url.includes('/web/index.html');
+  if (isDefaultPlexUrl(url)) {
+    return !(await getBuiltinServerEnabled());
+  }
+
+  const allGranted = await getAllGrantedCustomServers();
+  return allGranted.some(
+    (server) => server.enabled === false && matchesConfiguredServer(url, server)
+  );
 }
 
 /**
- * Serialize badge updates to keep icon text, background color, and title consistent
+ * Detect tabs that look like a local/self-hosted/reverse-proxied Plex server without granted permissions
+ */
+function isLikelyUnconfiguredPlexUrl(url, title = '') {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  return (
+    url.includes(':32400') ||
+    url.includes('/web/index.html') ||
+    /#!\/server\//i.test(url) ||
+    (/\/desktop(\/|$|\?|#)/i.test(url) && /\bplex\b/i.test(title))
+  );
+}
+
+/**
+ * Serialize toolbar icon/badge updates so icon, badge, and title stay consistent
  */
 function enqueueBadgeUpdate(task) {
   badgeQueue = badgeQueue.then(task).catch((err) => {
-    console.warn('[Playkeys Background] Badge update notice:', err);
+    console.warn('[Playkeys Background] Toolbar indicator notice:', err);
   });
   return badgeQueue;
 }
 
 /**
- * Apply toolbar squircle badge state
+ * Commit toolbar state icon (or optional legacy corner badge) with deduplication
  */
-async function applyToolbarBadge(state, emptyTitle = 'Playkeys (Idle)') {
-  if (!state || !state.hasMedia || (state.isPaused && !state.isPlaying && state.currentTime === 0)) {
+async function commitToolbarIndicator(style, visualState, title) {
+  const signature = `${style}|${visualState}|${title}`;
+  if (signature === lastToolbarSignature) return;
+  lastToolbarSignature = signature;
+  lastRenderedVisualState = visualState;
+
+  if (style === 'icon') {
     await chrome.action.setBadgeText({ text: '' });
-    await chrome.action.setTitle({ title: emptyTitle });
+    await chrome.action.setIcon({ path: STATE_ICONS[visualState] });
+    await chrome.action.setTitle({ title });
     return;
   }
 
-  if (state.isPlaying) {
+  if (style === 'off') {
+    await chrome.action.setBadgeText({ text: '' });
+    await chrome.action.setIcon({ path: STATE_ICONS.idle });
+    await chrome.action.setTitle({ title });
+    return;
+  }
+
+  // Legacy 'badge' mode
+  await chrome.action.setIcon({ path: STATE_ICONS.idle });
+  if (visualState === 'idle') {
+    await chrome.action.setBadgeText({ text: '' });
+  } else if (visualState === 'playing') {
     await chrome.action.setBadgeText({ text: '▶' });
     await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.PLAY_BG });
     if (chrome.action.setBadgeTextColor) {
       await chrome.action.setBadgeTextColor({ color: BADGE_COLORS.PLAY_TEXT });
     }
-    const metaTitle = state.title ? `${state.title}${state.artist ? ' - ' + state.artist : ''}` : 'Playing';
-    await chrome.action.setTitle({ title: `Playkeys: ▶ ${metaTitle}` });
-  } else if (state.isPaused) {
+  } else {
     await chrome.action.setBadgeText({ text: '\u0964\u0964' });
     await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.PAUSE_BG });
     if (chrome.action.setBadgeTextColor) {
       await chrome.action.setBadgeTextColor({ color: BADGE_COLORS.PAUSE_TEXT });
     }
-    const metaTitle = state.title ? `${state.title}${state.artist ? ' - ' + state.artist : ''}` : 'Paused';
-    await chrome.action.setTitle({ title: `Playkeys: ⏸ ${metaTitle}` });
   }
+  await chrome.action.setTitle({ title });
+}
+
+/**
+ * Apply toolbar state icon with brief idle debounce to prevent flicker during track skips
+ */
+async function applyToolbarIndicator(state, emptyTitle = 'Playkeys (Idle)', { immediateIdle = false } = {}) {
+  const style = await getToolbarIndicatorStyle();
+  const isIdle =
+    !state ||
+    !state.hasMedia ||
+    state.isEnded ||
+    (state.isPaused && !state.isPlaying && state.currentTime === 0);
+
+  let visualState = 'idle';
+  let title = emptyTitle;
+
+  if (!isIdle && state.isPlaying) {
+    visualState = 'playing';
+    const metaTitle = state.title ? `${state.title}${state.artist ? ' - ' + state.artist : ''}` : 'Playing';
+    title = `Playkeys: ▶ ${metaTitle}`;
+  } else if (!isIdle && state.isPaused) {
+    visualState = 'paused';
+    const metaTitle = state.title ? `${state.title}${state.artist ? ' - ' + state.artist : ''}` : 'Paused';
+    title = `Playkeys: ⏸ ${metaTitle}`;
+  }
+
+  if (visualState !== 'idle') {
+    if (pendingIdleTimer) {
+      clearTimeout(pendingIdleTimer);
+      pendingIdleTimer = null;
+    }
+    await commitToolbarIndicator(style, visualState, title);
+    return;
+  }
+
+  if (!immediateIdle && Date.now() >= immediateIdleUntil && lastRenderedVisualState === 'playing') {
+    if (!pendingIdleTimer) {
+      pendingIdleTimer = setTimeout(() => {
+        pendingIdleTimer = null;
+        refreshGlobalBadge({ immediateIdle: true });
+      }, IDLE_DEBOUNCE_MS);
+    }
+    return;
+  }
+
+  if (pendingIdleTimer) {
+    clearTimeout(pendingIdleTimer);
+    pendingIdleTimer = null;
+  }
+  await commitToolbarIndicator(style, 'idle', title);
 }
 
 /**
@@ -211,10 +410,7 @@ async function getValidPlexTab(tabId) {
   } catch {
     // Tab closed
   }
-  tabStates.delete(tabId);
-  if (lastActivePlexTabId === tabId) {
-    lastActivePlexTabId = null;
-  }
+  clearTabState(tabId, { clearPinned: true });
   return null;
 }
 
@@ -248,7 +444,7 @@ async function findBestCachedPlexTab() {
   // Priority 2: Paused tab with active media
   for (const tabId of orderedIds) {
     const state = tabStates.get(tabId);
-    if (state?.hasMedia) {
+    if (state?.hasMedia && !state?.isEnded) {
       const tab = await getValidPlexTab(tabId);
       if (tab) return tab;
     }
@@ -278,7 +474,7 @@ async function listOpenPlexTabs() {
         title: tab.title || 'Plex Web',
         url: tab.url,
         isPlaying: Boolean(state?.isPlaying),
-        hasMedia: Boolean(state?.hasMedia),
+        hasMedia: Boolean(state?.hasMedia && !state?.isEnded),
         trackTitle: state?.title || '',
         artist: state?.artist || ''
       });
@@ -288,52 +484,64 @@ async function listOpenPlexTabs() {
 }
 
 /**
- * Refresh the global toolbar badge using the highest-priority active Plex tab
+ * Refresh the global toolbar indicator using the highest-priority active Plex tab
  */
-async function refreshGlobalBadge() {
+async function refreshGlobalBadge({ immediateIdle = false } = {}) {
   return enqueueBadgeUpdate(async () => {
     const bestTab = await findBestCachedPlexTab();
     if (bestTab) {
       const state = tabStates.get(bestTab.id) || null;
-      await applyToolbarBadge(state, 'Playkeys (Idle)');
+      await applyToolbarIndicator(state, 'Playkeys (Idle)', { immediateIdle });
       return;
     }
 
     const tabs = await chrome.tabs.query({});
     for (const tab of tabs) {
       if (await isConfiguredPlexUrl(tab.url)) {
-        await applyToolbarBadge(tabStates.get(tab.id) || null, 'Playkeys');
+        await applyToolbarIndicator(tabStates.get(tab.id) || null, 'Playkeys', { immediateIdle });
         return;
       }
     }
 
-    await applyToolbarBadge(null, 'Playkeys (No Plex tab open)');
+    await applyToolbarIndicator(null, 'Playkeys (No Plex tab open)', { immediateIdle: true });
   });
 }
 
 /**
- * Ensure both main-world bridge and isolated content script are running in the target tab
+ * Ensure both main-world bridge and isolated content script are running in the target tab (deduplicated)
  */
 async function ensureScriptsInjected(tabId) {
-  try {
-    await chrome.tabs.sendMessage(tabId, { action: 'getState' });
-  } catch {
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ['content/main-bridge.js'],
-        world: 'MAIN'
-      });
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ['content/content.js'],
-        world: 'ISOLATED'
-      });
-      await new Promise((r) => setTimeout(r, 120));
-    } catch (err) {
-      console.warn('[Playkeys Background] Auto-inject notice for tab', tabId, err.message);
-    }
+  if (!tabId) return;
+  if (injectingTabs.has(tabId)) {
+    return injectingTabs.get(tabId);
   }
+
+  const job = (async () => {
+    try {
+      await chrome.tabs.sendMessage(tabId, { action: 'getState' });
+    } catch {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ['content/main-bridge.js'],
+          world: 'MAIN'
+        });
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ['content/content.js'],
+          world: 'ISOLATED'
+        });
+        await new Promise((r) => setTimeout(r, 120));
+      } catch (err) {
+        console.warn('[Playkeys Background] Auto-inject notice for tab', tabId, err.message);
+      }
+    }
+  })().finally(() => {
+    injectingTabs.delete(tabId);
+  });
+
+  injectingTabs.set(tabId, job);
+  return job;
 }
 
 /**
@@ -354,10 +562,6 @@ async function injectIntoAllOpenPlexTabs() {
 
 /**
  * Tab Discovery: Find the most appropriate authorized Plex tab
- * 1. Currently playing tab
- * 2. Tab with active/paused media
- * 3. Most recently active Plex tab
- * 4. Probe open Plex tabs to pick active playback or most recent open tab
  */
 async function discoverBestPlexTab() {
   const cachedBest = await findBestCachedPlexTab();
@@ -373,7 +577,6 @@ async function discoverBestPlexTab() {
 
   if (plexTabs.length === 0) return null;
 
-  // Probe tabs to rebuild state when service worker woke cold
   for (const tab of plexTabs) {
     await ensureScriptsInjected(tab.id);
     try {
@@ -390,7 +593,6 @@ async function discoverBestPlexTab() {
   const probedBest = await findBestCachedPlexTab();
   if (probedBest) return probedBest;
 
-  // Fallback: prefer an active tab in its window, otherwise first open Plex tab
   return plexTabs.find((t) => t.active) || plexTabs[0];
 }
 
@@ -420,24 +622,18 @@ async function focusTab(tabId, { preserveWindowOrder = false } = {}) {
 }
 
 /**
- * Send an action command to the active Plex tab
+ * Send a single action message to a specific tab, injecting scripts once if needed
  */
-async function dispatchPlayerAction(actionName, value = null) {
-  const tab = await discoverBestPlexTab();
-  if (!tab) {
-    console.log('[Playkeys Background] No active Plex tab found for command:', actionName);
-    return { success: false, error: 'No Plex tab found' };
-  }
-
+async function sendTabAction(tabId, actionName, value = null) {
   try {
-    return await chrome.tabs.sendMessage(tab.id, {
+    return await chrome.tabs.sendMessage(tabId, {
       action: actionName,
       value
     });
   } catch {
-    await ensureScriptsInjected(tab.id);
+    await ensureScriptsInjected(tabId);
     try {
-      return await chrome.tabs.sendMessage(tab.id, {
+      return await chrome.tabs.sendMessage(tabId, {
         action: actionName,
         value
       });
@@ -446,6 +642,101 @@ async function dispatchPlayerAction(actionName, value = null) {
       return { success: false, error: err.message };
     }
   }
+}
+
+/**
+ * Pause any other open Plex tabs that are currently playing before starting another tab
+ */
+async function pauseOtherPlayingPlexTabs(targetTabId) {
+  await ensureSessionLoaded();
+  const tabs = await chrome.tabs.query({});
+  const playingOthers = [];
+
+  for (const t of tabs) {
+    if (!t.id || t.id === targetTabId || t.discarded) continue;
+    if (!(await isConfiguredPlexUrl(t.url))) continue;
+    const cached = tabStates.get(t.id);
+    if (cached?.isPlaying || t.audible) {
+      playingOthers.push(t.id);
+    }
+  }
+
+  if (playingOthers.length === 0) return false;
+
+  await Promise.allSettled(
+    playingOthers.map(async (otherId) => {
+      await sendTabAction(otherId, 'pause');
+      const prev = tabStates.get(otherId);
+      if (prev) {
+        tabStates.set(otherId, {
+          ...prev,
+          isPlaying: false,
+          isPaused: true,
+          timestamp: Date.now()
+        });
+      }
+    })
+  );
+
+  return true;
+}
+
+/**
+ * Send an action command to the active (or targeted) Plex tab
+ */
+async function dispatchPlayerAction(actionName, value = null, { targetTabId = null } = {}) {
+  await ensureSessionLoaded();
+  const tab = Number.isInteger(targetTabId)
+    ? (await getValidPlexTab(targetTabId)) || (await discoverBestPlexTab())
+    : await discoverBestPlexTab();
+
+  if (!tab) {
+    console.log('[Playkeys Background] No active Plex tab found for command:', actionName);
+    return { success: false, error: 'No Plex tab found' };
+  }
+
+  if (Number.isInteger(targetTabId)) {
+    pinnedPlexTabId = tab.id;
+    lastActivePlexTabId = tab.id;
+  }
+
+  let effectiveAction = actionName;
+  let willStartPlayback = actionName === 'play' || actionName === 'playQueueItem';
+
+  if (actionName === 'playPause') {
+    const fresh = await sendTabAction(tab.id, 'getState');
+    const state = fresh && typeof fresh.isPlaying === 'boolean' ? fresh : tabStates.get(tab.id);
+    if (fresh && typeof fresh.isPlaying === 'boolean') {
+      tabStates.set(tab.id, fresh);
+    }
+    if (!state?.isPlaying) {
+      willStartPlayback = true;
+      effectiveAction = 'play';
+    }
+  }
+
+  if (willStartPlayback) {
+    const pausedOthers = await pauseOtherPlayingPlexTabs(tab.id);
+    lastActivePlexTabId = tab.id;
+    if (pausedOthers) {
+      await new Promise((r) => setTimeout(r, 80));
+      lastActivePlexTabId = tab.id;
+    }
+  }
+
+  const result = await sendTabAction(tab.id, effectiveAction, value);
+
+  if (willStartPlayback && result?.success !== false) {
+    const updated = await sendTabAction(tab.id, 'getState');
+    if (updated && typeof updated.isPlaying === 'boolean') {
+      tabStates.set(tab.id, updated);
+    }
+    lastActivePlexTabId = tab.id;
+    await persistSessionState();
+    await refreshGlobalBadge();
+  }
+
+  return result;
 }
 
 /**
@@ -463,7 +754,9 @@ chrome.commands.onCommand.addListener(async (command) => {
       await dispatchPlayerAction('previous');
       break;
     case 'stop_playback':
+      immediateIdleUntil = Date.now() + 1200;
       await dispatchPlayerAction('stop');
+      await refreshGlobalBadge({ immediateIdle: true });
       break;
     case 'volume_up':
       await dispatchPlayerAction('volumeUp');
@@ -473,6 +766,12 @@ chrome.commands.onCommand.addListener(async (command) => {
       break;
     case 'toggle_mute':
       await dispatchPlayerAction('toggleMute');
+      break;
+    case 'seek_forward':
+      await dispatchPlayerAction('seekBy', 15);
+      break;
+    case 'seek_backward':
+      await dispatchPlayerAction('seekBy', -15);
       break;
     default:
       console.warn('[Playkeys Background] Unknown command:', command);
@@ -488,21 +787,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender.tab ? sender.tab.id : null;
 
   switch (message.type) {
+    case 'VERIFY_PLEX_TAB': {
+      (async () => {
+        const tabUrl = sender.tab?.url || '';
+        const authorized = await isConfiguredPlexUrl(tabUrl);
+        sendResponse({ authorized });
+      })();
+      return true;
+    }
+
     case 'PLEX_STATE_UPDATE': {
       (async () => {
         await ensureSessionLoaded();
-        if (tabId) {
+        const tabUrl = sender.tab?.url || '';
+        if (tabId && (await isConfiguredPlexUrl(tabUrl))) {
           tabStates.set(tabId, message.state);
           const anotherTabPlaying = Array.from(tabStates.entries()).some(
             ([id, st]) => id !== tabId && st?.isPlaying
           );
-          if (message.state?.isPlaying || message.state?.hasMedia || !anotherTabPlaying) {
+          const hasDifferentPin = Boolean(pinnedPlexTabId && pinnedPlexTabId !== tabId);
+          if (
+            message.state?.isPlaying ||
+            (!hasDifferentPin && (message.state?.hasMedia || !anotherTabPlaying))
+          ) {
             lastActivePlexTabId = tabId;
           }
+
           await persistSessionState();
           await refreshGlobalBadge();
+          sendResponse({ received: true });
+        } else {
+          sendResponse({ received: false, ignored: true });
         }
-        sendResponse({ received: true });
       })();
       return true;
     }
@@ -511,13 +827,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       (async () => {
         await ensureSessionLoaded();
         if (tabId) {
-          tabStates.delete(tabId);
-          if (lastActivePlexTabId === tabId) {
-            lastActivePlexTabId = null;
-          }
-          if (pinnedPlexTabId === tabId) {
-            pinnedPlexTabId = null;
-          }
+          // Preserve pinnedPlexTabId across page reloads; tabs.onRemoved / non-Plex navigation clears it
+          clearTabState(tabId, { clearPinned: false });
           await persistSessionState();
           await refreshGlobalBadge();
         }
@@ -533,7 +844,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const allTabs = await chrome.tabs.query({});
           let unconfiguredPlexTab = null;
           for (const t of allTabs) {
-            if (t.url && isLikelyUnconfiguredPlexUrl(t.url) && !(await isConfiguredPlexUrl(t.url))) {
+            if (
+              t.url &&
+              isLikelyUnconfiguredPlexUrl(t.url, t.title || '') &&
+              !(await isConfiguredPlexUrl(t.url)) &&
+              !(await isKnownDisabledPlexUrl(t.url))
+            ) {
               unconfiguredPlexTab = t;
               break;
             }
@@ -552,7 +868,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         let state = tabStates.get(tab.id) || null;
         const hadCachedState = Boolean(state);
-        if (!state || (state.isPlaying && Date.now() - (state.timestamp || 0) > 400)) {
+        if (
+          message.forceFresh ||
+          !state ||
+          (state.isPlaying && Date.now() - (state.timestamp || 0) > 400)
+        ) {
           try {
             const freshState = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
             if (freshState) {
@@ -601,7 +921,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     case 'EXECUTE_PLAYER_ACTION': {
       (async () => {
-        const result = await dispatchPlayerAction(message.action, message.value);
+        const targetTabId = Number.isInteger(message.tabId) ? message.tabId : null;
+        const result = await dispatchPlayerAction(message.action, message.value, { targetTabId });
         sendResponse(result);
       })();
       return true;
@@ -633,12 +954,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ success: true, reused: true });
             return;
           }
-          const requestedHeight = Number(message.height) || 558;
+          const requestedHeight = Number(message.height) || 618;
           const created = await chrome.windows.create({
             url: popoutUrl,
             type: 'popup',
-            width: 352,
-            height: Math.max(400, Math.min(680, requestedHeight))
+            width: 396,
+            height: Math.max(460, Math.min(720, requestedHeight))
           });
           if (created?.id) {
             setTimeout(() => {
@@ -656,10 +977,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     case 'SYNC_CUSTOM_ORIGINS': {
       (async () => {
+        await ensureSessionLoaded();
         invalidateCustomOriginsCache();
         await updateDynamicContentScripts();
+        try {
+          const allTabs = await chrome.tabs.query({});
+          let stateChanged = false;
+          for (const t of allTabs) {
+            if (!t.id || !t.url) continue;
+            if (!(await isConfiguredPlexUrl(t.url))) {
+              if (clearTabState(t.id, { clearPinned: true })) {
+                stateChanged = true;
+              }
+              chrome.tabs.sendMessage(t.id, { action: 'disableIfUnauthorized' }).catch(() => {});
+            }
+          }
+          if (stateChanged) {
+            await persistSessionState();
+          }
+        } catch (err) {
+          console.warn('[Playkeys Background] Tab deactivation sync notice:', err);
+        }
         await injectIntoAllOpenPlexTabs();
-        await refreshGlobalBadge();
+        await refreshGlobalBadge({ immediateIdle: true });
         sendResponse({ success: true });
       })();
       return true;
@@ -722,16 +1062,9 @@ function updateDynamicContentScripts() {
  */
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ensureSessionLoaded();
-  if (tabStates.has(tabId) || lastActivePlexTabId === tabId || pinnedPlexTabId === tabId) {
-    tabStates.delete(tabId);
-    if (lastActivePlexTabId === tabId) {
-      lastActivePlexTabId = null;
-    }
-    if (pinnedPlexTabId === tabId) {
-      pinnedPlexTabId = null;
-    }
+  if (clearTabState(tabId, { clearPinned: true })) {
     await persistSessionState();
-    await refreshGlobalBadge();
+    await refreshGlobalBadge({ immediateIdle: true });
   }
 });
 
@@ -745,14 +1078,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
   if (changeInfo.url) {
     const isPlex = await isConfiguredPlexUrl(changeInfo.url);
-    if (!isPlex && (tabStates.has(tabId) || lastActivePlexTabId === tabId || pinnedPlexTabId === tabId)) {
-      tabStates.delete(tabId);
-      if (lastActivePlexTabId === tabId) {
-        lastActivePlexTabId = null;
-      }
-      if (pinnedPlexTabId === tabId) {
-        pinnedPlexTabId = null;
-      }
+    if (!isPlex && clearTabState(tabId, { clearPinned: true })) {
       await persistSessionState();
       await refreshGlobalBadge();
     }

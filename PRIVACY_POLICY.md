@@ -1,6 +1,6 @@
 # Privacy Policy for Playkeys for Plex Web
 
-**Last Updated:** December 1, 2026
+**Last Updated:** December 2, 2026
 
 Playkeys for Plex Web ("the Extension") is an open-source Manifest V3 browser extension designed to provide global keyboard shortcuts, playback indicators, and media flyout controls specifically for Plex Web (`app.plex.tv`) and user-authorized custom Plex Media Servers.
 
@@ -14,7 +14,7 @@ Playkeys **does NOT collect, record, track, transmit, or monetize any user data*
 Specifically:
 - **No Personal Information:** We do not collect, store, or transmit names, email addresses, IP addresses, Plex account credentials, or session tokens (any token observed locally in page memory is used strictly in-browser to render queue artwork and metadata and is never persisted or sent externally).
 - **No Browsing History:** We do not track websites visited or history outside of detecting the active Plex Web tab for playback routing.
-- **No Media Consumption Analytics:** We do not track, log, or store what you watch or listen to. Media metadata (track title, artist, album, duration, artwork) is queried strictly in real-time in memory to populate the local popup UI and toolbar badge.
+- **No Media Consumption Analytics:** We do not track, log, or store what you watch or listen to. Media metadata (track title, artist, album, duration, artwork) is queried strictly in real-time in memory to populate the local popup UI and toolbar status icon.
 - **No Third-Party Telemetry:** Playkeys contains zero third-party analytics (no Google Analytics, Mixpanel, Sentry, etc.), zero advertising networks, zero cookies, and zero external trackers.
 
 All operations and messaging occur 100% locally on your machine between your browser tabs and the background service worker.
@@ -27,7 +27,7 @@ Playkeys requests only the absolute minimum permissions necessary to fulfill its
 
 | Permission | Scope | Justification & Usage |
 | :--- | :--- | :--- |
-| `commands` | Global / Browser | Enables native media keyboard shortcuts (`MediaPlayPause`, `MediaNextTrack`, `MediaPrevTrack`, `MediaStop`, and volume keys) to control Plex Web even when minimized. |
+| `commands` | Global / Browser | Enables native media keyboard shortcuts (`MediaPlayPause`, `MediaNextTrack`, `MediaPrevTrack`, `MediaStop`, volume, mute, and seek keys) to control Plex Web even when minimized. |
 | `storage` | Local (`chrome.storage.sync`) | Persists your configured custom server origins and UI preferences across your synchronized browser sessions. No personal data is stored. |
 | `tabs` | Local | Identifies open tabs running Plex Web to forward media commands and support one-click window focusing from the popup flyout. |
 | `scripting` | Dynamic Injection | Dynamically registers content scripts on custom Plex Media Server origins that you explicitly authorize at runtime. |
@@ -54,7 +54,7 @@ Playkeys requests only the absolute minimum permissions necessary to fulfill its
 
 ## 5. Compliance with Google Chrome Web Store Policies
 
-- **Single Purpose:** Playkeys has a single, transparent purpose: providing keyboard media controls, playback badges, and flyout management for Plex Web players.
+- **Single Purpose:** Playkeys has a single, transparent purpose: providing keyboard media controls, dynamic playback status indicators, and flyout management for Plex Web players.
 - **Limited Use Disclosure:** Use of information received from Chrome APIs adheres to the Chrome Web Store User Data Policy, including the Limited Use requirements.
 - **No Remote Code Execution:** All code is bundled within the extension package; no remote scripts, external CDNs, or obfuscated evaluation scripts are used.
 

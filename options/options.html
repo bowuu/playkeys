@@ -23,7 +23,7 @@
           </svg>
           <div class="brand-text">
             <h2>Playkeys</h2>
-            <span class="version-tag">for Plex Web &bull; v1.2.1</span>
+            <span class="version-tag">for Plex Web &bull; v1.3.0</span>
           </div>
         </div>
       </div>
@@ -94,12 +94,21 @@
 
           <div class="server-list">
             <!-- Default Plex Web -->
-            <div class="server-item system-default">
-              <div class="server-info">
-                <div class="server-name">Plex Web (app.plex.tv)</div>
-                <div class="server-pattern">https://app.plex.tv/*</div>
+            <div id="builtinServerRow" class="server-item system-default">
+              <div class="server-main">
+                <input
+                  type="checkbox"
+                  id="builtinServerToggle"
+                  class="server-enable-checkbox"
+                  checked
+                  aria-label="Enable Plex Web (app.plex.tv)"
+                />
+                <div class="server-info">
+                  <div class="server-name">Plex Web (app.plex.tv)</div>
+                  <div class="server-pattern">https://app.plex.tv/*</div>
+                </div>
               </div>
-              <div class="server-badges">
+              <div id="builtinServerBadges" class="server-badges">
                 <span class="status-tag default-tag">Built-in (Scoped)</span>
               </div>
             </div>
@@ -179,7 +188,7 @@
                 </div>
 
                 <div id="customColorPopover" class="color-popover hidden" role="dialog" aria-label="Custom accent color picker">
-                  <div id="colorSvPad" class="color-sv-pad" tabindex="0" role="slider" aria-label="Color saturation and brightness" aria-valuetext="Saturation and brightness">
+                  <div id="colorSvPad" class="color-sv-pad" tabindex="0" role="slider" aria-label="Color saturation and brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="74" aria-valuetext="Saturation and brightness">
                     <div class="color-sv-white"></div>
                     <div class="color-sv-black"></div>
                     <div id="colorSvThumb" class="color-sv-thumb"></div>
@@ -365,6 +374,37 @@
             </label>
           </div>
         </div>
+
+        <div class="card">
+          <h3>Toolbar Status Indicator</h3>
+          <p class="card-caption">Choose how playback status is shown on the Chrome toolbar icon.</p>
+
+          <div id="toolbarIndicatorGrid" class="rating-mode-grid toolbar-indicator-grid">
+            <label class="mode-card" data-indicator="icon">
+              <div class="mode-card-header">
+                <span class="mode-card-title">Dynamic State Icon</span>
+                <input type="radio" name="toolbarIndicatorStyle" value="icon" />
+              </div>
+              <span class="mode-card-desc">Switches the keycap icon cleanly between Idle, Playing, and Paused.</span>
+            </label>
+
+            <label class="mode-card" data-indicator="badge">
+              <div class="mode-card-header">
+                <span class="mode-card-title">Corner Squircle Badge</span>
+                <input type="radio" name="toolbarIndicatorStyle" value="badge" />
+              </div>
+              <span class="mode-card-desc">Classic corner badge overlay on top of the extension icon.</span>
+            </label>
+
+            <label class="mode-card" data-indicator="off">
+              <div class="mode-card-header">
+                <span class="mode-card-title">Static Icon Only</span>
+                <input type="radio" name="toolbarIndicatorStyle" value="off" />
+              </div>
+              <span class="mode-card-desc">Keep the default Playkeys icon without playback indicators.</span>
+            </label>
+          </div>
+        </div>
       </section>
 
       <!-- Section: Global Shortcuts -->
@@ -407,7 +447,7 @@
                 <td class="action-cell">Stop Playback</td>
                 <td class="shortcut-cell"><kbd>MediaStop</kbd></td>
                 <td><span class="scope-pill global">Global</span></td>
-                <td>Stop playback and clear toolbar badge</td>
+                <td>Stop playback and reset toolbar icon</td>
               </tr>
               <tr data-command="volume_up">
                 <td class="action-cell">Volume Up</td>
@@ -427,6 +467,18 @@
                 <td><span class="scope-pill in-chrome">Chrome</span></td>
                 <td>Mute / Unmute audio output</td>
               </tr>
+              <tr data-command="seek_forward">
+                <td class="action-cell">Seek Forward 15s</td>
+                <td class="shortcut-cell"><span class="unassigned-key">Unassigned</span></td>
+                <td><span class="scope-pill in-chrome">Chrome</span></td>
+                <td>Jump forward 15 seconds</td>
+              </tr>
+              <tr data-command="seek_backward">
+                <td class="action-cell">Seek Back 15s</td>
+                <td class="shortcut-cell"><span class="unassigned-key">Unassigned</span></td>
+                <td><span class="scope-pill in-chrome">Chrome</span></td>
+                <td>Jump back 15 seconds</td>
+              </tr>
             </tbody>
           </table>
 
@@ -436,6 +488,27 @@
               Open Chrome Shortcuts Settings
             </button>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-row">
+            <div>
+              <h3>Popup Shortcuts (When Focused)</h3>
+              <p class="card-caption mb-0">Click any key button to rebind (WASD-centered by default). Press Backspace/Delete to clear, or 1–5 anytime in the popup to rate tracks.</p>
+            </div>
+            <button type="button" id="btnResetPopupShortcuts" class="btn-secondary">Reset Defaults</button>
+          </div>
+
+          <table class="shortcuts-table">
+            <thead>
+              <tr>
+                <th>Action</th>
+                <th>Key</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody id="popupShortcutsBody"></tbody>
+          </table>
         </div>
       </section>
 
@@ -451,10 +524,10 @@
           <p class="about-p">Playkeys only requests access to <span class="code-pill">https://app.plex.tv/*</span> by default. Custom local and remote server origins are only requested on-demand when explicitly configured by you.</p>
 
           <h3 class="mt-4">Zero-Data Collection & Privacy</h3>
-          <p class="about-p">Playkeys does not collect, record, track, transmit, or monetize any personal information, media history, or browsing activity. All state synchronizations operate strictly locally between your active browser tabs and the background worker.</p>
+          <p class="about-p">Playkeys does not collect, record, track, transmit, or monetize any personal information, media history, or browsing activity. All state synchronizations operate strictly locally between your active Plex server tab and the extension.</p>
 
-          <h3 class="mt-4">Toolbar Squircle Badge</h3>
-          <p class="about-p">The badge dynamically indicates playback state (<span class="code-pill">▶</span> for playing, <span class="code-pill">⏸</span> for paused) and completely clears whenever playback finishes, stops, or your Plex tab closes.</p>
+          <h3 class="mt-4">Toolbar Status Indicator</h3>
+          <p class="about-p">The toolbar icon dynamically reflects playback state (centered ember play keycap when playing, muted slate-bordered pause keycap when paused) and returns to the idle Playkeys keycap whenever playback finishes, stops, or your Plex tab closes.</p>
 
           <div class="trademark-notice mt-4">
             <strong>Trademark Disclaimer:</strong> Plex is a registered trademark of Plex, Inc. Playkeys is an independently developed open-source browser extension and is not affiliated with, endorsed by, or sponsored by Plex, Inc.
