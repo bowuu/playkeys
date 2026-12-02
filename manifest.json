@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Playkeys for Plex Web",
   "short_name": "Playkeys",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minimum_chrome_version": "111",
   "description": "Global keyboard shortcuts, native squircle playback badge, and popup flyout controls for Plex Web and custom Plex servers.",
   "icons": {
