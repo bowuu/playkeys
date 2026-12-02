@@ -451,14 +451,14 @@ document.addEventListener('DOMContentLoaded', () => {
         customAccentHex: DEFAULT_CUSTOM_HEX,
         popupBackground: 'aura',
         ratingMode: 'half_stars',
-        progressBarStyle: 'flat'
+        progressBarStyle: 'squiggle'
       });
       const theme = VALID_THEMES.has(data.popupTheme) ? data.popupTheme : 'dark';
       const accentId = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
       const customHex = normalizeHex(data.customAccentHex, DEFAULT_CUSTOM_HEX);
       const background = VALID_BACKGROUNDS.has(data.popupBackground) ? data.popupBackground : 'aura';
       const mode = VALID_RATING_MODES.has(data.ratingMode) ? data.ratingMode : 'half_stars';
-      const style = VALID_PROGRESS_STYLES.has(data.progressBarStyle) ? data.progressBarStyle : 'flat';
+      const style = VALID_PROGRESS_STYLES.has(data.progressBarStyle) ? data.progressBarStyle : 'squiggle';
 
       currentAccentId = accentId;
       syncCustomAccentDisplay(customHex);
@@ -660,7 +660,7 @@ document.addEventListener('DOMContentLoaded', () => {
   bindCardPreference(popupThemeGrid, popupThemeRadios, 'data-theme', 'popupTheme', VALID_THEMES, 'dark', 'Theme preference saved.');
   bindCardPreference(popupBackgroundGrid, popupBackgroundRadios, 'data-background', 'popupBackground', VALID_BACKGROUNDS, 'aura', 'Background style saved.');
   bindCardPreference(ratingModeGrid, ratingModeRadios, 'data-mode', 'ratingMode', VALID_RATING_MODES, 'half_stars', 'Rating preference saved.');
-  bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, 'flat', 'Progress bar style saved.');
+  bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, 'squiggle', 'Progress bar style saved.');
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
