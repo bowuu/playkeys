@@ -1,0 +1,797 @@
+#!/usr/bin/env node
+/**
+ * Playkeys UI Layout & Visual Contact-Sheet Check (Zero external dependencies)
+ * Runs against Chrome/Edge CDP using Node's built-in http + WebSocket modules.
+ * Usage: node tests/ui-check.mjs [--no-sheet]
+ */
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+const OUTPUT_DIR = path.join(__dirname, 'output');
+const SKIP_SHEET = process.argv.includes('--no-sheet');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+};
+
+const SAMPLE_ARTWORK_SVG = encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <defs>
+      <radialGradient id="g" cx="50%" cy="50%" r="55%">
+        <stop offset="0%" stop-color="#f59e0b"/>
+        <stop offset="45%" stop-color="#e04f26"/>
+        <stop offset="100%" stop-color="#1e293b"/>
+      </radialGradient>
+    </defs>
+    <rect width="256" height="256" fill="#0f172a"/>
+    <circle cx="128" cy="128" r="96" fill="url(#g)" opacity="0.9"/>
+    <circle cx="128" cy="128" r="32" fill="#0f172a"/>
+  </svg>`
+);
+const SAMPLE_ARTWORK_URL = `data:image/svg+xml;charset=utf-8,${SAMPLE_ARTWORK_SVG}`;
+
+function findChromeBinary() {
+  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) {
+    return process.env.CHROME_PATH;
+  }
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+          path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        ]
+      : process.platform === 'darwin'
+        ? [
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+          ]
+        : ['google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge'];
+
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (candidate.includes(path.sep) || candidate.includes('/')) {
+      if (fs.existsSync(candidate)) return candidate;
+    } else {
+      return candidate;
+    }
+  }
+  throw new Error('Could not find Chrome/Edge binary. Set CHROME_PATH env var.');
+}
+
+function startStaticServer() {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '');
+      const filePath = path.join(ROOT, safePath === '/' ? 'popup/popup.html' : safePath);
+      if (!filePath.startsWith(ROOT) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function launchChrome(chromePath, userDataDir) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${userDataDir}`,
+      'about:blank',
+    ];
+    const proc = spawn(chromePath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    const timeout = setTimeout(() => {
+      proc.kill();
+      reject(new Error(`Timed out waiting for Chrome DevTools WS URL.\n${stderr}`));
+    }, 10000);
+
+    const onData = (chunk) => {
+      stderr += chunk.toString();
+      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) {
+        clearTimeout(timeout);
+        resolve({ proc, browserWsUrl: match[1] });
+      }
+    };
+    proc.stderr.on('data', onData);
+    proc.stdout.on('data', onData);
+    proc.on('error', (err) => {
+      clearTimeout(timeout);
+      reject(err);
+    });
+  });
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.events = new Map();
+  }
+
+  async connect() {
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', resolve, { once: true });
+      this.ws.addEventListener('error', (e) => reject(e.error || new Error('WebSocket error')), { once: true });
+    });
+    this.ws.addEventListener('message', (msg) => {
+      const data = JSON.parse(msg.data);
+      if (data.id && this.pending.has(data.id)) {
+        const { resolve, reject } = this.pending.get(data.id);
+        this.pending.delete(data.id);
+        if (data.error) reject(new Error(`${data.error.message} (${data.error.code})`));
+        else resolve(data.result);
+      } else if (data.method) {
+        const listeners = this.events.get(data.method) || [];
+        listeners.forEach((fn) => fn(data.params));
+      }
+    });
+  }
+
+  on(method, fn) {
+    const list = this.events.get(method) || [];
+    list.push(fn);
+    this.events.set(method, list);
+  }
+
+  send(method, params = {}, sessionId = undefined) {
+    const id = this.nextId++;
+    const payload = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify(payload));
+    });
+  }
+
+  close() {
+    this.ws.close();
+  }
+}
+
+function buildChromeMockScript(scenario) {
+  const cfg = JSON.stringify({
+    storage: {
+      popupTheme: scenario.theme || 'dark',
+      popupBackground: scenario.background || 'aura',
+      ratingMode: scenario.ratingMode || 'half_stars',
+      progressBarStyle: scenario.progressStyle || 'squiggle',
+      accentColor: scenario.accentColor || 'ember',
+      customAccentHex: '#f43f5e',
+      toolbarIndicatorStyle: 'icon',
+      customServers: [],
+      customOrigins: [],
+      builtinServerEnabled: true,
+      defaultLaunchServerId: 'builtin',
+      popupShortcuts: {},
+    },
+    hasTab: scenario.hasTab !== false,
+    unconfiguredTab: scenario.unconfiguredTab || null,
+    canRate: scenario.canRate !== false,
+    userRating: scenario.userRating ?? 0,
+    hasMedia: scenario.hasMedia !== false,
+    isPlaying: scenario.isPlaying ?? true,
+    audioCodec: scenario.audioCodec ?? 'MP3',
+    bitrate: scenario.bitrate ?? 274,
+    artworkUrl: scenario.artworkUrl ?? SAMPLE_ARTWORK_URL,
+  });
+
+  return `(() => {
+    const CFG = ${cfg};
+    try { localStorage.removeItem('playkeys_theme_cache'); } catch {}
+
+    const activeTab = CFG.hasTab
+      ? { id: 101, url: 'https://app.plex.tv/desktop/#!/', title: 'Plex', active: true }
+      : null;
+
+    const queueItems = Array.from({ length: 10 }, (_, idx) => ({
+      playQueueItemID: 1000 + idx,
+      title: ['Pop Track', 'Rock Track', 'Country Track', 'Latin Track', 'EDM Track', 'House Track', 'Metal Track', 'Jazz Track', 'Classical Track', 'Ambient Track'][idx],
+      artist: 'Artist Name',
+      album: 'Album Name',
+      duration: 95 + idx * 4,
+      artworkUrl: CFG.artworkUrl,
+    }));
+
+    const playerState = {
+      hasMedia: CFG.hasMedia,
+      isPlaying: CFG.isPlaying,
+      isPaused: CFG.hasMedia && !CFG.isPlaying,
+      title: CFG.hasMedia ? 'Rock Track' : '',
+      artist: CFG.hasMedia ? 'Artist Name' : '',
+      album: CFG.hasMedia ? 'Album Name' : '',
+      artworkUrl: CFG.hasMedia ? CFG.artworkUrl : '',
+      duration: CFG.hasMedia ? 95 : 0,
+      currentTime: CFG.hasMedia ? 47 : 0,
+      timestamp: Date.now(),
+      volume: 0.85,
+      isMuted: false,
+      isShuffle: false,
+      repeatMode: 'off',
+      canRate: CFG.hasMedia && CFG.canRate,
+      userRating: CFG.userRating,
+      audioCodec: CFG.audioCodec,
+      bitrate: CFG.bitrate,
+      videoCodec: '',
+    };
+
+    window.chrome = {
+      storage: {
+        sync: {
+          get(defaults, cb) {
+            const base = typeof defaults === 'object' && defaults !== null ? { ...defaults } : {};
+            for (const key of Object.keys(base)) {
+              if (Object.prototype.hasOwnProperty.call(CFG.storage, key)) {
+                base[key] = CFG.storage[key];
+              }
+            }
+            if (typeof defaults === 'string') {
+              const out = { [defaults]: CFG.storage[defaults] };
+              if (cb) cb(out);
+              return Promise.resolve(out);
+            }
+            if (cb) cb(base);
+            return Promise.resolve(base);
+          },
+          set(patch, cb) {
+            Object.assign(CFG.storage, patch || {});
+            if (cb) cb();
+            return Promise.resolve();
+          },
+        },
+        onChanged: { addListener() {} },
+      },
+      permissions: {
+        contains(_opts, cb) {
+          if (cb) cb(true);
+          return Promise.resolve(true);
+        },
+        request(_opts, cb) {
+          if (cb) cb(true);
+          return Promise.resolve(true);
+        },
+        remove(_opts, cb) {
+          if (cb) cb(true);
+          return Promise.resolve(true);
+        },
+      },
+      commands: {
+        getAll(cb) {
+          const list = [
+            { name: 'play_pause', shortcut: 'MediaPlayPause' },
+            { name: 'next_track', shortcut: 'MediaNextTrack' },
+            { name: 'prev_track', shortcut: 'MediaPrevTrack' },
+            { name: 'stop_playback', shortcut: 'MediaStop' },
+          ];
+          if (cb) cb(list);
+          return Promise.resolve(list);
+        },
+      },
+      tabs: {
+        create() { return Promise.resolve({ id: 202 }); },
+      },
+      runtime: {
+        openOptionsPage() {},
+        onMessage: { addListener() {} },
+        sendMessage(msg) {
+          if (!msg) return Promise.resolve({});
+          if (msg.type === 'GET_ACTIVE_PLEX_TAB') {
+            return Promise.resolve({
+              tab: activeTab,
+              state: CFG.hasTab ? playerState : null,
+              unconfiguredTab: CFG.unconfiguredTab,
+              plexTabs: activeTab ? [{ ...activeTab, isPlaying: CFG.isPlaying, isPaused: !CFG.isPlaying, title: playerState.title }] : [],
+            });
+          }
+          if (msg.type === 'EXECUTE_PLAYER_ACTION') {
+            if (msg.action === 'getQueue' || msg.action === 'refreshQueue') {
+              return Promise.resolve({
+                success: true,
+                queue: {
+                  playQueueID: 1,
+                  playQueueTitle: 'Play Queue',
+                  selectedItemID: 1001,
+                  totalCount: queueItems.length,
+                  shuffled: false,
+                  items: queueItems,
+                },
+              });
+            }
+            return Promise.resolve({ success: true });
+          }
+          return Promise.resolve({ success: true });
+        },
+      },
+    };
+  })();`;
+}
+
+async function runScenario(cdp, baseUrl, scenario) {
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const errors = [];
+
+  try {
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Runtime.enable', {}, sessionId);
+    await cdp.send('DOM.enable', {}, sessionId);
+
+    const isPopout = Boolean(scenario.popout);
+    const vpWidth = scenario.viewport?.width || 370;
+    const vpHeight = scenario.viewport?.height || 600;
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width: vpWidth, height: vpHeight, deviceScaleFactor: 1, mobile: false },
+      sessionId
+    );
+
+    const { identifier } = await cdp.send(
+      'Page.addScriptToEvaluateOnNewDocument',
+      { source: buildChromeMockScript(scenario) },
+      sessionId
+    );
+
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      if (params?.exceptionDetails) {
+        errors.push(params.exceptionDetails.text || 'Runtime exception');
+      }
+    });
+
+    const loadDone = new Promise((resolve) => {
+      const handler = () => resolve();
+      cdp.on('Page.loadEventFired', handler);
+    });
+
+    const pagePath = scenario.page || (isPopout ? '/popup/popup.html?popout=1' : '/popup/popup.html');
+    await cdp.send('Page.navigate', { url: `${baseUrl}${pagePath}` }, sessionId);
+    await loadDone;
+    await new Promise((r) => setTimeout(r, 240));
+
+    if (scenario.tab === 'queue') {
+      await cdp.send(
+        'Runtime.evaluate',
+        { expression: `document.getElementById('tabBtnQueue')?.click()`, awaitPromise: true },
+        sessionId
+      );
+      await new Promise((r) => setTimeout(r, 220));
+    }
+
+    if (scenario.optionsTab) {
+      await cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: `document.querySelector('.nav-item[data-tab="${scenario.optionsTab}"]')?.click()`,
+          awaitPromise: true,
+        },
+        sessionId
+      );
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    const metricsRes = await cdp.send(
+      'Runtime.evaluate',
+      {
+        returnByValue: true,
+        expression: `(() => {
+          const bodyRect = document.body.getBoundingClientRect();
+          const docEl = document.documentElement;
+          const art = document.querySelector('.artwork-wrapper')?.getBoundingClientRect();
+          const tabs = document.querySelector('.view-tabs')?.getBoundingClientRect();
+          const title = document.getElementById('trackTitle')?.getBoundingClientRect();
+          const rating = document.getElementById('ratingSection');
+          const ratingRect = rating?.getBoundingClientRect();
+          const playBtn = document.getElementById('btnPlayPause')?.getBoundingClientRect();
+          const optionsBtn = document.getElementById('openOptionsBtn')?.getBoundingClientRect();
+          const banner = document.getElementById('unconfiguredBanner');
+          const starBg = document.querySelector('.star-bg');
+          const thumbBtn = document.querySelector('.thumb-btn');
+          const starSlot = document.querySelector('.star-slot');
+          return {
+            bodyWidth: Math.round(bodyRect.width),
+            bodyHeight: Math.round(bodyRect.height),
+            scrollWidth: docEl.scrollWidth,
+            clientWidth: docEl.clientWidth,
+            scrollHeight: docEl.scrollHeight,
+            clientHeight: docEl.clientHeight,
+            artworkWidth: art ? Math.round(art.width) : 0,
+            artworkHeight: art ? Math.round(art.height) : 0,
+            artworkTopGap: art && tabs ? Math.round(art.top - tabs.bottom) : null,
+            artworkBottomGap: art && title ? Math.round(title.top - art.bottom) : null,
+            ratingHeight: rating && !rating.classList.contains('hidden') ? Math.round(ratingRect.height) : 0,
+            starHeight: starSlot ? Math.round(starSlot.getBoundingClientRect().height) : 0,
+            thumbHeight: thumbBtn ? Math.round(thumbBtn.getBoundingClientRect().height) : 0,
+            starFill: starBg ? getComputedStyle(starBg).fill : '',
+            thumbColor: thumbBtn ? getComputedStyle(thumbBtn).color : '',
+            playBtnBottom: playBtn ? Math.round(playBtn.bottom) : 0,
+            optionsBtnBottom: optionsBtn ? Math.round(optionsBtn.bottom) : 0,
+            bannerVisible: Boolean(banner && !banner.classList.contains('hidden')),
+            optionsVersion: document.querySelector('.version-tag')?.textContent || '',
+          };
+        })()`,
+      },
+      sessionId
+    );
+
+    const m = metricsRes.result.value;
+
+    // Resize viewport to exact body height for non-popout screenshots so the contact sheet frames cleanly
+    let screenshotBase64 = null;
+    if (scenario.capture && !SKIP_SHEET) {
+      if (!isPopout && !scenario.page) {
+        await cdp.send(
+          'Emulation.setDeviceMetricsOverride',
+          { width: m.bodyWidth, height: m.bodyHeight, deviceScaleFactor: 1, mobile: false },
+          sessionId
+        );
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+      screenshotBase64 = shot.data;
+    }
+
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }, sessionId);
+    return { metrics: m, errors, screenshotBase64 };
+  } finally {
+    await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+  }
+}
+
+async function renderContactSheet(cdp, items) {
+  fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+  const cardsHtml = items
+    .map(
+      (item) => `
+      <div class="card">
+        <div class="label">${item.title}</div>
+        <div class="meta">${item.meta}</div>
+        <div class="frame"><img src="data:image/png;base64,${item.screenshotBase64}" /></div>
+      </div>`
+    )
+    .join('');
+
+  const html = `<!DOCTYPE html>
+  <html><head><meta charset="utf-8"><style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0d0f14;
+      color: #f8fafc;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      padding: 24px;
+    }
+    h1 { font-size: 20px; margin-bottom: 16px; color: #f8fafc; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(4, auto);
+      gap: 20px;
+      align-items: start;
+      justify-content: start;
+    }
+    .card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: #161922;
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 12px;
+      padding: 12px;
+    }
+    .label { font-size: 13px; font-weight: 700; color: #f2643d; }
+    .meta { font-size: 11px; color: #94a3b8; margin-bottom: 4px; }
+    .frame {
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.12);
+      background: #121316;
+    }
+    .frame img { display: block; width: 250px; height: auto; }
+  </style></head>
+  <body>
+    <h1>Playkeys UI Matrix Contact Sheet</h1>
+    <div class="grid">${cardsHtml}</div>
+  </body></html>`;
+
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  try {
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false }, sessionId);
+    await cdp.send('Page.setDocumentContent', { frameId: targetId, html }, sessionId);
+    await new Promise((r) => setTimeout(r, 200));
+    const sizeRes = await cdp.send(
+      'Runtime.evaluate',
+      { returnByValue: true, expression: `({ w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight })` },
+      sessionId
+    );
+    const { w, h } = sizeRes.result.value;
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false }, sessionId);
+    await new Promise((r) => setTimeout(r, 80));
+    const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+    const outPath = path.join(OUTPUT_DIR, 'contact-sheet.png');
+    fs.writeFileSync(outPath, Buffer.from(shot.data, 'base64'));
+    return outPath;
+  } finally {
+    await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+  }
+}
+
+async function main() {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+  const chromePath = findChromeBinary();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'playkeys-ui-test-'));
+  const { server, baseUrl } = await startStaticServer();
+  const { proc, browserWsUrl } = await launchChrome(chromePath, userDataDir);
+  const cdp = new CdpClient(browserWsUrl);
+
+  const captures = [];
+  try {
+    await cdp.connect();
+
+    // 1. Baseline: Dark + Aura + Half Stars
+    const baseline = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'aura',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(baseline.errors.length, 0, `Console errors: ${baseline.errors.join('; ')}`);
+    assert.equal(baseline.metrics.bodyWidth, 370);
+    assert.ok(baseline.metrics.bodyHeight <= 600, `Popup height ${baseline.metrics.bodyHeight} exceeds 600px`);
+    assert.equal(baseline.metrics.artworkWidth, 262);
+    assert.equal(baseline.metrics.artworkHeight, 262);
+    assert.ok(baseline.metrics.playBtnBottom <= baseline.metrics.bodyHeight, 'Play button clipped');
+    captures.push({
+      title: 'Dark + Aura (Stars)',
+      meta: `${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} | art ${baseline.metrics.artworkWidth}`,
+      screenshotBase64: baseline.screenshotBase64,
+    });
+
+    // 2. Dark + Aura + Thumbs (must match Stars height and inactive color)
+    const thumbs = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'aura',
+      ratingMode: 'thumbs',
+      userRating: 0,
+      capture: true,
+    });
+    assert.equal(thumbs.errors.length, 0);
+    assert.equal(thumbs.metrics.bodyHeight, baseline.metrics.bodyHeight, 'Thumbs changed popup height vs Stars');
+    assert.equal(thumbs.metrics.ratingHeight, baseline.metrics.ratingHeight, 'Rating row height mismatch');
+    assert.equal(thumbs.metrics.thumbColor, baseline.metrics.starFill, 'Aura thumb color does not match star-bg');
+    captures.push({
+      title: 'Dark + Aura (Thumbs)',
+      meta: `${thumbs.metrics.bodyWidth}x${thumbs.metrics.bodyHeight} | ${thumbs.metrics.thumbColor}`,
+      screenshotBase64: thumbs.screenshotBase64,
+    });
+
+    // 3. Light + Aura + Thumbs (check light theme color parity)
+    const lightStars = await runScenario(cdp, baseUrl, {
+      theme: 'light',
+      background: 'aura',
+      ratingMode: 'half_stars',
+      userRating: 0,
+    });
+    const lightThumbs = await runScenario(cdp, baseUrl, {
+      theme: 'light',
+      background: 'aura',
+      ratingMode: 'thumbs',
+      userRating: 0,
+      capture: true,
+    });
+    assert.equal(lightThumbs.errors.length, 0);
+    assert.equal(lightThumbs.metrics.thumbColor, lightStars.metrics.starFill, 'Light Aura thumb color mismatch');
+    captures.push({
+      title: 'Light + Aura (Thumbs)',
+      meta: `${lightThumbs.metrics.bodyWidth}x${lightThumbs.metrics.bodyHeight} | ${lightThumbs.metrics.thumbColor}`,
+      screenshotBase64: lightThumbs.screenshotBase64,
+    });
+
+    // 4. Black + Spotlight + Half Stars
+    const blackSpot = await runScenario(cdp, baseUrl, {
+      theme: 'black',
+      background: 'spotlight',
+      ratingMode: 'half_stars',
+      userRating: 8,
+      capture: true,
+    });
+    assert.equal(blackSpot.errors.length, 0);
+    assert.equal(blackSpot.metrics.bodyHeight, baseline.metrics.bodyHeight);
+    captures.push({
+      title: 'Black + Spotlight',
+      meta: `${blackSpot.metrics.bodyWidth}x${blackSpot.metrics.bodyHeight} | art ${blackSpot.metrics.artworkWidth}`,
+      screenshotBase64: blackSpot.screenshotBase64,
+    });
+
+    // 5. Dark + Aura + Ratings Off
+    const ratingsOff = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'aura',
+      ratingMode: 'off',
+      capture: true,
+    });
+    assert.equal(ratingsOff.errors.length, 0);
+    assert.equal(ratingsOff.metrics.artworkWidth, 262, 'Artwork should stay 262px when ratings are off');
+    assert.ok(ratingsOff.metrics.bodyHeight < baseline.metrics.bodyHeight, 'Popup should shrink cleanly when ratings are off');
+    captures.push({
+      title: 'Ratings Hidden',
+      meta: `${ratingsOff.metrics.bodyWidth}x${ratingsOff.metrics.bodyHeight} | art ${ratingsOff.metrics.artworkWidth}`,
+      screenshotBase64: ratingsOff.screenshotBase64,
+    });
+
+    // 6. Queue Tab (must match Player height)
+    const queueView = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'aura',
+      ratingMode: 'half_stars',
+      tab: 'queue',
+      capture: true,
+    });
+    assert.equal(queueView.errors.length, 0);
+    assert.equal(queueView.metrics.bodyHeight, baseline.metrics.bodyHeight, 'Queue height must match Player height');
+    captures.push({
+      title: 'Queue Tab',
+      meta: `${queueView.metrics.bodyWidth}x${queueView.metrics.bodyHeight}`,
+      screenshotBase64: queueView.screenshotBase64,
+    });
+
+    // 7. No Plex Tab Empty State (must match Player height)
+    const emptyView = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'aura',
+      hasTab: false,
+      capture: true,
+    });
+    assert.equal(emptyView.errors.length, 0);
+    assert.equal(emptyView.metrics.bodyHeight, baseline.metrics.bodyHeight, 'Empty state height must match Player height');
+    captures.push({
+      title: 'No Plex Tab',
+      meta: `${emptyView.metrics.bodyWidth}x${emptyView.metrics.bodyHeight}`,
+      screenshotBase64: emptyView.screenshotBase64,
+    });
+
+    // 8. Unconfigured Server Banner (shown on empty state; must fit <= 600px without clipping buttons)
+    const bannerView = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'aura',
+      hasTab: false,
+      unconfiguredTab: { id: 102, url: 'http://192.168.1.50:32400/web' },
+      capture: true,
+    });
+    assert.equal(bannerView.errors.length, 0);
+    assert.equal(bannerView.metrics.bannerVisible, true, 'Unconfigured banner should be visible');
+    assert.ok(bannerView.metrics.bodyHeight <= 600, `Banner popup height ${bannerView.metrics.bodyHeight} exceeds 600px`);
+    assert.ok(bannerView.metrics.optionsBtnBottom <= bannerView.metrics.bodyHeight, 'Empty state button clipped with banner');
+    captures.push({
+      title: 'Detected Server Banner',
+      meta: `${bannerView.metrics.bodyWidth}x${bannerView.metrics.bodyHeight} | banner visible`,
+      screenshotBase64: bannerView.screenshotBase64,
+    });
+
+    // 9. Popout Default Size (370 x baseline height)
+    const popoutDefault = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 370, height: baseline.metrics.bodyHeight },
+      theme: 'dark',
+      background: 'aura',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(popoutDefault.errors.length, 0);
+    assert.ok(popoutDefault.metrics.scrollHeight <= popoutDefault.metrics.clientHeight, 'Popout default overflowed vertically');
+    assert.ok(Math.abs(popoutDefault.metrics.artworkWidth - baseline.metrics.artworkWidth) <= 4, `Popout default art ${popoutDefault.metrics.artworkWidth} != popup ${baseline.metrics.artworkWidth}`);
+    captures.push({
+      title: 'Popout (370x581)',
+      meta: `art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}`,
+      screenshotBase64: popoutDefault.screenshotBase64,
+    });
+
+    // 10. Popout Compact (320 x 460)
+    const popoutSmall = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 320, height: 460 },
+      theme: 'dark',
+      background: 'aura',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(popoutSmall.errors.length, 0);
+    assert.ok(popoutSmall.metrics.scrollHeight <= popoutSmall.metrics.clientHeight, 'Popout small overflowed vertically');
+    assert.ok(popoutSmall.metrics.playBtnBottom <= 460, 'Popout small clipped play button');
+    captures.push({
+      title: 'Popout (320x460)',
+      meta: `art ${popoutSmall.metrics.artworkWidth}x${popoutSmall.metrics.artworkHeight}`,
+      screenshotBase64: popoutSmall.screenshotBase64,
+    });
+
+    // 11. Popout Large (520 x 760)
+    const popoutLarge = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 520, height: 760 },
+      theme: 'dark',
+      background: 'aura',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(popoutLarge.errors.length, 0);
+    assert.ok(popoutLarge.metrics.scrollHeight <= popoutLarge.metrics.clientHeight, 'Popout large overflowed vertically');
+    assert.ok(popoutLarge.metrics.artworkWidth >= 340, 'Popout large artwork did not scale up');
+    captures.push({
+      title: 'Popout (520x760)',
+      meta: `art ${popoutLarge.metrics.artworkWidth}x${popoutLarge.metrics.artworkHeight}`,
+      screenshotBase64: popoutLarge.screenshotBase64,
+    });
+
+    // 12. Options Page version & tab check
+    const optionsView = await runScenario(cdp, baseUrl, {
+      page: '/options/options.html',
+      viewport: { width: 1200, height: 820 },
+      optionsTab: 'shortcuts',
+    });
+    assert.equal(optionsView.errors.length, 0);
+    assert.ok(optionsView.metrics.optionsVersion.includes(`v${manifest.version}`), `Options version mismatch: ${optionsView.metrics.optionsVersion}`);
+
+    console.log('ALL 12 UI CHECKS PASSED');
+    console.log(`- Baseline Popup: ${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} (art ${baseline.metrics.artworkWidth}x${baseline.metrics.artworkHeight})`);
+    console.log(`- Popout Default: art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}, Compact: art ${popoutSmall.metrics.artworkWidth}, Large: art ${popoutLarge.metrics.artworkWidth}`);
+    console.log(`- Queue Height: ${queueView.metrics.bodyHeight}px | Empty Height: ${emptyView.metrics.bodyHeight}px | Banner Height: ${bannerView.metrics.bodyHeight}px`);
+
+    if (!SKIP_SHEET && captures.length > 0) {
+      const sheetPath = await renderContactSheet(cdp, captures);
+      console.log(`Contact sheet saved: ${sheetPath}`);
+    }
+  } finally {
+    cdp.close();
+    if (!proc.killed) {
+      const exited = new Promise((resolve) => proc.once('exit', resolve));
+      proc.kill();
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1500))]);
+    }
+    server.close();
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    } catch {
+      // Ignore locked temp profile files on Windows
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error('UI CHECK FAILED:', err);
+  process.exit(1);
+});
