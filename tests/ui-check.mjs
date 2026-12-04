@@ -383,10 +383,19 @@ async function runScenario(cdp, baseUrl, scenario) {
     if (scenario.tab === 'queue') {
       await cdp.send(
         'Runtime.evaluate',
-        { expression: `document.getElementById('tabBtnQueue')?.click()`, awaitPromise: true },
+        { expression: `document.getElementById('btnQueue')?.click()`, awaitPromise: true },
         sessionId
       );
       await new Promise((r) => setTimeout(r, 220));
+    }
+
+    if (scenario.openVolume) {
+      await cdp.send(
+        'Runtime.evaluate',
+        { expression: `document.getElementById('btnVolumeTrigger')?.click()`, awaitPromise: true },
+        sessionId
+      );
+      await new Promise((r) => setTimeout(r, 120));
     }
 
     if (scenario.optionsTab) {
@@ -409,11 +418,19 @@ async function runScenario(cdp, baseUrl, scenario) {
           const bodyRect = document.body.getBoundingClientRect();
           const docEl = document.documentElement;
           const art = document.querySelector('.artwork-wrapper')?.getBoundingClientRect();
-          const tabs = document.querySelector('.view-tabs')?.getBoundingClientRect();
+          const header = document.querySelector('.header')?.getBoundingClientRect();
           const title = document.getElementById('trackTitle')?.getBoundingClientRect();
           const rating = document.getElementById('ratingSection');
           const ratingRect = rating?.getBoundingClientRect();
           const playBtn = document.getElementById('btnPlayPause')?.getBoundingClientRect();
+          const btnShuffle = document.getElementById('btnShuffle')?.getBoundingClientRect();
+          const transportPill = document.querySelector('.transport-pill')?.getBoundingClientRect();
+          const btnQueueRect = document.getElementById('btnQueue')?.getBoundingClientRect();
+          const btnVolumeRect = document.getElementById('btnVolumeTrigger')?.getBoundingClientRect();
+          const volPop = document.getElementById('volumePopover');
+          const volPopRect = volPop && !volPop.classList.contains('hidden') ? volPop.getBoundingClientRect() : null;
+          const queuePanel = document.getElementById('tabQueuePanel');
+          const playerPanel = document.getElementById('tabPlayerPanel');
           const optionsBtn = document.getElementById('openOptionsBtn')?.getBoundingClientRect();
           const banner = document.getElementById('unconfiguredBanner');
           const starBg = document.querySelector('.star-bg');
@@ -428,14 +445,29 @@ async function runScenario(cdp, baseUrl, scenario) {
             clientHeight: docEl.clientHeight,
             artworkWidth: art ? Math.round(art.width) : 0,
             artworkHeight: art ? Math.round(art.height) : 0,
-            artworkTopGap: art && tabs ? Math.round(art.top - tabs.bottom) : null,
+            artworkTopGap: art && header ? Math.round(art.top - header.bottom) : null,
             artworkBottomGap: art && title ? Math.round(title.top - art.bottom) : null,
             ratingHeight: rating && !rating.classList.contains('hidden') ? Math.round(ratingRect.height) : 0,
             starHeight: starSlot ? Math.round(starSlot.getBoundingClientRect().height) : 0,
             thumbHeight: thumbBtn ? Math.round(thumbBtn.getBoundingClientRect().height) : 0,
             starFill: starBg ? getComputedStyle(starBg).fill : '',
             thumbColor: thumbBtn ? getComputedStyle(thumbBtn).color : '',
+            seekSliderHeight: document.getElementById('seekBar') ? Math.round(document.getElementById('seekBar').getBoundingClientRect().height * 10) / 10 : 0,
+            squiggleStrokeWidth: document.getElementById('squigglePlayed') ? parseFloat(getComputedStyle(document.getElementById('squigglePlayed')).strokeWidth) : 0,
             playBtnBottom: playBtn ? Math.round(playBtn.bottom) : 0,
+            shuffleRight: btnShuffle ? Math.round(btnShuffle.right) : 0,
+            transportLeft: transportPill ? Math.round(transportPill.left) : 0,
+            transportRight: transportPill ? Math.round(transportPill.right) : 0,
+            queueLeft: btnQueueRect ? Math.round(btnQueueRect.left) : 0,
+            volTriggerTop: btnVolumeRect ? Math.round(btnVolumeRect.top) : 0,
+            volPopoverRect: volPopRect ? {
+              top: Math.round(volPopRect.top),
+              bottom: Math.round(volPopRect.bottom),
+              left: Math.round(volPopRect.left),
+              right: Math.round(volPopRect.right),
+            } : null,
+            queueVisible: Boolean(queuePanel && !queuePanel.classList.contains('hidden')),
+            playerVisible: Boolean(playerPanel && !playerPanel.classList.contains('hidden')),
             optionsBtnBottom: optionsBtn ? Math.round(optionsBtn.bottom) : 0,
             bannerVisible: Boolean(banner && !banner.classList.contains('hidden')),
             optionsVersion: document.querySelector('.version-tag')?.textContent || '',
@@ -570,9 +602,11 @@ async function main() {
     assert.equal(baseline.errors.length, 0, `Console errors: ${baseline.errors.join('; ')}`);
     assert.equal(baseline.metrics.bodyWidth, 370);
     assert.ok(baseline.metrics.bodyHeight <= 600, `Popup height ${baseline.metrics.bodyHeight} exceeds 600px`);
-    assert.equal(baseline.metrics.artworkWidth, 262);
-    assert.equal(baseline.metrics.artworkHeight, 262);
+    assert.equal(baseline.metrics.artworkWidth, 244);
+    assert.equal(baseline.metrics.artworkHeight, 244);
     assert.ok(baseline.metrics.playBtnBottom <= baseline.metrics.bodyHeight, 'Play button clipped');
+    assert.ok(baseline.metrics.shuffleRight < baseline.metrics.transportLeft, 'Shuffle overlaps transport pill');
+    assert.ok(baseline.metrics.transportRight < baseline.metrics.queueLeft, 'Transport pill overlaps queue button');
     captures.push({
       title: 'Dark + Aura (Stars)',
       meta: `${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} | art ${baseline.metrics.artworkWidth}`,
@@ -643,7 +677,7 @@ async function main() {
       capture: true,
     });
     assert.equal(ratingsOff.errors.length, 0);
-    assert.equal(ratingsOff.metrics.artworkWidth, 262, 'Artwork should stay 262px when ratings are off');
+    assert.equal(ratingsOff.metrics.artworkWidth, 244, 'Artwork should stay 244px when ratings are off');
     assert.ok(ratingsOff.metrics.bodyHeight < baseline.metrics.bodyHeight, 'Popup should shrink cleanly when ratings are off');
     captures.push({
       title: 'Ratings Hidden',
@@ -714,7 +748,7 @@ async function main() {
     assert.ok(popoutDefault.metrics.scrollHeight <= popoutDefault.metrics.clientHeight, 'Popout default overflowed vertically');
     assert.ok(Math.abs(popoutDefault.metrics.artworkWidth - baseline.metrics.artworkWidth) <= 4, `Popout default art ${popoutDefault.metrics.artworkWidth} != popup ${baseline.metrics.artworkWidth}`);
     captures.push({
-      title: 'Popout (370x581)',
+      title: `Popout (370x${baseline.metrics.bodyHeight})`,
       meta: `art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}`,
       screenshotBase64: popoutDefault.screenshotBase64,
     });
@@ -732,6 +766,8 @@ async function main() {
     assert.equal(popoutSmall.errors.length, 0);
     assert.ok(popoutSmall.metrics.scrollHeight <= popoutSmall.metrics.clientHeight, 'Popout small overflowed vertically');
     assert.ok(popoutSmall.metrics.playBtnBottom <= 460, 'Popout small clipped play button');
+    assert.ok(popoutSmall.metrics.shuffleRight <= popoutSmall.metrics.transportLeft, 'Popout compact shuffle overlaps transport pill');
+    assert.ok(popoutSmall.metrics.transportRight <= popoutSmall.metrics.queueLeft, 'Popout compact transport pill overlaps queue button');
     captures.push({
       title: 'Popout (320x460)',
       meta: `art ${popoutSmall.metrics.artworkWidth}x${popoutSmall.metrics.artworkHeight}`,
@@ -766,7 +802,24 @@ async function main() {
     assert.equal(optionsView.errors.length, 0);
     assert.ok(optionsView.metrics.optionsVersion.includes(`v${manifest.version}`), `Options version mismatch: ${optionsView.metrics.optionsVersion}`);
 
-    console.log('ALL 12 UI CHECKS PASSED');
+    // 13. Progress bar thickness consistency checks (flat/dot = 4px, minimal = 7px, squiggle = 3px)
+    const flatBar = await runScenario(cdp, baseUrl, { progressStyle: 'flat' });
+    const dotBar = await runScenario(cdp, baseUrl, { progressStyle: 'dot' });
+    const minimalBar = await runScenario(cdp, baseUrl, { progressStyle: 'minimal' });
+    assert.equal(flatBar.metrics.seekSliderHeight, 4, 'Classic Flat height should be 4px');
+    assert.equal(dotBar.metrics.seekSliderHeight, 4, 'Classic Dot height should be 4px');
+    assert.equal(minimalBar.metrics.seekSliderHeight, 7, 'Minimal Bar height should be 7px');
+    assert.equal(baseline.metrics.squiggleStrokeWidth, 3, 'Squiggle played stroke width should be 3px');
+
+    // 14. Upward volume popover placement from bottom bar
+    const volOpen = await runScenario(cdp, baseUrl, { openVolume: true });
+    assert.equal(volOpen.errors.length, 0);
+    assert.ok(volOpen.metrics.volPopoverRect, 'Volume popover should be visible');
+    assert.ok(volOpen.metrics.volPopoverRect.top >= 0, 'Volume popover clipped above viewport');
+    assert.ok(volOpen.metrics.volPopoverRect.bottom <= volOpen.metrics.volTriggerTop, 'Volume popover should open upward above trigger');
+    assert.ok(volOpen.metrics.volPopoverRect.right <= volOpen.metrics.bodyWidth, 'Volume popover clipped on right edge');
+
+    console.log('ALL 14 UI CHECKS PASSED');
     console.log(`- Baseline Popup: ${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} (art ${baseline.metrics.artworkWidth}x${baseline.metrics.artworkHeight})`);
     console.log(`- Popout Default: art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}, Compact: art ${popoutSmall.metrics.artworkWidth}, Large: art ${popoutLarge.metrics.artworkWidth}`);
     console.log(`- Queue Height: ${queueView.metrics.bodyHeight}px | Empty Height: ${emptyView.metrics.bodyHeight}px | Banner Height: ${bannerView.metrics.bodyHeight}px`);
