@@ -116,7 +116,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const iconVolWaveMid = document.getElementById('iconVolWaveMid');
   const iconVolWaveHigh = document.getElementById('iconVolWaveHigh');
   const iconVolMuted = document.getElementById('iconVolMuted');
-  const headerVolumeControl = document.getElementById('headerVolumeControl');
+  const volumeControl = document.getElementById('volumeControl');
   const btnVolumeTrigger = document.getElementById('btnVolumeTrigger');
   const iconTriggerVolHigh = document.getElementById('iconTriggerVolHigh');
   const iconTriggerVolWaveMid = document.getElementById('iconTriggerVolWaveMid');
@@ -133,10 +133,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const launchServerPopover = document.getElementById('launchServerPopover');
   const openOptionsBtn = document.getElementById('openOptionsBtn');
 
-  // View Tabs & Play Queue
-  const tabBtnPlayer = document.getElementById('tabBtnPlayer');
-  const tabBtnQueue = document.getElementById('tabBtnQueue');
-  const queueCountBadge = document.getElementById('queueCountBadge');
+  // View Switching & Play Queue
+  const btnQueue = document.getElementById('btnQueue');
   const tabPlayerPanel = document.getElementById('tabPlayerPanel');
   const tabQueuePanel = document.getElementById('tabQueuePanel');
   const queueTitle = document.getElementById('queueTitle');
@@ -147,6 +145,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const queueFilterInput = document.getElementById('queueFilterInput');
   const btnRefreshQueue = document.getElementById('btnRefreshQueue');
   const queueList = document.getElementById('queueList');
+  const queueFilterEmpty = document.getElementById('queueFilterEmpty');
   const queueEmpty = document.getElementById('queueEmpty');
   const btnLoadQueue = document.getElementById('btnLoadQueue');
 
@@ -183,7 +182,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let lastRenderedItemsKey = '';
   let seekPercent = 0;
   let seekWrapperWidth = 0;
-  let seekWrapperHeight = 22;
+  let seekWrapperHeight = 20;
   let showRemainingTime = false;
   let playbackAnchorTime = 0;
   let playbackAnchorPerf = 0;
@@ -385,7 +384,7 @@ document.addEventListener('DOMContentLoaded', () => {
   /**
    * Update visual slider background gradient
    */
-  function updateSliderFill(slider, percent, fillColor = 'var(--accent)', emptyColor = 'var(--bg-hover)') {
+  function updateSliderFill(slider, percent, fillColor = 'var(--accent)', emptyColor = 'var(--ui-muted)') {
     const p = Math.max(0, Math.min(100, percent));
     const dir = slider === volumeSlider ? 'to top' : 'to right';
     slider.style.background = `linear-gradient(${dir}, ${fillColor} 0%, ${fillColor} ${p}%, ${emptyColor} ${p}%, ${emptyColor} 100%)`;
@@ -557,10 +556,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const isSquiggle = progressBarStyle === 'squiggle';
     const isMinimal = progressBarStyle === 'minimal';
     const isDot = progressBarStyle === 'dot';
+
+    // Snap slider dimensions cleanly across mode switches instead of animating from squiggle's 100% hit height
+    seekBar.style.transition = 'none';
     seekBarWrapper.classList.toggle('squiggle-mode', isSquiggle);
     seekBarWrapper.classList.toggle('minimal-mode', isMinimal);
     seekBarWrapper.classList.toggle('dot-mode', isDot);
     seekSquiggleSvg.classList.toggle('hidden', !isSquiggle);
+    void seekBar.offsetHeight;
+    seekBar.style.transition = '';
 
     if (isSquiggle) {
       const shouldWave = Boolean(
@@ -573,9 +577,12 @@ document.addEventListener('DOMContentLoaded', () => {
         squiggleAnimId = null;
       }
       drawSquiggleSeek();
-    } else if (squiggleAnimId !== null) {
-      cancelAnimationFrame(squiggleAnimId);
-      squiggleAnimId = null;
+    } else {
+      if (squiggleAnimId !== null) {
+        cancelAnimationFrame(squiggleAnimId);
+        squiggleAnimId = null;
+      }
+      updateSliderFill(seekBar, seekPercent);
     }
   }
 
@@ -608,7 +615,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
-   * Measure and apply ping-pong bounce animation if a metadata line overflows
+   * Measure and apply constant-speed ping-pong scroll animation if a metadata line overflows
    */
   function updateMetaBounce(el) {
     if (!el) return;
@@ -616,17 +623,38 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!inner) return;
     const text = el.dataset.metaText || '';
 
+    if (el._bounceAnim) {
+      el._bounceAnim.cancel();
+      el._bounceAnim = null;
+    }
     el.classList.remove('is-bouncing');
-    el.style.removeProperty('--bounce-distance');
-    el.style.removeProperty('--bounce-duration');
 
-    if (!text || el.clientWidth <= 0) return;
-    const overflow = Math.ceil(inner.scrollWidth - el.clientWidth);
-    if (overflow > 2) {
-      const durationSec = Math.max(6, Math.min(18, 4 + overflow / 28));
-      el.style.setProperty('--bounce-distance', `-${overflow}px`);
-      el.style.setProperty('--bounce-duration', `${durationSec.toFixed(2)}s`);
-      el.classList.add('is-bouncing');
+    if (!text || el.clientWidth <= 0 || prefersReducedMotion.matches) return;
+    const rawOverflow = Math.ceil(inner.scrollWidth - el.clientWidth);
+    if (rawOverflow <= 2) return;
+
+    el.classList.add('is-bouncing');
+    const scrollDist = rawOverflow + 12;
+    const speedPxPerSec = 32;
+    const pauseMs = 1400;
+    const travelMs = Math.max(1000, Math.round((scrollDist / speedPxPerSec) * 1000));
+    const totalMs = pauseMs * 2 + travelMs * 2;
+
+    if (typeof inner.animate === 'function') {
+      el._bounceAnim = inner.animate(
+        [
+          { transform: 'translateX(0px)', offset: 0 },
+          { transform: 'translateX(0px)', offset: pauseMs / totalMs },
+          { transform: `translateX(-${scrollDist}px)`, offset: (pauseMs + travelMs) / totalMs },
+          { transform: `translateX(-${scrollDist}px)`, offset: (pauseMs * 2 + travelMs) / totalMs },
+          { transform: 'translateX(0px)', offset: 1 }
+        ],
+        {
+          duration: totalMs,
+          iterations: Infinity,
+          easing: 'linear'
+        }
+      );
     }
   }
 
@@ -1014,17 +1042,27 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function commitRating(nextRating) {
+    actionRefreshLockUntil = Date.now() + 600;
     if (currentState) {
       currentState.userRating = nextRating;
       renderRating(currentState);
     }
-    await sendPlayerAction('setRating', nextRating);
-    setTimeout(refreshActiveTab, 180);
+    try {
+      await sendPlayerAction('setRating', nextRating);
+    } finally {
+      setTimeout(() => {
+        actionRefreshLockUntil = 0;
+        refreshActiveTab(true);
+      }, 220);
+    }
   }
 
   starRatingRow.addEventListener('mousemove', (e) => {
-    hoverRating = getStarValueFromPointer(e);
-    renderRating(currentState);
+    const nextHover = getStarValueFromPointer(e);
+    if (nextHover !== hoverRating) {
+      hoverRating = nextHover;
+      renderRating(currentState);
+    }
   });
 
   starRatingRow.addEventListener('mouseleave', () => {
@@ -1404,8 +1442,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Header Volume Popover toggle & outside-click dismiss
-  if (btnVolumeTrigger && volumePopover && headerVolumeControl) {
+  // Bottom Volume Popover toggle & outside-click dismiss
+  if (btnVolumeTrigger && volumePopover && volumeControl) {
     const setVolumePopoverOpen = (open) => {
       if (open) {
         closeTabSwitcherPopover();
@@ -1422,14 +1460,14 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     document.addEventListener('click', (e) => {
-      if (!headerVolumeControl.contains(e.target)) {
+      if (!volumeControl.contains(e.target)) {
         setVolumePopoverOpen(false);
       }
     });
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !volumePopover.classList.contains('hidden')) {
-        const wasFocusedInside = headerVolumeControl.contains(document.activeElement);
+        const wasFocusedInside = volumeControl.contains(document.activeElement);
         setVolumePopoverOpen(false);
         if (wasFocusedInside) {
           btnVolumeTrigger.focus();
@@ -1472,7 +1510,7 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const rect = document.body.getBoundingClientRect();
         const contentWidth = Math.ceil(rect.width) || 370;
-        const contentHeight = Math.ceil(rect.height) || 581;
+        const contentHeight = Math.ceil(rect.height) || 550;
         const res = await chrome.runtime.sendMessage({
           type: 'OPEN_POPOUT_WINDOW',
           width: contentWidth + 16,
@@ -1679,7 +1717,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
-   * Switch between Player and Queue tabs
+   * Switch between Player and Queue views
    */
   function switchViewTab(tabName) {
     activeViewTab = tabName === 'queue' ? 'queue' : 'player';
@@ -1692,12 +1730,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    tabBtnPlayer.classList.toggle('active', !isQueue);
-    tabBtnPlayer.setAttribute('aria-selected', String(!isQueue));
-    tabBtnPlayer.setAttribute('tabindex', isQueue ? '-1' : '0');
-    tabBtnQueue.classList.toggle('active', isQueue);
-    tabBtnQueue.setAttribute('aria-selected', String(isQueue));
-    tabBtnQueue.setAttribute('tabindex', isQueue ? '0' : '-1');
+    if (btnQueue) {
+      btnQueue.classList.toggle('active', isQueue);
+      btnQueue.setAttribute('aria-pressed', String(isQueue));
+      btnQueue.title = isQueue ? 'Back to Player' : 'Play Queue';
+    }
 
     tabPlayerPanel.classList.toggle('hidden', isQueue);
     tabQueuePanel.classList.toggle('hidden', !isQueue);
@@ -1710,20 +1747,47 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
+   * Update queue meta subtitle with optional filtered count
+   */
+  function updateQueueMetaText(visibleCount = null) {
+    if (!currentQueue || !Array.isArray(currentQueue.items) || currentQueue.items.length === 0) {
+      queueMeta.textContent = 'No active queue loaded';
+      return;
+    }
+    const totalCount = currentQueue.totalCount || currentQueue.items.length;
+    const shuffledSuffix = currentQueue.shuffled ? ' • Shuffled' : '';
+    if (visibleCount !== null && queueFilterQuery.trim()) {
+      queueMeta.textContent = `${visibleCount.toLocaleString()} of ${totalCount.toLocaleString()} item${totalCount === 1 ? '' : 's'}${shuffledSuffix}`;
+    } else {
+      queueMeta.textContent = `${totalCount.toLocaleString()} item${totalCount === 1 ? '' : 's'}${shuffledSuffix}`;
+    }
+  }
+
+  /**
    * Filter rendered queue rows by query without rebuilding DOM
    */
   function applyQueueFilter() {
     if (!queueList) return;
     const q = queueFilterQuery.trim().toLowerCase();
     const rows = queueList.querySelectorAll('.queue-item');
+    let visibleCount = 0;
     rows.forEach((row) => {
       if (!q) {
         row.classList.remove('hidden');
+        visibleCount += 1;
         return;
       }
       const haystack = row.dataset.searchText || '';
-      row.classList.toggle('hidden', !haystack.includes(q));
+      const matched = haystack.includes(q);
+      row.classList.toggle('hidden', !matched);
+      if (matched) visibleCount += 1;
     });
+    const showFilterEmpty = Boolean(q) && visibleCount === 0 && rows.length > 0;
+    queueList.classList.toggle('hidden', showFilterEmpty);
+    if (queueFilterEmpty) {
+      queueFilterEmpty.classList.toggle('hidden', !showFilterEmpty);
+    }
+    updateQueueMetaText(q ? visibleCount : null);
   }
 
   /**
@@ -1733,10 +1797,10 @@ document.addEventListener('DOMContentLoaded', () => {
     currentQueue = queue || null;
 
     if (!queue || !Array.isArray(queue.items) || queue.items.length === 0) {
-      queueCountBadge.classList.add('hidden');
       queueTitle.textContent = 'Play Queue';
-      queueMeta.textContent = 'No active queue loaded';
+      updateQueueMetaText();
       if (btnLocateQueue) btnLocateQueue.classList.add('hidden');
+      if (queueFilterEmpty) queueFilterEmpty.classList.add('hidden');
       queueList.innerHTML = '';
       queueList.classList.add('hidden');
       queueEmpty.classList.remove('hidden');
@@ -1745,12 +1809,8 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    const totalCount = queue.totalCount || queue.items.length;
-    queueCountBadge.textContent = totalCount > 999 ? '999+' : String(totalCount);
-    queueCountBadge.classList.remove('hidden');
-
     queueTitle.textContent = queue.playQueueTitle || 'Play Queue';
-    queueMeta.textContent = `${totalCount.toLocaleString()} item${totalCount === 1 ? '' : 's'}${queue.shuffled ? ' • Shuffled' : ''}`;
+    updateQueueMetaText();
     if (btnLocateQueue) {
       btnLocateQueue.classList.toggle('hidden', queue.selectedItemID === null || queue.selectedItemID === undefined);
     }
@@ -1760,7 +1820,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const itemsKey = queue.items.map((i) => i.playQueueItemID).join(',');
     const renderKey = `${queue.playQueueID}:${queue.selectedItemID}:${itemsKey}`;
-    if (renderKey === lastRenderedQueueKey) return;
+    if (renderKey === lastRenderedQueueKey) {
+      if (queueFilterQuery) applyQueueFilter();
+      return;
+    }
     const isInitialRender = !lastRenderedQueueKey;
     const itemsChanged = Boolean(lastRenderedItemsKey) && lastRenderedItemsKey !== itemsKey;
     const prevScrollTop = queueList.scrollTop;
@@ -1895,26 +1958,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  tabBtnPlayer.addEventListener('click', () => switchViewTab('player'));
-  tabBtnQueue.addEventListener('click', () => switchViewTab('queue'));
-  [tabBtnPlayer, tabBtnQueue].forEach((tabBtn) => {
-    tabBtn.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-        e.preventDefault();
-        const nextTab = tabBtn === tabBtnPlayer ? 'queue' : 'player';
-        switchViewTab(nextTab);
-        (nextTab === 'queue' ? tabBtnQueue : tabBtnPlayer).focus();
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        switchViewTab('player');
-        tabBtnPlayer.focus();
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        switchViewTab('queue');
-        tabBtnQueue.focus();
-      }
+  if (btnQueue) {
+    btnQueue.addEventListener('click', () => {
+      switchViewTab(activeViewTab === 'queue' ? 'player' : 'queue');
     });
-  });
+  }
 
   if (btnLocateQueue) {
     btnLocateQueue.addEventListener('click', () => {
@@ -2132,6 +2180,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  if (typeof prefersReducedMotion.addEventListener === 'function') {
+    prefersReducedMotion.addEventListener('change', refreshAllMetaBounces);
+  }
+
   if (typeof ResizeObserver === 'function') {
     if (seekBarWrapper) {
       const seekResizeObserver = new ResizeObserver((entries) => {
@@ -2190,7 +2242,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   loadLaunchableServers();
   setInterval(() => {
-    if (Date.now() >= actionRefreshLockUntil) {
+    if (!document.hidden && Date.now() >= actionRefreshLockUntil) {
       refreshActiveTab(true);
     }
   }, 2500);
