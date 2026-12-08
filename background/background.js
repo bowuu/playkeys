@@ -4,7 +4,18 @@
  * command routing, dynamic toolbar state icons, and tab focusing.
  */
 
-import { isDefaultPlexUrl, matchesConfiguredServer } from '../shared/servers.js';
+import {
+  getPatternPermissionMap,
+  isDefaultPlexUrl,
+  matchesConfiguredServer
+} from '../shared/servers.js';
+import {
+  DEFAULT_SEEK_STEP,
+  DEFAULT_VOLUME_STEP,
+  SEEK_STEP_OPTIONS,
+  VOLUME_STEP_OPTIONS,
+  resolveStepOption
+} from '../shared/shortcuts.js';
 
 // In-memory cache hydrated from chrome.storage.session on service worker wake-up
 const tabStates = new Map();
@@ -24,6 +35,8 @@ const injectingTabs = new Map();
 
 // Cached preferences & toolbar state signature
 let toolbarIndicatorStyle = null; // 'icon' | 'badge' | 'off'
+let cachedSeekStepSeconds = null;
+let cachedVolumeStepPercent = null;
 let lastToolbarSignature = '';
 let lastRenderedVisualState = 'idle';
 let pendingIdleTimer = null;
@@ -139,12 +152,14 @@ let cachedCustomOrigins = null;
 let cachedCustomServers = null;
 let cachedAllGrantedServers = null;
 let cachedBuiltinServerEnabled = null;
+let routingConfigPromise = null;
 
 function invalidateCustomOriginsCache() {
   cachedCustomOrigins = null;
   cachedCustomServers = null;
   cachedAllGrantedServers = null;
   cachedBuiltinServerEnabled = null;
+  routingConfigPromise = null;
 }
 
 async function getBuiltinServerEnabled() {
@@ -171,6 +186,32 @@ async function getToolbarIndicatorStyle() {
   return toolbarIndicatorStyle;
 }
 
+async function getShortcutSteps() {
+  if (cachedSeekStepSeconds !== null && cachedVolumeStepPercent !== null) {
+    return { seekStepSeconds: cachedSeekStepSeconds, volumeStepPercent: cachedVolumeStepPercent };
+  }
+  try {
+    const data = await chrome.storage.sync.get({
+      seekStepSeconds: DEFAULT_SEEK_STEP,
+      volumeStepPercent: DEFAULT_VOLUME_STEP
+    });
+    cachedSeekStepSeconds = resolveStepOption(
+      data.seekStepSeconds,
+      SEEK_STEP_OPTIONS,
+      DEFAULT_SEEK_STEP
+    );
+    cachedVolumeStepPercent = resolveStepOption(
+      data.volumeStepPercent,
+      VOLUME_STEP_OPTIONS,
+      DEFAULT_VOLUME_STEP
+    );
+  } catch {
+    cachedSeekStepSeconds = DEFAULT_SEEK_STEP;
+    cachedVolumeStepPercent = DEFAULT_VOLUME_STEP;
+  }
+  return { seekStepSeconds: cachedSeekStepSeconds, volumeStepPercent: cachedVolumeStepPercent };
+}
+
 if (chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
@@ -182,6 +223,20 @@ if (chrome.storage?.onChanged) {
       toolbarIndicatorStyle = ['icon', 'badge', 'off'].includes(next) ? next : 'icon';
       lastToolbarSignature = '';
       refreshGlobalBadge();
+    }
+    if (changes.seekStepSeconds) {
+      cachedSeekStepSeconds = resolveStepOption(
+        changes.seekStepSeconds.newValue,
+        SEEK_STEP_OPTIONS,
+        DEFAULT_SEEK_STEP
+      );
+    }
+    if (changes.volumeStepPercent) {
+      cachedVolumeStepPercent = resolveStepOption(
+        changes.volumeStepPercent.newValue,
+        VOLUME_STEP_OPTIONS,
+        DEFAULT_VOLUME_STEP
+      );
     }
   });
 }
@@ -205,25 +260,17 @@ async function getAllGrantedCustomServers() {
     const origins = Array.isArray(data.customOrigins) ? data.customOrigins : [];
 
     // Backfill patterns from customOrigins if any legacy entry lacks a customServers record
-    const serverByPattern = new Map();
-    for (const srv of servers) {
-      if (srv && srv.pattern) serverByPattern.set(srv.pattern, srv);
-    }
+    const serverList = [...servers];
+    const seenPatterns = new Set(serverList.map((s) => s?.pattern).filter(Boolean));
     for (const origin of origins) {
-      if (origin && !serverByPattern.has(origin)) {
-        serverByPattern.set(origin, { pattern: origin, enabled: true });
+      if (origin && !seenPatterns.has(origin)) {
+        seenPatterns.add(origin);
+        serverList.push({ pattern: origin, enabled: true });
       }
     }
 
-    const granted = [];
-    for (const srv of serverByPattern.values()) {
-      try {
-        const ok = await chrome.permissions.contains({ origins: [srv.pattern] });
-        if (ok) granted.push(srv);
-      } catch {
-        // Ignore malformed pattern
-      }
-    }
+    const permMap = await getPatternPermissionMap(serverList);
+    const granted = serverList.filter((srv) => srv?.pattern && permMap.get(srv.pattern));
     cachedAllGrantedServers = granted;
     return granted;
   } catch (err) {
@@ -249,8 +296,58 @@ async function getGrantedCustomOrigins() {
   if (cachedCustomOrigins !== null) return cachedCustomOrigins;
 
   const grantedServers = await getGrantedCustomServers();
-  cachedCustomOrigins = grantedServers.map((s) => s.pattern);
+  cachedCustomOrigins = Array.from(new Set(grantedServers.map((s) => s.pattern)));
   return cachedCustomOrigins;
+}
+
+/**
+ * Preload routing configuration once for synchronous per-tab URL matching
+ */
+async function getServerRoutingConfig() {
+  if (
+    cachedBuiltinServerEnabled !== null &&
+    cachedCustomServers !== null &&
+    cachedAllGrantedServers !== null
+  ) {
+    return {
+      builtinEnabled: cachedBuiltinServerEnabled,
+      enabledCustomServers: cachedCustomServers,
+      allGrantedServers: cachedAllGrantedServers
+    };
+  }
+  if (routingConfigPromise) return routingConfigPromise;
+
+  routingConfigPromise = (async () => {
+    const [builtinEnabled, allGrantedServers] = await Promise.all([
+      getBuiltinServerEnabled(),
+      getAllGrantedCustomServers()
+    ]);
+    const enabledCustomServers = allGrantedServers.filter((srv) => srv.enabled !== false);
+    cachedCustomServers = enabledCustomServers;
+    return { builtinEnabled, enabledCustomServers, allGrantedServers };
+  })().finally(() => {
+    routingConfigPromise = null;
+  });
+
+  return routingConfigPromise;
+}
+
+function isConfiguredPlexUrlWithConfig(url, config) {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (isDefaultPlexUrl(url)) {
+    return config.builtinEnabled;
+  }
+  return config.enabledCustomServers.some((server) => matchesConfiguredServer(url, server));
+}
+
+function isKnownDisabledPlexUrlWithConfig(url, config) {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (isDefaultPlexUrl(url)) {
+    return !config.builtinEnabled;
+  }
+  return config.allGrantedServers.some(
+    (server) => server.enabled === false && matchesConfiguredServer(url, server)
+  );
 }
 
 /**
@@ -258,27 +355,8 @@ async function getGrantedCustomOrigins() {
  */
 async function isConfiguredPlexUrl(url) {
   if (!url || !/^https?:\/\//i.test(url)) return false;
-  if (isDefaultPlexUrl(url)) {
-    return await getBuiltinServerEnabled();
-  }
-
-  const customServers = await getGrantedCustomServers();
-  return customServers.some((server) => matchesConfiguredServer(url, server));
-}
-
-/**
- * Determine if a URL matches a known server origin that the user explicitly disabled
- */
-async function isKnownDisabledPlexUrl(url) {
-  if (!url || !/^https?:\/\//i.test(url)) return false;
-  if (isDefaultPlexUrl(url)) {
-    return !(await getBuiltinServerEnabled());
-  }
-
-  const allGranted = await getAllGrantedCustomServers();
-  return allGranted.some(
-    (server) => server.enabled === false && matchesConfiguredServer(url, server)
-  );
+  const config = await getServerRoutingConfig();
+  return isConfiguredPlexUrlWithConfig(url, config);
 }
 
 /**
@@ -462,12 +540,15 @@ async function findBestCachedPlexTab() {
 /**
  * List all open configured Plex tabs with their cached playback summary
  */
-async function listOpenPlexTabs() {
+async function listOpenPlexTabs(prequeriedTabs = null) {
   await ensureSessionLoaded();
-  const tabs = await chrome.tabs.query({});
+  const [tabs, config] = await Promise.all([
+    prequeriedTabs || chrome.tabs.query({}),
+    getServerRoutingConfig()
+  ]);
   const result = [];
   for (const tab of tabs) {
-    if (tab.id && !tab.discarded && (await isConfiguredPlexUrl(tab.url))) {
+    if (tab.id && !tab.discarded && isConfiguredPlexUrlWithConfig(tab.url, config)) {
       const state = tabStates.get(tab.id) || null;
       result.push({
         id: tab.id,
@@ -495,9 +576,9 @@ async function refreshGlobalBadge({ immediateIdle = false } = {}) {
       return;
     }
 
-    const tabs = await chrome.tabs.query({});
+    const [tabs, config] = await Promise.all([chrome.tabs.query({}), getServerRoutingConfig()]);
     for (const tab of tabs) {
-      if (await isConfiguredPlexUrl(tab.url)) {
+      if (isConfiguredPlexUrlWithConfig(tab.url, config)) {
         await applyToolbarIndicator(tabStates.get(tab.id) || null, 'Playkeys', { immediateIdle });
         return;
       }
@@ -549,9 +630,9 @@ async function ensureScriptsInjected(tabId) {
  */
 async function injectIntoAllOpenPlexTabs() {
   try {
-    const tabs = await chrome.tabs.query({});
+    const [tabs, config] = await Promise.all([chrome.tabs.query({}), getServerRoutingConfig()]);
     for (const tab of tabs) {
-      if (tab.id && !tab.discarded && (await isConfiguredPlexUrl(tab.url))) {
+      if (tab.id && !tab.discarded && isConfiguredPlexUrlWithConfig(tab.url, config)) {
         await ensureScriptsInjected(tab.id);
       }
     }
@@ -563,17 +644,17 @@ async function injectIntoAllOpenPlexTabs() {
 /**
  * Tab Discovery: Find the most appropriate authorized Plex tab
  */
-async function discoverBestPlexTab() {
+async function discoverBestPlexTab(prequeriedTabs = null) {
   const cachedBest = await findBestCachedPlexTab();
   if (cachedBest) return cachedBest;
 
-  const tabs = await chrome.tabs.query({});
-  const plexTabs = [];
-  for (const tab of tabs) {
-    if (tab.id && !tab.discarded && (await isConfiguredPlexUrl(tab.url))) {
-      plexTabs.push(tab);
-    }
-  }
+  const [tabs, config] = await Promise.all([
+    prequeriedTabs || chrome.tabs.query({}),
+    getServerRoutingConfig()
+  ]);
+  const plexTabs = tabs.filter(
+    (tab) => tab.id && !tab.discarded && isConfiguredPlexUrlWithConfig(tab.url, config)
+  );
 
   if (plexTabs.length === 0) return null;
 
@@ -649,12 +730,12 @@ async function sendTabAction(tabId, actionName, value = null) {
  */
 async function pauseOtherPlayingPlexTabs(targetTabId) {
   await ensureSessionLoaded();
-  const tabs = await chrome.tabs.query({});
+  const [tabs, config] = await Promise.all([chrome.tabs.query({}), getServerRoutingConfig()]);
   const playingOthers = [];
 
   for (const t of tabs) {
     if (!t.id || t.id === targetTabId || t.discarded) continue;
-    if (!(await isConfiguredPlexUrl(t.url))) continue;
+    if (!isConfiguredPlexUrlWithConfig(t.url, config)) continue;
     const cached = tabStates.get(t.id);
     if (cached?.isPlaying || t.audible) {
       playingOthers.push(t.id);
@@ -696,7 +777,6 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
   }
 
   if (Number.isInteger(targetTabId)) {
-    pinnedPlexTabId = tab.id;
     lastActivePlexTabId = tab.id;
   }
 
@@ -758,21 +838,29 @@ chrome.commands.onCommand.addListener(async (command) => {
       await dispatchPlayerAction('stop');
       await refreshGlobalBadge({ immediateIdle: true });
       break;
-    case 'volume_up':
-      await dispatchPlayerAction('volumeUp');
+    case 'volume_up': {
+      const { volumeStepPercent } = await getShortcutSteps();
+      await dispatchPlayerAction('volumeUp', volumeStepPercent / 100);
       break;
-    case 'volume_down':
-      await dispatchPlayerAction('volumeDown');
+    }
+    case 'volume_down': {
+      const { volumeStepPercent } = await getShortcutSteps();
+      await dispatchPlayerAction('volumeDown', volumeStepPercent / 100);
       break;
+    }
     case 'toggle_mute':
       await dispatchPlayerAction('toggleMute');
       break;
-    case 'seek_forward':
-      await dispatchPlayerAction('seekBy', 15);
+    case 'seek_forward': {
+      const { seekStepSeconds } = await getShortcutSteps();
+      await dispatchPlayerAction('seekBy', seekStepSeconds);
       break;
-    case 'seek_backward':
-      await dispatchPlayerAction('seekBy', -15);
+    }
+    case 'seek_backward': {
+      const { seekStepSeconds } = await getShortcutSteps();
+      await dispatchPlayerAction('seekBy', -seekStepSeconds);
       break;
+    }
     default:
       console.warn('[Playkeys Background] Unknown command:', command);
   }
@@ -839,16 +927,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     case 'GET_ACTIVE_PLEX_TAB': {
       (async () => {
-        const tab = await discoverBestPlexTab();
+        const allTabs = await chrome.tabs.query({});
+        const tab = await discoverBestPlexTab(allTabs);
         if (!tab) {
-          const allTabs = await chrome.tabs.query({});
+          const config = await getServerRoutingConfig();
           let unconfiguredPlexTab = null;
           for (const t of allTabs) {
             if (
               t.url &&
               isLikelyUnconfiguredPlexUrl(t.url, t.title || '') &&
-              !(await isConfiguredPlexUrl(t.url)) &&
-              !(await isKnownDisabledPlexUrl(t.url))
+              !isConfiguredPlexUrlWithConfig(t.url, config) &&
+              !isKnownDisabledPlexUrlWithConfig(t.url, config)
             ) {
               unconfiguredPlexTab = t;
               break;
@@ -859,6 +948,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             tab: null,
             state: null,
             plexTabs: [],
+            pinnedTabId: pinnedPlexTabId,
             unconfiguredTab: unconfiguredPlexTab
               ? { id: unconfiguredPlexTab.id, url: unconfiguredPlexTab.url }
               : null
@@ -887,11 +977,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
         }
 
-        const plexTabs = await listOpenPlexTabs();
+        const plexTabs = await listOpenPlexTabs(allTabs);
         sendResponse({
           tab: { id: tab.id, title: tab.title, url: tab.url },
           state,
-          plexTabs
+          plexTabs,
+          pinnedTabId: pinnedPlexTabId
         });
       })();
       return true;
@@ -982,11 +1073,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         invalidateCustomOriginsCache();
         await updateDynamicContentScripts();
         try {
-          const allTabs = await chrome.tabs.query({});
+          const [allTabs, config] = await Promise.all([
+            chrome.tabs.query({}),
+            getServerRoutingConfig()
+          ]);
           let stateChanged = false;
           for (const t of allTabs) {
             if (!t.id || !t.url) continue;
-            if (!(await isConfiguredPlexUrl(t.url))) {
+            if (!isConfiguredPlexUrlWithConfig(t.url, config)) {
               if (clearTabState(t.id, { clearPinned: true })) {
                 stateChanged = true;
               }

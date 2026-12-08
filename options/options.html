@@ -23,7 +23,7 @@
           </svg>
           <div class="brand-text">
             <h2>Playkeys</h2>
-            <span class="version-tag">for Plex Web &bull; v1.4.0</span>
+            <span class="version-tag">for Plex Web &bull; v1.5.0</span>
           </div>
         </div>
       </div>
@@ -73,7 +73,7 @@
           <form id="addServerForm" class="add-server-form">
             <div class="input-row">
               <label for="serverUrlInput" class="sr-only">Custom Plex server URL</label>
-              <input type="url" id="serverUrlInput" placeholder="http://192.168.1.50:32400/web" required />
+              <input type="text" inputmode="url" id="serverUrlInput" placeholder="http://192.168.1.50:32400/web" required />
               <button type="submit" id="btnAddServer" class="btn-primary">
                 <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
                   <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>
@@ -409,9 +409,17 @@
 
       <!-- Section: Global Shortcuts -->
       <section id="section-shortcuts" class="settings-section hidden">
-        <header class="section-header">
-          <h1>Keyboard Shortcuts</h1>
-          <p class="section-desc">Global media keys allow you to control playback even when Chrome is minimized or in the background.</p>
+        <header class="section-header section-header-row">
+          <div class="section-header-text">
+            <h1>Keyboard Shortcuts</h1>
+            <p class="section-desc">Global media keys allow you to control playback even when Chrome is minimized or in the background.</p>
+          </div>
+          <div id="shortcutsSavedNotice" class="header-toast" role="status" aria-live="polite" aria-hidden="true">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+              <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>
+            </svg>
+            <span id="shortcutsSavedNoticeText">Shortcut saved.</span>
+          </div>
         </header>
 
         <div class="card">
@@ -453,13 +461,13 @@
                 <td class="action-cell">Volume Up</td>
                 <td class="shortcut-cell"><span class="unassigned-key">Unassigned</span></td>
                 <td><span class="scope-pill in-chrome">Chrome</span></td>
-                <td>Increase volume by 5%</td>
+                <td class="cmd-desc-cell">Increase volume by 5%</td>
               </tr>
               <tr data-command="volume_down">
                 <td class="action-cell">Volume Down</td>
                 <td class="shortcut-cell"><span class="unassigned-key">Unassigned</span></td>
                 <td><span class="scope-pill in-chrome">Chrome</span></td>
-                <td>Decrease volume by 5%</td>
+                <td class="cmd-desc-cell">Decrease volume by 5%</td>
               </tr>
               <tr data-command="toggle_mute">
                 <td class="action-cell">Toggle Mute</td>
@@ -468,16 +476,16 @@
                 <td>Mute / Unmute audio output</td>
               </tr>
               <tr data-command="seek_forward">
-                <td class="action-cell">Seek Forward 15s</td>
+                <td class="action-cell">Seek Forward</td>
                 <td class="shortcut-cell"><span class="unassigned-key">Unassigned</span></td>
                 <td><span class="scope-pill in-chrome">Chrome</span></td>
-                <td>Jump forward 15 seconds</td>
+                <td class="cmd-desc-cell">Jump forward 15 seconds</td>
               </tr>
               <tr data-command="seek_backward">
-                <td class="action-cell">Seek Back 15s</td>
+                <td class="action-cell">Seek Back</td>
                 <td class="shortcut-cell"><span class="unassigned-key">Unassigned</span></td>
                 <td><span class="scope-pill in-chrome">Chrome</span></td>
-                <td>Jump back 15 seconds</td>
+                <td class="cmd-desc-cell">Jump back 15 seconds</td>
               </tr>
             </tbody>
           </table>
@@ -509,6 +517,56 @@
             </thead>
             <tbody id="popupShortcutsBody"></tbody>
           </table>
+        </div>
+
+        <div class="card card-compact">
+          <div class="step-settings-grid">
+            <div class="step-setting-item">
+              <div class="step-setting-info">
+                <h3>Seek Step</h3>
+                <p class="card-caption mb-0">Jump distance for global and popup seek shortcuts.</p>
+              </div>
+              <div id="seekStepGrid" class="step-pill-row" role="radiogroup" aria-label="Seek step size">
+                <label class="step-pill" data-step="5">
+                  <input type="radio" name="seekStepSeconds" value="5" />
+                  <span>5s</span>
+                </label>
+                <label class="step-pill" data-step="10">
+                  <input type="radio" name="seekStepSeconds" value="10" />
+                  <span>10s</span>
+                </label>
+                <label class="step-pill" data-step="15">
+                  <input type="radio" name="seekStepSeconds" value="15" />
+                  <span>15s</span>
+                </label>
+                <label class="step-pill" data-step="30">
+                  <input type="radio" name="seekStepSeconds" value="30" />
+                  <span>30s</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="step-setting-item">
+              <div class="step-setting-info">
+                <h3>Volume Step</h3>
+                <p class="card-caption mb-0">Adjustment amount for volume up and down shortcuts.</p>
+              </div>
+              <div id="volumeStepGrid" class="step-pill-row" role="radiogroup" aria-label="Volume step size">
+                <label class="step-pill" data-step="2">
+                  <input type="radio" name="volumeStepPercent" value="2" />
+                  <span>2%</span>
+                </label>
+                <label class="step-pill" data-step="5">
+                  <input type="radio" name="volumeStepPercent" value="5" />
+                  <span>5%</span>
+                </label>
+                <label class="step-pill" data-step="10">
+                  <input type="radio" name="volumeStepPercent" value="10" />
+                  <span>10%</span>
+                </label>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 

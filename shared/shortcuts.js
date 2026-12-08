@@ -4,14 +4,24 @@
  * between the popup controller and the options page.
  */
 
+export const SEEK_STEP_OPTIONS = [5, 10, 15, 30];
+export const DEFAULT_SEEK_STEP = 15;
+export const VOLUME_STEP_OPTIONS = [2, 5, 10];
+export const DEFAULT_VOLUME_STEP = 5;
+
+export function resolveStepOption(value, validOptions, fallback) {
+  const num = Number(value);
+  return validOptions.includes(num) ? num : fallback;
+}
+
 export const POPUP_SHORTCUT_ACTIONS = [
   { id: 'playPause', label: 'Play / Pause', description: 'Toggle playback', defaultKey: 'Space' },
-  { id: 'volumeUp', label: 'Volume Up', description: 'Increase volume by 5%', defaultKey: 'KeyW' },
-  { id: 'volumeDown', label: 'Volume Down', description: 'Decrease volume by 5%', defaultKey: 'KeyS' },
+  { id: 'volumeUp', label: 'Volume Up', description: 'Increase volume', defaultKey: 'KeyW' },
+  { id: 'volumeDown', label: 'Volume Down', description: 'Decrease volume', defaultKey: 'KeyS' },
   { id: 'previous', label: 'Previous Track', description: 'Skip to previous item or restart', defaultKey: 'KeyA' },
   { id: 'next', label: 'Next Track', description: 'Skip to next item', defaultKey: 'KeyD' },
-  { id: 'seekBack', label: 'Seek Back 10s', description: 'Rewind playback by 10 seconds', defaultKey: 'KeyQ' },
-  { id: 'seekForward', label: 'Seek Forward 10s', description: 'Advance playback by 10 seconds', defaultKey: 'KeyE' },
+  { id: 'seekBack', label: 'Seek Back', description: 'Rewind playback', defaultKey: 'KeyQ' },
+  { id: 'seekForward', label: 'Seek Forward', description: 'Advance playback', defaultKey: 'KeyE' },
   { id: 'toggleRepeat', label: 'Toggle Repeat', description: 'Cycle repeat mode', defaultKey: 'KeyR' },
   { id: 'toggleShuffle', label: 'Toggle Shuffle', description: 'Toggle shuffle mode', defaultKey: 'KeyF' },
   { id: 'toggleMute', label: 'Toggle Mute', description: 'Mute or unmute audio', defaultKey: 'KeyM' }

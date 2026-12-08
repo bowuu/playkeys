@@ -141,7 +141,7 @@ export function resolveAccentTokens(accentId, customHex = DEFAULT_CUSTOM_HEX, re
     accent,
     hover,
     contrast,
-    subtle: `rgba(${r}, ${g}, ${b}, ${isLight ? 0.14 : 0.14})`,
+    subtle: `rgba(${r}, ${g}, ${b}, 0.14)`,
     glow: `rgba(${r}, ${g}, ${b}, ${isLight ? 0.28 : 0.3})`,
     borderActive: `rgba(${r}, ${g}, ${b}, ${isLight ? 0.45 : 0.42})`
   };

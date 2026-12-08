@@ -6,7 +6,9 @@
  */
 
 (() => {
-  const BRIDGE_VERSION = 11;
+  const BRIDGE_VERSION = 12;
+  const postTargetOrigin =
+    window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
 
   if (window.__PLAYKEYS_MAIN_BRIDGE_VERSION__ === BRIDGE_VERSION && typeof window.__PLAYKEYS_MAIN_BRIDGE_CLEANUP__ === 'function') {
     return;
@@ -73,37 +75,77 @@
     return false;
   }
 
+  function getActiveReduxItemMeta() {
+    try {
+      const ctx = getPlexReduxContext();
+      const state = ctx?.store?.getState?.();
+      const pq = state?.ui?.audioVideoPlayer?.playQueue;
+      const pqEntities = state?.entities?.playQueueItems || {};
+      const metaEntities = state?.entities?.metadataItems || {};
+      const selectedId = pq?.playQueueSelectedItemID || queueStore.queue?.selectedItemID;
+      if (!selectedId) return null;
+      for (const rec of Object.values(pqEntities)) {
+        if (rec && Number(rec.playQueueItemID) === Number(selectedId) && rec.metadataItem) {
+          return metaEntities[rec.metadataItem] || null;
+        }
+      }
+    } catch {
+      // Ignore Redux lookup errors
+    }
+    return null;
+  }
+
   /**
-   * Resolve audio/video codec and bitrate for the currently playing item
+   * Resolve audio/video metadata & quality for the currently playing item
    */
   function getCurrentMediaQuality(titleHint = '') {
+    let match = null;
     try {
       const items = queueStore.queue?.items;
       if (Array.isArray(items) && items.length > 0) {
         const selectedId = queueStore.queue?.selectedItemID;
-        let match = selectedId
+        match = selectedId
           ? items.find((it) => Number(it.playQueueItemID) === Number(selectedId))
           : null;
         if (!match && titleHint) {
           const lower = titleHint.trim().toLowerCase();
           match = items.find((it) => (it.title || '').trim().toLowerCase() === lower);
         }
-        if (match && (match.audioCodec || match.videoCodec || match.bitrate)) {
-          return {
-            audioCodec: match.audioCodec || '',
-            videoCodec: match.videoCodec || '',
-            bitrate: Number(match.bitrate) || 0
-          };
-        }
       }
     } catch {
       // Ignore lookup errors
     }
-    return { audioCodec: '', videoCodec: '', bitrate: 0 };
+
+    const reduxMeta = getActiveReduxItemMeta();
+    const mediaType = match?.mediaType || reduxMeta?.type || '';
+    const episodeIndex = Number(match?.episodeIndex || reduxMeta?.index) || 0;
+    const rawTitle = match?.title || reduxMeta?.title || '';
+    const rawAlbum = match?.album || reduxMeta?.parentTitle || '';
+    const rawSeriesOrArtist =
+      mediaType === 'track'
+        ? match?.artist || reduxMeta?.originalTitle || reduxMeta?.grandparentTitle || ''
+        : match?.artist || reduxMeta?.grandparentTitle || '';
+
+    return {
+      mediaType,
+      episodeIndex,
+      title: rawTitle,
+      artist: rawSeriesOrArtist,
+      album: rawAlbum,
+      year: Number(match?.year || reduxMeta?.year) || 0,
+      audioCodec: match?.audioCodec || '',
+      videoCodec: match?.videoCodec || '',
+      bitrate: Number(match?.bitrate) || 0,
+      audioBitrate: Number(match?.audioBitrate) || 0,
+      bitDepth: Number(match?.bitDepth) || 0,
+      samplingRate: Number(match?.samplingRate) || 0,
+      channels: Number(match?.channels) || 0,
+      videoHeight: Number(match?.videoHeight) || 0
+    };
   }
 
   /**
-   * Extract high-fidelity metadata from page-context MediaSession
+   * Extract high-fidelity metadata from page-context MediaSession & Plex queue/Redux
    */
   function inspectPageMetadata() {
     try {
@@ -113,15 +155,35 @@
         if (meta.artwork && meta.artwork.length > 0) {
           artworkUrl = meta.artwork[meta.artwork.length - 1].src || '';
         }
-        const quality = getCurrentMediaQuality(meta.title || '');
+        const info = getCurrentMediaQuality(meta.title || '');
+        const isEpisode =
+          info.mediaType === 'episode' ||
+          (Boolean(info.videoCodec) && Boolean(info.album || info.artist) && info.episodeIndex > 0);
+        const isVideo = Boolean(info.videoCodec) || isEpisode || info.mediaType === 'movie';
+
+        const baseTitle = info.title || meta.title || '';
+        const formattedTitle =
+          isEpisode && info.episodeIndex > 0 && baseTitle
+            ? `E${info.episodeIndex} - ${baseTitle}`
+            : baseTitle;
+        const resolvedArtist = isVideo
+          ? info.artist || (info.mediaType === 'movie' && info.year ? String(info.year) : '')
+          : info.artist || meta.artist || '';
+        const resolvedAlbum = info.album || meta.album || '';
+
         return {
-          title: meta.title || '',
-          artist: meta.artist || '',
-          album: meta.album || '',
+          title: formattedTitle,
+          artist: resolvedArtist,
+          album: resolvedAlbum,
           artworkUrl,
-          audioCodec: quality.audioCodec,
-          videoCodec: quality.videoCodec,
-          bitrate: quality.bitrate
+          audioCodec: info.audioCodec,
+          videoCodec: info.videoCodec,
+          bitrate: info.bitrate,
+          audioBitrate: info.audioBitrate,
+          bitDepth: info.bitDepth,
+          samplingRate: info.samplingRate,
+          channels: info.channels,
+          videoHeight: info.videoHeight
         };
       }
     } catch (err) {
@@ -144,7 +206,7 @@
             type: 'METADATA_UPDATE',
             data: null
           },
-          '*'
+          postTargetOrigin
         );
       }
       return;
@@ -158,7 +220,12 @@
       lastReportedMeta.artworkUrl !== meta.artworkUrl ||
       lastReportedMeta.audioCodec !== meta.audioCodec ||
       lastReportedMeta.videoCodec !== meta.videoCodec ||
-      lastReportedMeta.bitrate !== meta.bitrate
+      lastReportedMeta.bitrate !== meta.bitrate ||
+      lastReportedMeta.audioBitrate !== meta.audioBitrate ||
+      lastReportedMeta.bitDepth !== meta.bitDepth ||
+      lastReportedMeta.samplingRate !== meta.samplingRate ||
+      lastReportedMeta.channels !== meta.channels ||
+      lastReportedMeta.videoHeight !== meta.videoHeight
     ) {
       lastReportedMeta = meta;
       window.postMessage(
@@ -167,7 +234,7 @@
           type: 'METADATA_UPDATE',
           data: meta
         },
-        '*'
+        postTargetOrigin
       );
     }
   }
@@ -458,7 +525,7 @@
         type: 'QUEUE_UPDATE',
         data: queueStore.queue
       },
-      '*'
+      postTargetOrigin
     );
     checkAndBroadcastMetadata();
   }
@@ -472,9 +539,15 @@
       const thumbPath = item.thumb || item.parentThumb || item.grandparentThumb || '';
       const media0 = Array.isArray(item.Media) ? item.Media[0] : null;
       const part0 = Array.isArray(media0?.Part) ? media0.Part[0] : null;
-      const audioStream = Array.isArray(part0?.Stream)
-        ? part0.Stream.find((s) => Number(s.streamType) === 2)
-        : null;
+      const streams = Array.isArray(part0?.Stream) ? part0.Stream : [];
+      const audioStream =
+        streams.find((s) => Number(s.streamType) === 2 && s.selected) ||
+        streams.find((s) => Number(s.streamType) === 2) ||
+        null;
+      const videoStream =
+        streams.find((s) => Number(s.streamType) === 1 && s.selected) ||
+        streams.find((s) => Number(s.streamType) === 1) ||
+        null;
       let bitrate = Number(media0?.bitrate) || Number(audioStream?.bitrate) || 0;
       if (!bitrate && part0?.size) {
         const durationMs = Number(item.duration) || Number(media0?.duration) || 0;
@@ -482,18 +555,31 @@
           bitrate = Math.round((Number(part0.size) * 8) / durationMs);
         }
       }
+      const audioCodecRaw = (audioStream?.selected && audioStream?.codec) || media0?.audioCodec || audioStream?.codec || '';
+      const itemType = item.type || (media0?.videoCodec ? 'video' : 'track');
+      const isMusicTrack = itemType === 'track';
       return {
         playQueueItemID: Number(item.playQueueItemID) || null,
         ratingKey: item.ratingKey ? String(item.ratingKey) : '',
         parentRatingKey: item.parentRatingKey ? String(item.parentRatingKey) : '',
+        mediaType: itemType,
+        episodeIndex: Number(item.index) || 0,
+        year: Number(item.year) || 0,
         title: item.title || 'Unknown Track',
-        artist: item.originalTitle || item.grandparentTitle || '',
+        artist: isMusicTrack
+          ? item.originalTitle || item.grandparentTitle || ''
+          : item.grandparentTitle || '',
         album: item.parentTitle || '',
         duration: Math.round((Number(item.duration) || 0) / 1000),
         artworkUrl: buildQueueArtworkUrl(thumbPath, serverOrigin, token),
-        audioCodec: media0?.audioCodec ? String(media0.audioCodec).toUpperCase() : '',
+        audioCodec: audioCodecRaw ? String(audioCodecRaw).toUpperCase() : '',
         videoCodec: media0?.videoCodec ? String(media0.videoCodec).toUpperCase() : '',
-        bitrate
+        bitrate,
+        audioBitrate: Number(audioStream?.bitrate) || 0,
+        bitDepth: Number(audioStream?.bitDepth) || 0,
+        samplingRate: Number(audioStream?.samplingRate) || 0,
+        channels: Number(audioStream?.channels || media0?.audioChannels) || 0,
+        videoHeight: Number(media0?.height || videoStream?.height) || 0
       };
     });
 
@@ -764,12 +850,16 @@
   }
 
   function findMinimizePlayerButton() {
-    const explicit = document.querySelector(
+    const playerScope =
+      document.querySelector(
+        '[class*="Player-fullPlayerContainer-"], [class*="PlayerContainer-"], [class*="PlayerControls-"]'
+      ) || document;
+    const explicit = playerScope.querySelector(
       'button[aria-label="Minimize Player"], button[title="Minimize Player"], button[aria-description="Minimize Player"], button[class*="minimize" i]'
     );
     if (explicit) return explicit;
 
-    return findButtonByA11yLabel(/^minimize player$/i, document);
+    return findButtonByA11yLabel(/^minimize player$/i, playerScope);
   }
 
   function dispatchRealClick(targetEl) {
@@ -987,13 +1077,18 @@
       const token = server?.accessToken || queueStore.token || '';
       if (serverOrigin) queueStore.serverOrigin = serverOrigin;
       if (token) queueStore.token = token;
-      if (pq.playQueueID && serverOrigin && token && !queueStore.lastQueueUrl) {
-        queueStore.lastQueueUrl = `${serverOrigin}/playQueues/${pq.playQueueID}?own=1&X-Plex-Token=${encodeURIComponent(token)}`;
+      if (pq.playQueueID && serverOrigin && token) {
+        const expectedPath = `/playQueues/${pq.playQueueID}`;
+        if (!queueStore.lastQueueUrl || !queueStore.lastQueueUrl.includes(expectedPath)) {
+          queueStore.lastQueueUrl = `${serverOrigin}${expectedPath}?own=1&X-Plex-Token=${encodeURIComponent(token)}`;
+        }
       }
 
       const pqEntities = state?.entities?.playQueueItems || {};
       const metaEntities = state?.entities?.metadataItems || {};
       const mediaEntities = state?.entities?.media || {};
+      const partEntities = state?.entities?.mediaParts || {};
+      const streamEntities = state?.entities?.mediaStreams || {};
       const existingById = new Map();
       if (Array.isArray(queueStore.queue?.items)) {
         for (const prev of queueStore.queue.items) {
@@ -1011,21 +1106,61 @@
           const prev = pqItemId ? existingById.get(pqItemId) : null;
           const mediaRef = Array.isArray(meta?.media) ? mediaEntities[meta.media[0]] : null;
           const mediaRaw = Array.isArray(meta?.Media) ? meta.Media[0] : null;
-          const audioCodecRaw = mediaRef?.audioCodec || mediaRaw?.audioCodec || '';
+          const partRef = Array.isArray(mediaRef?.parts) ? partEntities[mediaRef.parts[0]] : null;
+          const partRaw = Array.isArray(mediaRaw?.Part) ? mediaRaw.Part[0] : null;
+          const refStreams = Array.isArray(partRef?.streams)
+            ? partRef.streams.map((id) => streamEntities[id]).filter(Boolean)
+            : [];
+          const streamRefs = refStreams.length > 0
+            ? refStreams
+            : Array.isArray(partRaw?.Stream)
+              ? partRaw.Stream
+              : [];
+          const audioStreamRef =
+            streamRefs.find((s) => Number(s.streamType) === 2 && s.selected) ||
+            streamRefs.find((s) => Number(s.streamType) === 2) ||
+            null;
+          const videoStreamRef =
+            streamRefs.find((s) => Number(s.streamType) === 1 && s.selected) ||
+            streamRefs.find((s) => Number(s.streamType) === 1) ||
+            null;
+          const audioCodecRaw =
+            (audioStreamRef?.selected && audioStreamRef?.codec) ||
+            mediaRef?.audioCodec ||
+            mediaRaw?.audioCodec ||
+            audioStreamRef?.codec ||
+            '';
           const videoCodecRaw = mediaRef?.videoCodec || mediaRaw?.videoCodec || '';
           const bitrateVal = Number(mediaRef?.bitrate || mediaRaw?.bitrate) || 0;
+          const audioBitrateVal = Number(audioStreamRef?.bitrate) || 0;
+          const bitDepthVal = Number(audioStreamRef?.bitDepth) || 0;
+          const samplingRateVal = Number(audioStreamRef?.samplingRate) || 0;
+          const channelsVal = Number(audioStreamRef?.channels || mediaRef?.audioChannels || mediaRaw?.audioChannels) || 0;
+          const videoHeightVal = Number(mediaRef?.height || mediaRaw?.height || videoStreamRef?.height) || 0;
+          const itemType = meta?.type || (videoCodecRaw ? 'video' : 'track');
+          const isMusicTrack = itemType === 'track';
           return {
             playQueueItemID: pqItemId,
             ratingKey: meta?.ratingKey ? String(meta.ratingKey) : '',
             parentRatingKey: meta?.parentRatingKey ? String(meta.parentRatingKey) : '',
+            mediaType: itemType,
+            episodeIndex: Number(meta?.index) || 0,
+            year: Number(meta?.year) || 0,
             title: meta?.title || 'Unknown Track',
-            artist: meta?.originalTitle || meta?.grandparentTitle || '',
+            artist: isMusicTrack
+              ? meta?.originalTitle || meta?.grandparentTitle || ''
+              : meta?.grandparentTitle || '',
             album: meta?.parentTitle || '',
             duration: Math.round((Number(meta?.duration) || 0) / 1000),
             artworkUrl: buildQueueArtworkUrl(thumbPath, serverOrigin, token),
             audioCodec: audioCodecRaw ? String(audioCodecRaw).toUpperCase() : prev?.audioCodec || '',
             videoCodec: videoCodecRaw ? String(videoCodecRaw).toUpperCase() : prev?.videoCodec || '',
-            bitrate: bitrateVal || prev?.bitrate || 0
+            bitrate: bitrateVal || prev?.bitrate || 0,
+            audioBitrate: audioBitrateVal || prev?.audioBitrate || 0,
+            bitDepth: bitDepthVal || prev?.bitDepth || 0,
+            samplingRate: samplingRateVal || prev?.samplingRate || 0,
+            channels: channelsVal || prev?.channels || 0,
+            videoHeight: videoHeightVal || prev?.videoHeight || 0
           };
         })
         .filter(Boolean);
@@ -1072,11 +1207,16 @@
     if (allowDomPeek) {
       const openBtn = findPlayQueueButton();
       if (openBtn) {
+        const fullPlayerWasOpen = Boolean(
+          document.querySelector('[class*="Player-fullPlayerContainer-"]')
+        );
         const scraped = await withHiddenPlayQueueOverlay(async () => {
           dispatchRealClick(openBtn);
           await waitForQueueRows(700);
           const result = scrapePlayQueueFromDom();
-          dispatchRealClick(findMinimizePlayerButton());
+          if (!fullPlayerWasOpen) {
+            dispatchRealClick(findMinimizePlayerButton());
+          }
           return result;
         });
         if (scraped) {
@@ -1405,6 +1545,18 @@
 
   function navigateToMediaEntity(kind, hintText) {
     const targetText = typeof hintText === 'string' ? hintText.trim().toLowerCase() : '';
+    if (targetText) {
+      const barLinks = document.querySelectorAll(
+        '[class*="AudioVideoPlayerControls"] a, [class*="PlayerControls"] a, [class*="ControlsContainer"] a, [class*="MiniPlayer"] a'
+      );
+      for (const link of barLinks) {
+        if ((link.textContent || '').trim().toLowerCase() === targetText) {
+          link.click();
+          return true;
+        }
+      }
+    }
+
     const specificSelectors =
       kind === 'artist'
         ? [
@@ -1424,21 +1576,9 @@
 
     for (const sel of specificSelectors) {
       const el = document.querySelector(sel);
-      if (el && el.textContent && el.textContent.trim()) {
+      if (el && el.textContent && el.textContent.trim() && (!targetText || el.textContent.trim().toLowerCase() === targetText)) {
         el.click();
         return true;
-      }
-    }
-
-    if (targetText) {
-      const barLinks = document.querySelectorAll(
-        '[class*="AudioVideoPlayerControls"] a, [class*="PlayerControls"] a, [class*="ControlsContainer"] a, [class*="MiniPlayer"] a'
-      );
-      for (const link of barLinks) {
-        if ((link.textContent || '').trim().toLowerCase() === targetText) {
-          link.click();
-          return true;
-        }
       }
     }
 
@@ -1466,7 +1606,16 @@
             : activeMeta.parentKey ||
               (activeMeta.parentRatingKey ? `/library/metadata/${activeMeta.parentRatingKey}` : '');
         const serverMatch = /#!\/server\/([^/]+)/.exec(window.location.hash || '');
-        const serverId = serverMatch ? serverMatch[1] : '';
+        const avp = state?.ui?.audioVideoPlayer;
+        const reduxServer = avp?.serverEntityID
+          ? state?.entities?.servers?.[avp.serverEntityID]
+          : null;
+        const serverId =
+          serverMatch?.[1] ||
+          reduxServer?.machineIdentifier ||
+          (typeof avp?.serverEntityID === 'string'
+            ? avp.serverEntityID.replace(/^server--/, '')
+            : '');
         if (key && serverId) {
           window.location.hash = `#!/server/${serverId}/details?key=${encodeURIComponent(key)}`;
           return true;
@@ -1546,18 +1695,6 @@
           break;
         }
 
-        case 'getRating': {
-          result = getCurrentRating();
-          handled = result !== null;
-          break;
-        }
-
-        case 'getMetadata': {
-          result = inspectPageMetadata();
-          handled = true;
-          break;
-        }
-
         case 'getQueue': {
           result = queueStore.queue;
           handled = Boolean(result);
@@ -1620,7 +1757,7 @@
         handled,
         result
       },
-      '*'
+      postTargetOrigin
     );
   };
 
@@ -1634,6 +1771,7 @@
     queueStore.lastQueueUrl = '';
     queueStore.serverOrigin = '';
     queueStore.token = '';
+    window.__PLAYKEYS_ON_NET_PAYLOAD__ = null;
     window.removeEventListener('message', onMessage);
   };
 

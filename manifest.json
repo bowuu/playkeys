@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Playkeys for Plex Web",
   "short_name": "Playkeys",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "minimum_chrome_version": "111",
   "description": "Global keyboard shortcuts, dynamic playback status icon, and popup flyout controls for Plex Web and custom Plex servers.",
   "icons": {
@@ -104,10 +104,10 @@
       "description": "Toggle mute"
     },
     "seek_forward": {
-      "description": "Seek forward 15s"
+      "description": "Seek forward"
     },
     "seek_backward": {
-      "description": "Seek back 15s"
+      "description": "Seek back"
     }
   }
 }
