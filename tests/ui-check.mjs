@@ -167,6 +167,15 @@ class CdpClient {
     this.events.set(method, list);
   }
 
+  off(method, fn) {
+    const list = this.events.get(method);
+    if (!list) return;
+    this.events.set(
+      method,
+      list.filter((item) => item !== fn)
+    );
+  }
+
   send(method, params = {}, sessionId = undefined) {
     const id = this.nextId++;
     const payload = { id, method, params };
@@ -186,9 +195,9 @@ function buildChromeMockScript(scenario) {
   const cfg = JSON.stringify({
     storage: {
       popupTheme: scenario.theme || 'dark',
-      popupBackground: scenario.background || 'aura',
+      popupBackground: scenario.background || 'blur',
       ratingMode: scenario.ratingMode || 'half_stars',
-      progressBarStyle: scenario.progressStyle || 'squiggle',
+      progressBarStyle: scenario.progressStyle || 'wave',
       accentColor: scenario.accentColor || 'ember',
       customAccentHex: '#f43f5e',
       toolbarIndicatorStyle: 'icon',
@@ -210,7 +219,10 @@ function buildChromeMockScript(scenario) {
     audioBitrate: scenario.audioBitrate ?? 0,
     bitDepth: scenario.bitDepth ?? 0,
     samplingRate: scenario.samplingRate ?? 0,
+    channels: scenario.channels ?? 0,
     videoHeight: scenario.videoHeight ?? 0,
+    mediaType: scenario.mediaType ?? '',
+    pinnedTabId: scenario.pinnedTabId ?? null,
     artworkUrl: scenario.artworkUrl ?? SAMPLE_ARTWORK_URL,
   });
 
@@ -235,6 +247,7 @@ function buildChromeMockScript(scenario) {
       hasMedia: CFG.hasMedia,
       isPlaying: CFG.isPlaying,
       isPaused: CFG.hasMedia && !CFG.isPlaying,
+      mediaType: CFG.mediaType,
       title: CFG.hasMedia ? 'Rock Track' : '',
       artist: CFG.hasMedia ? 'Artist Name' : '',
       album: CFG.hasMedia ? 'Album Name' : '',
@@ -253,12 +266,24 @@ function buildChromeMockScript(scenario) {
       audioBitrate: CFG.audioBitrate,
       bitDepth: CFG.bitDepth,
       samplingRate: CFG.samplingRate,
+      channels: CFG.channels,
       videoHeight: CFG.videoHeight,
       videoCodec: CFG.videoCodec,
     };
 
     window.chrome = {
       storage: {
+        local: {
+          get(defaults, cb) {
+            const out = typeof defaults === 'object' && defaults !== null ? { ...defaults } : {};
+            if (cb) cb(out);
+            return Promise.resolve(out);
+          },
+          set(_patch, cb) {
+            if (cb) cb();
+            return Promise.resolve();
+          },
+        },
         sync: {
           get(defaults, cb) {
             const base = typeof defaults === 'object' && defaults !== null ? { ...defaults } : {};
@@ -322,6 +347,7 @@ function buildChromeMockScript(scenario) {
               tab: activeTab,
               state: CFG.hasTab ? playerState : null,
               unconfiguredTab: CFG.unconfiguredTab,
+              pinnedTabId: CFG.pinnedTabId,
               plexTabs: activeTab ? [{ ...activeTab, isPlaying: CFG.isPlaying, isPaused: !CFG.isPlaying, title: playerState.title }] : [],
             });
           }
@@ -352,6 +378,9 @@ async function runScenario(cdp, baseUrl, scenario) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const errors = [];
+  let onException = null;
+  let onConsole = null;
+  let onLoad = null;
 
   try {
     await cdp.send('Page.enable', {}, sessionId);
@@ -373,15 +402,27 @@ async function runScenario(cdp, baseUrl, scenario) {
       sessionId
     );
 
-    cdp.on('Runtime.exceptionThrown', (params) => {
+    onException = (params) => {
       if (params?.exceptionDetails) {
         errors.push(params.exceptionDetails.text || 'Runtime exception');
       }
-    });
+    };
+    cdp.on('Runtime.exceptionThrown', onException);
+
+    onConsole = (params) => {
+      if (params?.type === 'error' || params?.type === 'assert') {
+        const text = (params.args || [])
+          .map((arg) => arg.value ?? arg.description ?? '')
+          .filter(Boolean)
+          .join(' ');
+        errors.push(text || `Console ${params.type}`);
+      }
+    };
+    cdp.on('Runtime.consoleAPICalled', onConsole);
 
     const loadDone = new Promise((resolve) => {
-      const handler = () => resolve();
-      cdp.on('Page.loadEventFired', handler);
+      onLoad = () => resolve();
+      cdp.on('Page.loadEventFired', onLoad);
     });
 
     const pagePath = scenario.page || (isPopout ? '/popup/popup.html?popout=1' : '/popup/popup.html');
@@ -462,7 +503,7 @@ async function runScenario(cdp, baseUrl, scenario) {
             starFill: starBg ? getComputedStyle(starBg).fill : '',
             thumbColor: thumbBtn ? getComputedStyle(thumbBtn).color : '',
             seekSliderHeight: document.getElementById('seekBar') ? Math.round(document.getElementById('seekBar').getBoundingClientRect().height * 10) / 10 : 0,
-            squiggleStrokeWidth: document.getElementById('squigglePlayed') ? parseFloat(getComputedStyle(document.getElementById('squigglePlayed')).strokeWidth) : 0,
+            waveStrokeWidth: document.getElementById('wavePlayed') ? parseFloat(getComputedStyle(document.getElementById('wavePlayed')).strokeWidth) : 0,
             playBtnBottom: playBtn ? Math.round(playBtn.bottom) : 0,
             shuffleRight: btnShuffle ? Math.round(btnShuffle.right) : 0,
             transportLeft: transportPill ? Math.round(transportPill.left) : 0,
@@ -498,6 +539,11 @@ async function runScenario(cdp, baseUrl, scenario) {
               return Math.round(a.getBoundingClientRect().left - v.getBoundingClientRect().right);
             })(),
             queueMetaText: document.getElementById('queueMeta')?.textContent || '',
+            pinVisible: Boolean(document.getElementById('pinnedBadgeIcon') && !document.getElementById('pinnedBadgeIcon').classList.contains('hidden')),
+            qualityTextTransform: document.getElementById('qualityPillAudio') ? getComputedStyle(document.getElementById('qualityPillAudio')).textTransform : '',
+            previewVisible: Boolean(document.getElementById('livePreviewPhone')),
+            sidebarPreviewHidden: Boolean(document.getElementById('sidebarLivePreview')?.classList.contains('hidden')),
+            aboutLinkCount: document.querySelectorAll('.about-link-btn').length,
             seekStepCount: document.querySelectorAll('#seekStepGrid .step-pill').length,
             volumeStepCount: document.querySelectorAll('#volumeStepGrid .step-pill').length,
             optionsVersion: document.querySelector('.version-tag')?.textContent || '',
@@ -527,6 +573,9 @@ async function runScenario(cdp, baseUrl, scenario) {
     await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }, sessionId);
     return { metrics: m, errors, screenshotBase64 };
   } finally {
+    if (onException) cdp.off('Runtime.exceptionThrown', onException);
+    if (onConsole) cdp.off('Runtime.consoleAPICalled', onConsole);
+    if (onLoad) cdp.off('Page.loadEventFired', onLoad);
     await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
   }
 }
@@ -621,10 +670,10 @@ async function main() {
   try {
     await cdp.connect();
 
-    // 1. Baseline: Dark + Aura + Half Stars
+    // 1. Baseline: Dark + Blur + Half Stars
     const baseline = await runScenario(cdp, baseUrl, {
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'half_stars',
       userRating: 7,
       capture: true,
@@ -638,15 +687,15 @@ async function main() {
     assert.ok(baseline.metrics.shuffleRight < baseline.metrics.transportLeft, 'Shuffle overlaps transport pill');
     assert.ok(baseline.metrics.transportRight < baseline.metrics.queueLeft, 'Transport pill overlaps queue button');
     captures.push({
-      title: 'Dark + Aura (Stars)',
+      title: 'Dark + Blur (Stars)',
       meta: `${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} | art ${baseline.metrics.artworkWidth}`,
       screenshotBase64: baseline.screenshotBase64,
     });
 
-    // 2. Dark + Aura + Thumbs (must match Stars height and inactive color)
+    // 2. Dark + Blur + Thumbs (must match Stars height and inactive color)
     const thumbs = await runScenario(cdp, baseUrl, {
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'thumbs',
       userRating: 0,
       capture: true,
@@ -654,31 +703,31 @@ async function main() {
     assert.equal(thumbs.errors.length, 0);
     assert.equal(thumbs.metrics.bodyHeight, baseline.metrics.bodyHeight, 'Thumbs changed popup height vs Stars');
     assert.equal(thumbs.metrics.ratingHeight, baseline.metrics.ratingHeight, 'Rating row height mismatch');
-    assert.equal(thumbs.metrics.thumbColor, baseline.metrics.starFill, 'Aura thumb color does not match star-bg');
+    assert.equal(thumbs.metrics.thumbColor, baseline.metrics.starFill, 'Blur thumb color does not match star-bg');
     captures.push({
-      title: 'Dark + Aura (Thumbs)',
+      title: 'Dark + Blur (Thumbs)',
       meta: `${thumbs.metrics.bodyWidth}x${thumbs.metrics.bodyHeight} | ${thumbs.metrics.thumbColor}`,
       screenshotBase64: thumbs.screenshotBase64,
     });
 
-    // 3. Light + Aura + Thumbs (check light theme color parity)
+    // 3. Light + Blur + Thumbs (check light theme color parity)
     const lightStars = await runScenario(cdp, baseUrl, {
       theme: 'light',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'half_stars',
       userRating: 0,
     });
     const lightThumbs = await runScenario(cdp, baseUrl, {
       theme: 'light',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'thumbs',
       userRating: 0,
       capture: true,
     });
     assert.equal(lightThumbs.errors.length, 0);
-    assert.equal(lightThumbs.metrics.thumbColor, lightStars.metrics.starFill, 'Light Aura thumb color mismatch');
+    assert.equal(lightThumbs.metrics.thumbColor, lightStars.metrics.starFill, 'Light Blur thumb color mismatch');
     captures.push({
-      title: 'Light + Aura (Thumbs)',
+      title: 'Light + Blur (Thumbs)',
       meta: `${lightThumbs.metrics.bodyWidth}x${lightThumbs.metrics.bodyHeight} | ${lightThumbs.metrics.thumbColor}`,
       screenshotBase64: lightThumbs.screenshotBase64,
     });
@@ -699,10 +748,10 @@ async function main() {
       screenshotBase64: blackSpot.screenshotBase64,
     });
 
-    // 5. Dark + Aura + Ratings Off
+    // 5. Dark + Blur + Ratings Off
     const ratingsOff = await runScenario(cdp, baseUrl, {
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'off',
       capture: true,
     });
@@ -718,7 +767,7 @@ async function main() {
     // 6. Queue Tab (must match Player height)
     const queueView = await runScenario(cdp, baseUrl, {
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'half_stars',
       tab: 'queue',
       capture: true,
@@ -735,7 +784,7 @@ async function main() {
     // 7. No Plex Tab Empty State (must match Player height)
     const emptyView = await runScenario(cdp, baseUrl, {
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       hasTab: false,
       capture: true,
     });
@@ -750,7 +799,7 @@ async function main() {
     // 8. Unconfigured Server Banner (shown on empty state; must fit <= 600px without clipping buttons)
     const bannerView = await runScenario(cdp, baseUrl, {
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       hasTab: false,
       unconfiguredTab: { id: 102, url: 'http://192.168.1.50:32400/web' },
       capture: true,
@@ -770,7 +819,7 @@ async function main() {
       popout: true,
       viewport: { width: 370, height: baseline.metrics.bodyHeight },
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'half_stars',
       userRating: 7,
       capture: true,
@@ -789,7 +838,7 @@ async function main() {
       popout: true,
       viewport: { width: 320, height: 460 },
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'half_stars',
       userRating: 7,
       capture: true,
@@ -810,7 +859,7 @@ async function main() {
       popout: true,
       viewport: { width: 520, height: 760 },
       theme: 'dark',
-      background: 'aura',
+      background: 'blur',
       ratingMode: 'half_stars',
       userRating: 7,
       capture: true,
@@ -824,7 +873,7 @@ async function main() {
       screenshotBase64: popoutLarge.screenshotBase64,
     });
 
-    // 12. Options Page version & tab check
+    // 12. Options Page version, preview, About links & tab check
     const optionsView = await runScenario(cdp, baseUrl, {
       page: '/options/options.html',
       viewport: { width: 1200, height: 820 },
@@ -832,48 +881,103 @@ async function main() {
     });
     assert.equal(optionsView.errors.length, 0);
     assert.ok(optionsView.metrics.optionsVersion.includes(`v${manifest.version}`), `Options version mismatch: ${optionsView.metrics.optionsVersion}`);
+    assert.equal(optionsView.metrics.previewVisible, true, 'Options should render live preview phone');
+    assert.equal(optionsView.metrics.sidebarPreviewHidden, true, 'Sidebar live preview should hide on Shortcuts tab');
+    assert.equal(optionsView.metrics.aboutLinkCount, 2, 'Options About page should include CWS and GitHub links');
     assert.equal(optionsView.metrics.seekStepCount, 4, 'Options should render 4 seek step pills');
     assert.equal(optionsView.metrics.volumeStepCount, 3, 'Options should render 3 volume step pills');
 
-    // Audio-only Quality Pill check (codec + bitrate only, Unicode black square separator)
-    const audioRes = await runScenario(cdp, baseUrl, {
-      audioCodec: 'FLAC',
+    // Lossy Audio-only Quality Pill check (codec + bitrate only, kbps casing)
+    const lossyAudioRes = await runScenario(cdp, baseUrl, {
+      audioCodec: 'mp3',
+      bitDepth: 16,
+      samplingRate: 44100,
+      channels: 2,
+      bitrate: 320,
+    });
+    assert.equal(lossyAudioRes.errors.length, 0);
+    assert.deepEqual(lossyAudioRes.metrics.qualityVideoFields, []);
+    assert.deepEqual(lossyAudioRes.metrics.qualityAudioFields, ['MP3', '320 kbps']);
+    assert.equal(lossyAudioRes.metrics.qualityTextTransform, 'none');
+
+    // Lossless Audio-only Quality Pills check (bit depth + sampling rate on left, FLAC + 4-digit kbps bitrate on right)
+    const losslessRes = await runScenario(cdp, baseUrl, {
+      audioCodec: 'flac',
       bitDepth: 24,
       samplingRate: 96000,
+      channels: 2,
       bitrate: 2900,
+      pinnedTabId: 101,
+      capture: true,
     });
-    assert.equal(audioRes.errors.length, 0);
-    assert.deepEqual(audioRes.metrics.qualityVideoFields, []);
-    assert.deepEqual(audioRes.metrics.qualityAudioFields, ['FLAC', '2900 kbps']);
-    assert.equal(audioRes.metrics.qualitySeparatorContent, '"\u25A0"');
-    assert.equal(audioRes.metrics.qualityGroupCenter, null);
+    assert.equal(losslessRes.errors.length, 0);
+    assert.equal(losslessRes.metrics.pinVisible, true, 'Pinned indicator should appear when active tab is pinned');
+    assert.deepEqual(losslessRes.metrics.qualityVideoFields, ['24-bit', '96 kHz']);
+    assert.deepEqual(losslessRes.metrics.qualityAudioFields, ['FLAC', '2900 kbps']);
+    assert.equal(losslessRes.metrics.qualitySeparatorContent, '"\u25A0"');
+    assert.equal(losslessRes.metrics.qualityGap, 6);
+    assert.ok(
+      Math.abs(losslessRes.metrics.qualityGroupCenter - losslessRes.metrics.bodyWidth / 2) <= 1,
+      `Lossless pill group center ${losslessRes.metrics.qualityGroupCenter} not centered on ${losslessRes.metrics.bodyWidth / 2}`
+    );
+    captures.push({
+      title: 'Lossless FLAC + Pin',
+      meta: `${losslessRes.metrics.bodyWidth}x${losslessRes.metrics.bodyHeight} | 24-bit • 96 kHz`,
+      screenshotBase64: losslessRes.screenshotBase64,
+    });
 
-    // Video + Audio split Quality Pills check (combined 2-pill group centered)
+    // Video + Audio split Quality Pills check (video codec/res on left; audio codec/channels/bitrate on right, no bit depth/sampling rate)
     const videoRes = await runScenario(cdp, baseUrl, {
       videoHeight: 1080,
-      videoCodec: 'H264',
-      audioCodec: 'EAC3',
+      videoCodec: 'h264',
+      audioCodec: 'eac3',
+      channels: 6,
       audioBitrate: 640,
+      bitDepth: 24,
+      samplingRate: 48000,
       bitrate: 12400,
+      capture: true,
     });
     assert.equal(videoRes.errors.length, 0);
-    assert.deepEqual(videoRes.metrics.qualityVideoFields, ['H264', '1080p']);
-    assert.deepEqual(videoRes.metrics.qualityAudioFields, ['EAC3', '640 kbps']);
+    assert.deepEqual(videoRes.metrics.qualityVideoFields, ['H.264', '1080p']);
+    assert.deepEqual(videoRes.metrics.qualityAudioFields, ['E-AC-3', '5.1', '640 kbps']);
     assert.equal(videoRes.metrics.qualitySeparatorContent, '"\u25A0"');
     assert.equal(videoRes.metrics.qualityGap, 6);
     assert.ok(
       Math.abs(videoRes.metrics.qualityGroupCenter - videoRes.metrics.bodyWidth / 2) <= 1,
       `Pill group center ${videoRes.metrics.qualityGroupCenter} not centered on ${videoRes.metrics.bodyWidth / 2}`
     );
+    captures.push({
+      title: 'Video H.264 + 5.1',
+      meta: `${videoRes.metrics.bodyWidth}x${videoRes.metrics.bodyHeight} | E-AC-3 • 5.1`,
+      screenshotBase64: videoRes.screenshotBase64,
+    });
 
-    // 13. Progress bar thickness consistency checks (flat/dot = 4px, minimal = 7px, squiggle = 3px)
+    const videoStereoRes = await runScenario(cdp, baseUrl, {
+      videoHeight: 1080,
+      videoCodec: 'h264',
+      audioCodec: 'aac',
+      channels: 2,
+      audioBitrate: 128,
+      bitrate: 3200,
+    });
+    assert.equal(videoStereoRes.errors.length, 0);
+    assert.deepEqual(videoStereoRes.metrics.qualityVideoFields, ['H.264', '1080p']);
+    assert.deepEqual(videoStereoRes.metrics.qualityAudioFields, ['AAC', '2.0 ch', '128 kbps']);
+    assert.equal(videoStereoRes.metrics.qualityGap, 6, 'Stereo 2.0 ch video+audio pills should stay on one row');
+    assert.ok(
+      Math.abs(videoStereoRes.metrics.qualityGroupCenter - videoStereoRes.metrics.bodyWidth / 2) <= 1,
+      `Stereo pill group center ${videoStereoRes.metrics.qualityGroupCenter} not centered on ${videoStereoRes.metrics.bodyWidth / 2}`
+    );
+
+    // 13. Progress bar thickness consistency checks (flat/dot = 4px, minimal = 7px, wave = 3px)
     const flatBar = await runScenario(cdp, baseUrl, { progressStyle: 'flat' });
     const dotBar = await runScenario(cdp, baseUrl, { progressStyle: 'dot' });
     const minimalBar = await runScenario(cdp, baseUrl, { progressStyle: 'minimal' });
     assert.equal(flatBar.metrics.seekSliderHeight, 4, 'Classic Flat height should be 4px');
     assert.equal(dotBar.metrics.seekSliderHeight, 4, 'Classic Dot height should be 4px');
     assert.equal(minimalBar.metrics.seekSliderHeight, 7, 'Minimal Bar height should be 7px');
-    assert.equal(baseline.metrics.squiggleStrokeWidth, 3, 'Squiggle played stroke width should be 3px');
+    assert.equal(baseline.metrics.waveStrokeWidth, 3, 'Wave played stroke width should be 3px');
 
     // 14. Upward volume popover placement from bottom bar
     const volOpen = await runScenario(cdp, baseUrl, { openVolume: true });

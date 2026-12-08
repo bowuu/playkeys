@@ -40,7 +40,7 @@ export function normalizeServerInput(rawInput) {
     throw new Error('Please enter a server URL.');
   }
 
-  if (!/^https?:\/\//i.test(urlString)) {
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(urlString)) {
     urlString = 'http://' + urlString;
   }
 
@@ -225,4 +225,33 @@ export async function getPatternPermissionMap(servers) {
   );
 
   return permissionByPattern;
+}
+
+/**
+ * Merge legacy customOrigins strings into customServers records if any lack a server entry.
+ * @param {Array<object>} customServers
+ * @param {Array<string>} customOrigins
+ * @returns {Array<object>}
+ */
+export function backfillLegacyServers(customServers, customOrigins) {
+  const servers = Array.isArray(customServers) ? [...customServers] : [];
+  const origins = Array.isArray(customOrigins) ? customOrigins : [];
+  const seenPatterns = new Set(servers.map((s) => s?.pattern).filter(Boolean));
+
+  for (const origin of origins) {
+    if (origin && !seenPatterns.has(origin)) {
+      seenPatterns.add(origin);
+      const displayName = formatHostDisplay(origin.replace(/\*$/, ''), origin);
+      servers.push({
+        id: `legacy_${origin}`,
+        pattern: origin,
+        displayName,
+        displayUrl: origin.replace(/\*$/, ''),
+        name: `Custom Server (${displayName})`,
+        enabled: true
+      });
+    }
+  }
+
+  return servers;
 }

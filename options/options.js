@@ -5,6 +5,7 @@
  */
 
 import {
+  backfillLegacyServers,
   getPatternPermissionMap,
   normalizeServerInput,
   saveCustomServer
@@ -14,7 +15,10 @@ import {
   DEFAULT_CUSTOM_HEX,
   VALID_ACCENT_IDS,
   applyAccentToRoot,
-  normalizeHex
+  normalizeHex,
+  persistThemeCache,
+  resolveAccentTokens,
+  resolveThemeName
 } from '../shared/accents.js';
 import {
   POPUP_SHORTCUT_ACTIONS,
@@ -28,6 +32,24 @@ import {
   serializeKeyEvent,
   formatShortcutLabel
 } from '../shared/shortcuts.js';
+import {
+  DEFAULT_INDICATOR_STYLE,
+  DEFAULT_PROGRESS_STYLE,
+  DEFAULT_RATING_MODE,
+  DEFAULT_THEME_ID,
+  EXPORT_PREF_DEFAULTS,
+  VALID_BACKGROUNDS,
+  VALID_INDICATOR_STYLES,
+  VALID_PROGRESS_STYLES,
+  VALID_RATING_MODES,
+  VALID_THEMES,
+  buildExportPayload,
+  findLegacySyncMigrations,
+  formatExportFilename,
+  normalizeBackgroundStyle,
+  parseAndMigrateImport,
+  resolveStoredPrefs
+} from '../shared/prefs.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   // Navigation references
@@ -74,6 +96,18 @@ document.addEventListener('DOMContentLoaded', () => {
   const volumeStepGrid = document.getElementById('volumeStepGrid');
   const volumeStepRadios = document.querySelectorAll('input[name="volumeStepPercent"]');
 
+  // Live Preview & Backup references
+  const sidebarLivePreview = document.getElementById('sidebarLivePreview');
+  const livePreviewPhone = document.getElementById('livePreviewPhone');
+  const previewMetaLabel = document.getElementById('previewMetaLabel');
+  const previewRatingRow = document.getElementById('previewRatingRow');
+  const previewStars = document.getElementById('previewStars');
+  const previewThumbs = document.getElementById('previewThumbs');
+  const previewTimeline = document.getElementById('previewTimeline');
+  const btnExportSettings = document.getElementById('btnExportSettings');
+  const btnImportSettings = document.getElementById('btnImportSettings');
+  const importSettingsInput = document.getElementById('importSettingsInput');
+
   // Server management references
   const addServerForm = document.getElementById('addServerForm');
   const serverUrlInput = document.getElementById('serverUrlInput');
@@ -104,6 +138,10 @@ document.addEventListener('DOMContentLoaded', () => {
     Object.keys(sections).forEach((key) => {
       sections[key].classList.toggle('hidden', key !== targetTab);
     });
+
+    if (sidebarLivePreview) {
+      sidebarLivePreview.classList.toggle('hidden', targetTab !== 'preferences');
+    }
   }
 
   navItems.forEach((item) => {
@@ -278,10 +316,11 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const data = await chrome.storage.sync.get({
         customServers: [],
+        customOrigins: [],
         builtinServerEnabled: true,
         defaultLaunchServerId: 'builtin'
       });
-      const servers = data.customServers || [];
+      const servers = backfillLegacyServers(data.customServers, data.customOrigins);
 
       const permissionsById = await getPermissionsById(servers);
 
@@ -318,6 +357,17 @@ document.addEventListener('DOMContentLoaded', () => {
         defaultTag.className = `status-tag ${builtinEnabled ? 'default-tag' : 'disabled-tag'}`;
         defaultTag.textContent = builtinEnabled ? 'Built-in (Scoped)' : 'Disabled';
         builtinServerBadges.appendChild(defaultTag);
+        if (builtinEnabled) {
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'server-open-btn';
+          openBtn.textContent = 'Open';
+          openBtn.title = 'Open https://app.plex.tv/desktop';
+          openBtn.addEventListener('click', () => {
+            chrome.tabs.create({ url: 'https://app.plex.tv/desktop' });
+          });
+          builtinServerBadges.appendChild(openBtn);
+        }
         if (builtinEnabled && enabledCustom.length > 0) {
           builtinServerBadges.appendChild(createLaunchDefaultButton('builtin', activeDefaultId));
         }
@@ -392,6 +442,20 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         badgesEl.appendChild(statusEl);
+        if (hasPermission && isEnabled) {
+          const launchUrl = server.displayUrl || server.pattern?.replace(/\*$/, '');
+          if (launchUrl && /^https?:\/\//i.test(launchUrl)) {
+            const openBtn = document.createElement('button');
+            openBtn.type = 'button';
+            openBtn.className = 'server-open-btn';
+            openBtn.textContent = 'Open';
+            openBtn.title = `Open ${launchUrl}`;
+            openBtn.addEventListener('click', () => {
+              chrome.tabs.create({ url: launchUrl });
+            });
+            badgesEl.appendChild(openBtn);
+          }
+        }
         if (hasPermission && isEnabled && server.id) {
           badgesEl.appendChild(createLaunchDefaultButton(server.id, activeDefaultId));
         }
@@ -616,11 +680,11 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  const VALID_THEMES = new Set(['auto', 'dark', 'light', 'black']);
-  const VALID_BACKGROUNDS = new Set(['aura', 'gradient', 'solid', 'spotlight']);
-  const VALID_RATING_MODES = new Set(['half_stars', 'whole_stars', 'thumbs', 'off']);
-  const VALID_PROGRESS_STYLES = new Set(['flat', 'squiggle', 'minimal', 'dot']);
-  const VALID_INDICATOR_STYLES = new Set(['icon', 'badge', 'off']);
+  const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  let currentTheme = DEFAULT_THEME_ID;
+  let currentBackground = normalizeBackgroundStyle();
+  let currentRatingMode = DEFAULT_RATING_MODE;
+  let currentProgressStyle = DEFAULT_PROGRESS_STYLE;
   let currentPopupShortcuts = { ...DEFAULT_POPUP_SHORTCUTS };
   let currentSeekStep = DEFAULT_SEEK_STEP;
   let currentVolumeStep = DEFAULT_VOLUME_STEP;
@@ -628,6 +692,81 @@ document.addEventListener('DOMContentLoaded', () => {
   let currentAccentId = DEFAULT_ACCENT_ID;
   let currentCustomHex = DEFAULT_CUSTOM_HEX;
   let pickerHsv = { h: 350, s: 0.74, v: 0.96 };
+
+  const THEME_LABELS = { auto: 'Auto', dark: 'Dark', light: 'Light', black: 'Black' };
+  const BG_LABELS = { blur: 'Blur', spotlight: 'Spotlight', gradient: 'Gradient', solid: 'Solid' };
+  const PREVIEW_STAR_FULL = 'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z';
+  const PREVIEW_STAR_HALF = 'M12 2L9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27Z';
+
+  function syncThemeCache() {
+    persistThemeCache(
+      {
+        popupTheme: currentTheme,
+        popupBackground: currentBackground,
+        accentColor: currentAccentId,
+        customAccentHex: currentCustomHex
+      },
+      systemDarkQuery.matches
+    );
+  }
+
+  function renderLivePreview() {
+    if (!livePreviewPhone) return;
+    const resolvedTheme = resolveThemeName(currentTheme, systemDarkQuery.matches);
+    const tokens = resolveAccentTokens(currentAccentId, currentCustomHex, resolvedTheme);
+    livePreviewPhone.dataset.previewTheme = resolvedTheme;
+    livePreviewPhone.dataset.previewBackground = currentBackground;
+    livePreviewPhone.style.setProperty('--preview-accent', tokens.accent);
+    livePreviewPhone.style.setProperty('--preview-accent-hover', tokens.hover);
+    livePreviewPhone.style.setProperty('--preview-accent-contrast', tokens.contrast);
+    livePreviewPhone.style.setProperty('--preview-accent-glow', tokens.glow);
+
+    if (previewMetaLabel) {
+      previewMetaLabel.textContent = `${THEME_LABELS[currentTheme] || 'Dark'} • ${BG_LABELS[currentBackground] || 'Blur'}`;
+    }
+
+    if (previewRatingRow && previewStars && previewThumbs) {
+      if (currentRatingMode === 'off') {
+        previewRatingRow.classList.add('hidden');
+      } else {
+        previewRatingRow.classList.remove('hidden');
+        if (currentRatingMode === 'thumbs') {
+          previewStars.classList.add('hidden');
+          previewThumbs.classList.remove('hidden');
+        } else {
+          previewThumbs.classList.add('hidden');
+          previewStars.classList.remove('hidden');
+          const svgNS = 'http://www.w3.org/2000/svg';
+          const score = currentRatingMode === 'whole_stars' ? 8 : 7;
+          previewStars.replaceChildren();
+          for (let i = 0; i < 5; i += 1) {
+            const svg = document.createElementNS(svgNS, 'svg');
+            svg.setAttribute('aria-hidden', 'true');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('width', '14');
+            svg.setAttribute('height', '14');
+            const bg = document.createElementNS(svgNS, 'path');
+            bg.setAttribute('d', PREVIEW_STAR_FULL);
+            bg.setAttribute('fill', 'currentColor');
+            svg.appendChild(bg);
+            const fullThreshold = (i + 1) * 2;
+            const halfThreshold = fullThreshold - 1;
+            if (score >= fullThreshold || score === halfThreshold) {
+              const fg = document.createElementNS(svgNS, 'path');
+              fg.setAttribute('d', score >= fullThreshold ? PREVIEW_STAR_FULL : PREVIEW_STAR_HALF);
+              fg.setAttribute('fill', tokens.accent);
+              svg.appendChild(fg);
+            }
+            previewStars.appendChild(svg);
+          }
+        }
+      }
+    }
+
+    if (previewTimeline) {
+      previewTimeline.dataset.style = currentProgressStyle;
+    }
+  }
 
   function hexToHsv(hex) {
     const clean = normalizeHex(hex, DEFAULT_CUSTOM_HEX).slice(1);
@@ -661,7 +800,10 @@ document.addEventListener('DOMContentLoaded', () => {
     else if (h < 240) { g = x; b = c; }
     else if (h < 300) { r = x; b = c; }
     else { r = c; b = x; }
-    const toHex = (n) => Math.round((n + m) * 255).toString(16).padStart(2, '0');
+    const toHex = (n) =>
+      Math.max(0, Math.min(255, Math.round((n + m) * 255)))
+        .toString(16)
+        .padStart(2, '0');
     return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
   }
 
@@ -706,12 +848,13 @@ document.addEventListener('DOMContentLoaded', () => {
     renderPickerUi(pickerHsv);
   }
 
-  function bindCardPreference(grid, radios, attrName, storageKey, validSet, fallback, message) {
+  function bindCardPreference(grid, radios, attrName, storageKey, validSet, fallback, message, onApply = null) {
     radios.forEach((radio) => {
       radio.addEventListener('change', async () => {
         if (!radio.checked) return;
         const val = validSet.has(radio.value) ? radio.value : fallback;
         highlightSelectedCard(grid, attrName, val);
+        if (onApply) onApply(val);
         try {
           await chrome.storage.sync.set({ [storageKey]: val });
           showPrefsToast(message);
@@ -724,42 +867,34 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function loadPreferences() {
     try {
-      const data = await chrome.storage.sync.get({
-        popupTheme: 'dark',
-        accentColor: DEFAULT_ACCENT_ID,
-        customAccentHex: DEFAULT_CUSTOM_HEX,
-        popupBackground: 'aura',
-        ratingMode: 'half_stars',
-        progressBarStyle: 'squiggle',
-        toolbarIndicatorStyle: 'icon',
-        popupShortcuts: DEFAULT_POPUP_SHORTCUTS,
-        seekStepSeconds: DEFAULT_SEEK_STEP,
-        volumeStepPercent: DEFAULT_VOLUME_STEP
-      });
-      const theme = VALID_THEMES.has(data.popupTheme) ? data.popupTheme : 'dark';
-      const accentId = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
-      const customHex = normalizeHex(data.customAccentHex, DEFAULT_CUSTOM_HEX);
-      const background = VALID_BACKGROUNDS.has(data.popupBackground) ? data.popupBackground : 'aura';
-      const mode = VALID_RATING_MODES.has(data.ratingMode) ? data.ratingMode : 'half_stars';
-      const style = VALID_PROGRESS_STYLES.has(data.progressBarStyle) ? data.progressBarStyle : 'squiggle';
-      const indicator = VALID_INDICATOR_STYLES.has(data.toolbarIndicatorStyle)
-        ? data.toolbarIndicatorStyle
-        : 'icon';
+      const data = await chrome.storage.sync.get(EXPORT_PREF_DEFAULTS);
+      const migrationPatch = findLegacySyncMigrations(data);
+      if (migrationPatch) {
+        chrome.storage.sync.set(migrationPatch).catch(() => {});
+      }
+      const prefs = resolveStoredPrefs(data);
+      const {
+        popupTheme: theme,
+        accentColor: accentId,
+        customAccentHex: customHex,
+        popupBackground: background,
+        ratingMode: mode,
+        progressBarStyle: style,
+        toolbarIndicatorStyle: indicator
+      } = prefs;
 
       currentAccentId = accentId;
-      currentPopupShortcuts = resolvePopupShortcuts(data.popupShortcuts);
-      currentSeekStep = resolveStepOption(
-        data.seekStepSeconds,
-        SEEK_STEP_OPTIONS,
-        DEFAULT_SEEK_STEP
-      );
-      currentVolumeStep = resolveStepOption(
-        data.volumeStepPercent,
-        VOLUME_STEP_OPTIONS,
-        DEFAULT_VOLUME_STEP
-      );
+      currentTheme = theme;
+      currentBackground = background;
+      currentRatingMode = mode;
+      currentProgressStyle = style;
+      currentPopupShortcuts = prefs.popupShortcuts;
+      currentSeekStep = prefs.seekStepSeconds;
+      currentVolumeStep = prefs.volumeStepPercent;
       syncCustomAccentDisplay(customHex);
       applyAccentToRoot(accentId, customHex, 'dark');
+      syncThemeCache();
+      renderLivePreview();
 
       applyCardSelection(popupThemeGrid, popupThemeRadios, 'data-theme', theme);
       applyCardSelection(accentColorGrid, accentColorRadios, 'data-accent', accentId);
@@ -777,6 +912,8 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function saveCustomAccent(hex) {
+    syncThemeCache();
+    renderLivePreview();
     try {
       await chrome.storage.sync.set({
         accentColor: 'custom',
@@ -789,11 +926,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function previewCustomAccent(hex, updateHsv = true) {
-    const normalized = normalizeHex(hex, DEFAULT_CUSTOM_HEX);
+    const normalized = normalizeHex(hex, currentCustomHex);
     currentAccentId = 'custom';
     syncCustomAccentDisplay(normalized, updateHsv);
     applyCardSelection(accentColorGrid, accentColorRadios, 'data-accent', 'custom');
     applyAccentToRoot('custom', normalized, 'dark');
+    renderLivePreview();
     return normalized;
   }
 
@@ -816,6 +954,8 @@ document.addEventListener('DOMContentLoaded', () => {
       currentAccentId = accentId;
       highlightSelectedCard(accentColorGrid, 'data-accent', accentId);
       applyAccentToRoot(accentId, currentCustomHex, 'dark');
+      syncThemeCache();
+      renderLivePreview();
       if (accentId !== 'custom') {
         setCustomPopoverOpen(false);
       }
@@ -848,7 +988,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !customColorPopover.classList.contains('hidden')) {
+        const wasFocusedInside = customColorPopover.contains(document.activeElement);
         setCustomPopoverOpen(false);
+        if (wasFocusedInside) {
+          btnToggleCustomPicker.focus();
+        }
       }
     });
   }
@@ -959,18 +1103,103 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  bindCardPreference(popupThemeGrid, popupThemeRadios, 'data-theme', 'popupTheme', VALID_THEMES, 'dark', 'Theme preference saved.');
-  bindCardPreference(popupBackgroundGrid, popupBackgroundRadios, 'data-background', 'popupBackground', VALID_BACKGROUNDS, 'aura', 'Background style saved.');
-  bindCardPreference(ratingModeGrid, ratingModeRadios, 'data-mode', 'ratingMode', VALID_RATING_MODES, 'half_stars', 'Rating preference saved.');
-  bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, 'squiggle', 'Progress bar style saved.');
-  bindCardPreference(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', 'toolbarIndicatorStyle', VALID_INDICATOR_STYLES, 'icon', 'Toolbar indicator saved.');
+  bindCardPreference(popupThemeGrid, popupThemeRadios, 'data-theme', 'popupTheme', VALID_THEMES, DEFAULT_THEME_ID, 'Theme preference saved.', (val) => {
+    currentTheme = val;
+    syncThemeCache();
+    renderLivePreview();
+  });
+  bindCardPreference(popupBackgroundGrid, popupBackgroundRadios, 'data-background', 'popupBackground', VALID_BACKGROUNDS, normalizeBackgroundStyle(), 'Background style saved.', (val) => {
+    currentBackground = val;
+    syncThemeCache();
+    renderLivePreview();
+  });
+  bindCardPreference(ratingModeGrid, ratingModeRadios, 'data-mode', 'ratingMode', VALID_RATING_MODES, DEFAULT_RATING_MODE, 'Rating preference saved.', (val) => {
+    currentRatingMode = val;
+    renderLivePreview();
+  });
+  bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, DEFAULT_PROGRESS_STYLE, 'Progress bar style saved.', (val) => {
+    currentProgressStyle = val;
+    renderLivePreview();
+  });
+  bindCardPreference(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', 'toolbarIndicatorStyle', VALID_INDICATOR_STYLES, DEFAULT_INDICATOR_STYLE, 'Toolbar indicator saved.');
+
+  systemDarkQuery.addEventListener('change', () => {
+    if (currentTheme === 'auto') {
+      syncThemeCache();
+      renderLivePreview();
+    }
+  });
+
+  if (btnExportSettings) {
+    btnExportSettings.addEventListener('click', async () => {
+      try {
+        const data = await chrome.storage.sync.get(EXPORT_PREF_DEFAULTS);
+        const now = new Date();
+        const payload = buildExportPayload(data, now);
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = formatExportFilename(now);
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        showPrefsToast('Settings exported.');
+      } catch (err) {
+        console.warn('[Playkeys Options] Export error:', err);
+      }
+    });
+  }
+
+  if (btnImportSettings && importSettingsInput) {
+    btnImportSettings.addEventListener('click', () => {
+      importSettingsInput.value = '';
+      importSettingsInput.click();
+    });
+
+    importSettingsInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const rawText = await file.text();
+        const { nextSync, candidateOrigins } = parseAndMigrateImport(rawText);
+
+        if (candidateOrigins.length > 0 && chrome.permissions?.request) {
+          try {
+            await chrome.permissions.request({ origins: candidateOrigins });
+          } catch {
+            // User may deny; loadServers still reflects actual granted state
+          }
+        }
+
+        await chrome.storage.sync.set(nextSync);
+        await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' }).catch(() => {});
+        await Promise.all([loadPreferences(), loadServers()]);
+        showPrefsToast('Settings imported.');
+      } catch (err) {
+        console.warn('[Playkeys Options] Import error:', err);
+        showPrefsToast(err?.message === 'No recognized Playkeys settings found in file.'
+          ? 'No recognized settings found in file.'
+          : 'Invalid settings file.');
+      }
+    });
+  }
+
+  function getVolumeStepDesc(direction) {
+    return `${direction === 'up' ? 'Increase' : 'Decrease'} volume by ${currentVolumeStep}%`;
+  }
+
+  function getSeekStepDesc(direction, verb = 'Jump') {
+    return `${verb} ${direction === 'forward' ? 'forward' : 'back'} ${currentSeekStep} seconds`;
+  }
 
   function getActionDisplayInfo(action) {
     switch (action.id) {
       case 'volumeUp':
-        return { label: action.label, description: `Increase volume by ${currentVolumeStep}%` };
+        return { label: action.label, description: getVolumeStepDesc('up') };
       case 'volumeDown':
-        return { label: action.label, description: `Decrease volume by ${currentVolumeStep}%` };
+        return { label: action.label, description: getVolumeStepDesc('down') };
       case 'seekBack':
         return {
           label: `Seek Back ${currentSeekStep}s`,
@@ -988,10 +1217,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function updateStepDescriptions() {
     const updates = [
-      ['volume_up', `Increase volume by ${currentVolumeStep}%`],
-      ['volume_down', `Decrease volume by ${currentVolumeStep}%`],
-      ['seek_forward', `Jump forward ${currentSeekStep} seconds`],
-      ['seek_backward', `Jump back ${currentSeekStep} seconds`]
+      ['volume_up', getVolumeStepDesc('up')],
+      ['volume_down', getVolumeStepDesc('down')],
+      ['seek_forward', getSeekStepDesc('forward')],
+      ['seek_backward', getSeekStepDesc('back')]
     ];
     for (const [cmd, desc] of updates) {
       const cell = document.querySelector(`tr[data-command="${cmd}"] .cmd-desc-cell`);

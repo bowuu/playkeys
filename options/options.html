@@ -16,14 +16,14 @@
     <aside class="sidebar">
       <div class="sidebar-header">
         <div class="brand">
-          <svg viewBox="0 0 128 128" class="logo-svg">
+          <svg aria-hidden="true" viewBox="0 0 128 128" class="logo-svg">
             <rect x="4" y="4" width="120" height="120" rx="26" fill="#1c1e26" stroke="var(--accent, #e04f26)" stroke-width="6" />
             <polygon points="31,31 72,61 31,91" fill="var(--accent-hover, #f2643d)" stroke="var(--accent-hover, #f2643d)" stroke-width="6" stroke-linejoin="round" />
             <rect x="88" y="28" width="12" height="66" rx="6" fill="#f8fafc" />
           </svg>
           <div class="brand-text">
             <h2>Playkeys</h2>
-            <span class="version-tag">for Plex Web &bull; v1.5.0</span>
+            <span class="version-tag">for Plex Web &bull; v1.6.0</span>
           </div>
         </div>
       </div>
@@ -54,6 +54,146 @@
           About &amp; Privacy
         </a>
       </nav>
+
+      <div id="sidebarLivePreview" class="sidebar-preview" aria-label="Live popup preview">
+        <div class="preview-card-header">
+          <span class="preview-label">Live Preview</span>
+          <span id="previewMetaLabel" class="count-pill">Dark &bull; Blur</span>
+        </div>
+        <div id="livePreviewPhone" class="preview-shell" data-preview-theme="dark" data-preview-background="blur">
+          <div class="preview-backdrop" aria-hidden="true">
+            <img class="preview-backdrop-art" src="preview-cover.jpg" alt="" />
+            <div class="preview-backdrop-scrim"></div>
+          </div>
+          <div class="preview-inner">
+            <div class="preview-header">
+              <div class="preview-brand">
+                <svg aria-hidden="true" viewBox="0 0 128 128" width="15" height="15">
+                  <rect x="4" y="4" width="120" height="120" rx="26" fill="#1c1e26" stroke="var(--preview-accent, #e04f26)" stroke-width="8" />
+                  <polygon points="31,31 72,61 31,91" fill="var(--preview-accent-hover, #f2643d)" stroke="var(--preview-accent-hover, #f2643d)" stroke-width="6" stroke-linejoin="round" />
+                  <rect x="88" y="28" width="12" height="66" rx="6" fill="#f8fafc" />
+                </svg>
+                <span>Playkeys</span>
+              </div>
+              <div class="preview-header-actions" aria-hidden="true">
+                <span class="preview-conn-pill">
+                  <span class="preview-conn-badge">
+                    <span class="preview-conn-dot"></span>
+                    <span>app.plex.tv</span>
+                  </span>
+                  <span class="preview-conn-chevron">
+                    <svg viewBox="0 0 24 24" width="9" height="9" fill="currentColor">
+                      <path d="M7 10l5 5 5-5z"/>
+                    </svg>
+                  </span>
+                </span>
+                <span class="preview-header-icon">
+                  <svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor">
+                    <path d="M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z"/>
+                  </svg>
+                </span>
+                <span class="preview-header-icon">
+                  <svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor">
+                    <path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/>
+                  </svg>
+                </span>
+              </div>
+            </div>
+            <div class="preview-artwork" aria-hidden="true">
+              <img class="preview-artwork-img" src="preview-cover.jpg" alt="" />
+            </div>
+            <div class="preview-meta">
+              <div class="preview-title">Rock Track</div>
+              <div class="preview-artist">Artist Name</div>
+              <div class="preview-album">Album Name</div>
+            </div>
+            <div id="previewRatingRow" class="preview-rating">
+              <div id="previewStars" class="preview-stars"></div>
+              <div id="previewThumbs" class="preview-thumbs hidden">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
+                  <path d="M15 3H6c-.83 0-1.54.5-1.84 1.22l-3.02 7.05c-.09.23-.14.47-.14.73v2c0 1.1.9 2 2 2h6.31l-.95 4.57-.03.32c0 .41.17.79.44 1.06L9.83 23l6.59-6.59c.36-.36.58-.86.58-1.41V5c0-1.1-.9-2-2-2zm4 0v12h4V3h-4z"/>
+                </svg>
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="var(--preview-accent, #e04f26)">
+                  <path d="M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41.17-.79.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z"/>
+                </svg>
+              </div>
+            </div>
+            <div class="preview-pills">
+              <span class="preview-pill">
+                <span class="preview-pill-field">24-bit</span>
+                <span class="preview-pill-field">96 kHz</span>
+              </span>
+              <span class="preview-pill">
+                <span class="preview-pill-field">FLAC</span>
+                <span class="preview-pill-field">2900 kbps</span>
+              </span>
+            </div>
+            <div id="previewTimeline" class="preview-timeline" data-style="wave">
+              <span class="preview-time">0:47</span>
+              <div class="preview-track">
+                <svg id="previewWaveSvg" class="preview-wave-svg" viewBox="0 0 160 16" preserveAspectRatio="none" aria-hidden="true">
+                  <path d="M 3 8 Q 9 4 15 8 T 27 8 T 39 8 T 51 8 T 63 8 T 75 8 T 87 8" fill="none" stroke="var(--preview-accent, #e04f26)" stroke-width="2.4" stroke-linecap="round" />
+                  <line x1="96" y1="8" x2="157" y2="8" stroke="var(--preview-muted, #64748b)" stroke-width="2.2" stroke-linecap="round" />
+                  <rect x="89.5" y="1.5" width="4" height="13" rx="2" fill="var(--preview-thumb, #f1f5f9)" />
+                </svg>
+                <div class="preview-bar-bg">
+                  <div class="preview-bar-fill"></div>
+                  <div class="preview-bar-thumb"></div>
+                </div>
+              </div>
+              <span class="preview-time">1:35</span>
+            </div>
+            <div class="preview-controls" aria-hidden="true">
+              <div class="preview-controls-side preview-controls-left">
+                <span class="preview-side-icon">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 5.5H17.75A2.75 2.75 0 0 1 20.5 8.25V15.75A2.75 2.75 0 0 1 17.75 18.5H6.25A2.75 2.75 0 0 1 3.5 15.75V8.25A2.75 2.75 0 0 1 6.25 5.5H10.25" />
+                    <path d="M7.5 2.5L10.75 5.5L7.5 8.5" />
+                  </svg>
+                </span>
+                <span class="preview-side-icon is-active">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3.5 7H5C8.5 7 11 17 14.5 17H20" />
+                    <path d="M3.5 17H5C8.5 17 11 7 14.5 7H20" />
+                    <path d="M16.75 3.75L20.25 7L16.75 10.25" />
+                    <path d="M16.75 13.75L20.25 17L16.75 20.25" />
+                  </svg>
+                </span>
+              </div>
+              <div class="preview-transport-pill">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                  <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/>
+                </svg>
+                <span class="preview-hero-btn">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                    <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>
+                  </svg>
+                </span>
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                  <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/>
+                </svg>
+              </div>
+              <div class="preview-controls-side preview-controls-right">
+                <span class="preview-side-icon">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="4" y1="6.5" x2="17" y2="6.5" />
+                    <line x1="4" y1="11.5" x2="14" y2="11.5" />
+                    <line x1="4" y1="16.5" x2="11" y2="16.5" />
+                    <polygon points="15.5,13 20.5,16 15.5,19" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+                  </svg>
+                </span>
+                <span class="preview-side-icon">
+                  <svg viewBox="0 0 24 24" width="12.5" height="12.5" fill="currentColor">
+                    <path d="M3 9v6h4l5 5V4L7 9H3z"/>
+                    <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/>
+                    <path d="M14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>
+                  </svg>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
     </aside>
 
     <!-- Main Content Panels -->
@@ -110,6 +250,7 @@
               </div>
               <div id="builtinServerBadges" class="server-badges">
                 <span class="status-tag default-tag">Built-in (Scoped)</span>
+                <button type="button" id="btnOpenBuiltinServer" class="server-open-btn" title="Open https://app.plex.tv/desktop">Open</button>
               </div>
             </div>
 
@@ -145,31 +286,43 @@
               <label class="accent-pill" data-accent="ember">
                 <input type="radio" name="accentColor" value="ember" />
                 <span class="accent-swatch" style="background: #e04f26;"></span>
-                <span class="accent-pill-label">Crimson Ember</span>
+                <span class="accent-pill-label">Ember</span>
               </label>
 
               <label class="accent-pill" data-accent="amber">
                 <input type="radio" name="accentColor" value="amber" />
                 <span class="accent-swatch" style="background: #f59e0b;"></span>
-                <span class="accent-pill-label">Amber Gold</span>
+                <span class="accent-pill-label">Amber</span>
               </label>
 
               <label class="accent-pill" data-accent="emerald">
                 <input type="radio" name="accentColor" value="emerald" />
                 <span class="accent-swatch" style="background: #10b981;"></span>
-                <span class="accent-pill-label">Emerald Green</span>
+                <span class="accent-pill-label">Emerald</span>
+              </label>
+
+              <label class="accent-pill" data-accent="cyan">
+                <input type="radio" name="accentColor" value="cyan" />
+                <span class="accent-swatch" style="background: #06b6d4;"></span>
+                <span class="accent-pill-label">Cyan</span>
               </label>
 
               <label class="accent-pill" data-accent="cobalt">
                 <input type="radio" name="accentColor" value="cobalt" />
                 <span class="accent-swatch" style="background: #3b82f6;"></span>
-                <span class="accent-pill-label">Cobalt Blue</span>
+                <span class="accent-pill-label">Cobalt</span>
               </label>
 
               <label class="accent-pill" data-accent="violet">
                 <input type="radio" name="accentColor" value="violet" />
                 <span class="accent-swatch" style="background: #8b5cf6;"></span>
-                <span class="accent-pill-label">Royal Violet</span>
+                <span class="accent-pill-label">Violet</span>
+              </label>
+
+              <label class="accent-pill" data-accent="rose">
+                <input type="radio" name="accentColor" value="rose" />
+                <span class="accent-swatch" style="background: #ec4899;"></span>
+                <span class="accent-pill-label">Rose</span>
               </label>
 
               <div class="custom-accent-wrap">
@@ -263,12 +416,20 @@
           <p class="card-caption">Choose the background behind the player.</p>
 
           <div id="popupBackgroundGrid" class="rating-mode-grid">
-            <label class="mode-card" data-background="aura">
+            <label class="mode-card" data-background="blur">
               <div class="mode-card-header">
-                <span class="mode-card-title">Album Aura</span>
-                <input type="radio" name="popupBackground" value="aura" />
+                <span class="mode-card-title">Ambient Blur</span>
+                <input type="radio" name="popupBackground" value="blur" />
               </div>
-              <span class="mode-card-desc">Softly blurred album art fills the background.</span>
+              <span class="mode-card-desc">Softly blurred artwork fills the background.</span>
+            </label>
+
+            <label class="mode-card" data-background="spotlight">
+              <div class="mode-card-header">
+                <span class="mode-card-title">Spotlight</span>
+                <input type="radio" name="popupBackground" value="spotlight" />
+              </div>
+              <span class="mode-card-desc">Artwork glow at the top, fading to solid.</span>
             </label>
 
             <label class="mode-card" data-background="gradient">
@@ -276,7 +437,7 @@
                 <span class="mode-card-title">Soft Gradient</span>
                 <input type="radio" name="popupBackground" value="gradient" />
               </div>
-              <span class="mode-card-desc">Gentle neutral glow without album colors.</span>
+              <span class="mode-card-desc">Gentle neutral glow without artwork colors.</span>
             </label>
 
             <label class="mode-card" data-background="solid">
@@ -285,14 +446,6 @@
                 <input type="radio" name="popupBackground" value="solid" />
               </div>
               <span class="mode-card-desc">Plain, solid color with no blur or glow.</span>
-            </label>
-
-            <label class="mode-card" data-background="spotlight">
-              <div class="mode-card-header">
-                <span class="mode-card-title">Artwork Spotlight</span>
-                <input type="radio" name="popupBackground" value="spotlight" />
-              </div>
-              <span class="mode-card-desc">Album art glow at the top, fading to solid.</span>
             </label>
           </div>
         </div>
@@ -341,12 +494,12 @@
           <p class="card-caption">Choose how the playback progress bar looks.</p>
 
           <div id="progressBarStyleGrid" class="rating-mode-grid">
-            <label class="mode-card" data-style="squiggle">
+            <label class="mode-card" data-style="wave">
               <div class="mode-card-header">
-                <span class="mode-card-title">Wavy Squiggle</span>
-                <input type="radio" name="progressBarStyle" value="squiggle" />
+                <span class="mode-card-title">Wave Bar</span>
+                <input type="radio" name="progressBarStyle" value="wave" />
               </div>
-              <span class="mode-card-desc">Wavy line while playing; flat when paused.</span>
+              <span class="mode-card-desc">Animated wave while playing; flat when paused.</span>
             </label>
 
             <label class="mode-card" data-style="flat">
@@ -390,7 +543,7 @@
 
             <label class="mode-card" data-indicator="badge">
               <div class="mode-card-header">
-                <span class="mode-card-title">Corner Squircle Badge</span>
+                <span class="mode-card-title">Corner Badge</span>
                 <input type="radio" name="toolbarIndicatorStyle" value="badge" />
               </div>
               <span class="mode-card-desc">Classic corner badge overlay on top of the extension icon.</span>
@@ -403,6 +556,20 @@
               </div>
               <span class="mode-card-desc">Keep the default Playkeys icon without playback indicators.</span>
             </label>
+          </div>
+        </div>
+
+        <div class="card card-compact">
+          <div class="backup-row">
+            <div>
+              <h3>Backup &amp; Restore</h3>
+              <p class="card-caption mb-0">Export or import preferences, popup shortcuts, and custom server entries as JSON.</p>
+            </div>
+            <div class="backup-actions">
+              <button type="button" id="btnExportSettings" class="btn-secondary">Export JSON</button>
+              <button type="button" id="btnImportSettings" class="btn-secondary">Import JSON</button>
+              <input type="file" id="importSettingsInput" class="hidden" accept="application/json,.json" />
+            </div>
           </div>
         </div>
       </section>
@@ -593,6 +760,31 @@
 
           <div class="license-info mt-4">
             <strong>License:</strong> MIT License &bull; Free and Open Source.
+          </div>
+
+          <div class="about-links mt-4">
+            <a
+              href="https://chromewebstore.google.com/detail/playkeys-for-plex-web/pmkoebhamaccefjlpmjgnfckibhmfdpa"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="about-link-btn"
+            >
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
+                <path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 5.5a4.5 4.5 0 1 1-4.5 4.5A4.5 4.5 0 0 1 12 7.5zm0 2a2.5 2.5 0 1 0 2.5 2.5A2.5 2.5 0 0 0 12 9.5z"/>
+              </svg>
+              Chrome Web Store
+            </a>
+            <a
+              href="https://github.com/bowuu/playkeys"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="about-link-btn"
+            >
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
+                <path d="M12 .5A11.5 11.5 0 0 0 .5 12a11.5 11.5 0 0 0 7.86 10.92c.58.11.79-.25.79-.56v-2c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.95 10.95 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5z"/>
+              </svg>
+              GitHub Repository
+            </a>
           </div>
         </div>
       </section>

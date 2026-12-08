@@ -20,6 +20,10 @@
   let heartbeatTimer = null;
   let mutationDebounceTimer = null;
   let domObserver = null;
+  let manuallyStopped = false;
+  let pendingSeekTarget = null;
+  let pendingSeekExpiresAt = 0;
+  let pendingSeekTrackKey = '';
 
   const MEDIA_EVENTS = ['play', 'pause', 'volumechange', 'ended', 'loadedmetadata', 'seeked'];
   const postTargetOrigin =
@@ -70,7 +74,12 @@
     }
 
     if (event.data.type === 'METADATA_UPDATE') {
-      bridgeMetadata = event.data.data || null;
+      const nextMeta = event.data.data || null;
+      if (nextMeta?.title && nextMeta.title !== bridgeMetadata?.title) {
+        manuallyStopped = false;
+        pendingSeekTarget = null;
+      }
+      bridgeMetadata = nextMeta;
       broadcastState(true);
     } else if (event.data.type === 'QUEUE_UPDATE') {
       bridgeQueue = event.data.data || null;
@@ -85,7 +94,8 @@
     }
   }
 
-  window.addEventListener('message', onBridgeMessage);
+  window.removeEventListener('message', onBridgeMessage);
+  /* Listener registered inside startPlayerSync() after tab authorization */
 
   /**
    * Dispatch action to main-bridge.js and resolve { handled, result }
@@ -147,6 +157,12 @@
     return res.handled;
   }
 
+  function isInsidePlayerContainer(media) {
+    return Boolean(
+      media && media.closest('[class*="PlayerContainer-"], [class*="Player-"], [class*="AudioPlayer"]')
+    );
+  }
+
   /**
    * Find active HTML5 audio or video element
    */
@@ -154,18 +170,30 @@
     const list = Array.from(document.querySelectorAll('video, audio'));
     if (!list.length) return null;
 
-    // 1. Actively playing (prefer unmuted media over muted background previews)
+    // 1. Actively playing unmuted media
     const playingUnmuted = list.find((m) => !m.paused && !m.ended && !m.muted && m.currentTime > 0);
     if (playingUnmuted) return playingUnmuted;
 
-    const playing = list.find((m) => !m.paused && !m.ended && m.currentTime > 0);
-    if (playing) return playing;
+    // 2. Playing muted media inside Plex's player container (intentionally muted playback)
+    const playingPlayerMuted = list.find(
+      (m) => !m.paused && !m.ended && m.currentTime > 0 && isInsidePlayerContainer(m)
+    );
+    if (playingPlayerMuted) return playingPlayerMuted;
 
-    // 2. Ready media with duration
+    // 3. Ready/paused media inside player container or with valid duration (avoid muted background trailers)
+    const playerReady = list.find(
+      (m) => isInsidePlayerContainer(m) && (m.duration > 0 && isFinite(m.duration) || m.readyState > 0)
+    );
+    if (playerReady) return playerReady;
+
     const withDuration = list.find((m) => m.duration > 0 && isFinite(m.duration));
     if (withDuration) return withDuration;
 
-    // 3. Media with valid src or readyState
+    // 4. Other playing media (even muted) if no paused player was found
+    const playingAny = list.find((m) => !m.paused && !m.ended && m.currentTime > 0);
+    if (playingAny) return playingAny;
+
+    // 5. Media with valid src or readyState
     const activeSrc = list.find((m) => (m.src || m.currentSrc) && m.readyState > 0);
     if (activeSrc) return activeSrc;
 
@@ -430,6 +458,7 @@
       isEnded = Boolean(media.ended);
       isPlaying = !media.paused && !isEnded && (media.readyState > 1 || media.currentTime > 0);
       isPaused = media.paused;
+      if (isPlaying) manuallyStopped = false;
       currentTime = media.currentTime || 0;
       duration = isFinite(media.duration) ? media.duration : 0;
       volume = media.volume;
@@ -469,10 +498,13 @@
         repeatBtn.getAttribute('data-is-active') === 'true' ||
         repeatBtn.className.includes('Active');
       if (isRepeatActive) {
-        repeatMode =
-          ariaLabel.includes('one') || /\b1\b/.test(ariaLabel) || testId.includes('one')
-            ? 'one'
-            : 'all';
+        const hasOneHint =
+          ariaLabel.includes('one') ||
+          /\b1\b/.test(ariaLabel) ||
+          testId.includes('one') ||
+          repeatBtn.dataset.repeatMode === 'one' ||
+          Boolean(repeatBtn.querySelector('[data-testid*="one" i], use[href*="one" i]'));
+        repeatMode = hasOneHint ? 'one' : 'all';
       }
     }
 
@@ -498,6 +530,7 @@
       isPlaying,
       isPaused,
       isEnded,
+      isStopped: manuallyStopped,
       currentTime,
       duration,
       volume,
@@ -506,6 +539,7 @@
       repeatMode,
       canRate,
       userRating,
+      mediaType: bridgeMetadata?.mediaType || '',
       title: meta.title || (isPlaying ? 'Plex Playback' : hasMedia ? 'Plex Media' : 'Idle'),
       artist: meta.artist || '',
       album: meta.album || '',
@@ -518,7 +552,6 @@
       samplingRate: Number(bridgeMetadata?.samplingRate) || 0,
       channels: Number(bridgeMetadata?.channels) || 0,
       videoHeight: Number(bridgeMetadata?.videoHeight) || 0,
-      pageUrl: window.location.href,
       timestamp: Date.now()
     };
   }
@@ -541,6 +574,8 @@
       lastBroadcastState.isPlaying === state.isPlaying &&
       lastBroadcastState.isPaused === state.isPaused &&
       lastBroadcastState.isEnded === state.isEnded &&
+      lastBroadcastState.isStopped === state.isStopped &&
+      lastBroadcastState.mediaType === state.mediaType &&
       lastBroadcastState.title === state.title &&
       lastBroadcastState.artist === state.artist &&
       lastBroadcastState.album === state.album &&
@@ -600,7 +635,15 @@
     detachMediaListeners();
     if (!media) return;
 
-    attachedMediaHandler = () => broadcastState();
+    attachedMediaHandler = (evt) => {
+      if (evt?.type === 'seeked') {
+        pendingSeekTarget = null;
+      }
+      if (evt?.type === 'play') {
+        manuallyStopped = false;
+      }
+      broadcastState(evt?.type === 'seeked' || evt?.type === 'loadedmetadata');
+    };
     MEDIA_EVENTS.forEach((evt) => media.addEventListener(evt, attachedMediaHandler, { passive: true }));
     attachedMediaElement = media;
     broadcastState(true);
@@ -638,6 +681,7 @@
    * Execute an explicit play or pause transition with verification & fallbacks
    */
   async function runPlayOrPause(shouldPlay) {
+    if (shouldPlay) manuallyStopped = false;
     const mediaBefore = findActiveMediaElement();
     const bridgeAction = shouldPlay ? 'play' : 'pause';
 
@@ -746,6 +790,8 @@
     },
 
     async stop() {
+      manuallyStopped = true;
+      pendingSeekTarget = null;
       const handled = await dispatchToBridge('stop');
       if (handled) {
         setTimeout(() => broadcastState(true), 150);
@@ -841,7 +887,14 @@
     },
 
     async seek(seconds) {
-      const target = Math.max(0, parseFloat(seconds) || 0);
+      const media = findActiveMediaElement();
+      const dur = media && isFinite(media.duration) ? media.duration : 0;
+      const rawTarget = Math.max(0, parseFloat(seconds) || 0);
+      const target = dur > 0 ? Math.min(dur, rawTarget) : rawTarget;
+      const state = getPlayerState();
+      pendingSeekTrackKey = `${state.title}|${state.duration}`;
+      pendingSeekTarget = target;
+      pendingSeekExpiresAt = Date.now() + 650;
 
       const handled = await dispatchToBridge('seek', target);
       if (handled) {
@@ -849,9 +902,8 @@
         return { success: true };
       }
 
-      const media = findActiveMediaElement();
       if (media && isFinite(media.duration)) {
-        media.currentTime = Math.min(media.duration, target);
+        media.currentTime = target;
         broadcastState(true);
         return { success: true, currentTime: media.currentTime };
       }
@@ -863,8 +915,14 @@
       const delta = parseFloat(deltaSeconds) || 0;
       const state = getPlayerState();
       const dur = state.duration || 0;
-      const cur = state.currentTime || 0;
-      const nextTime = dur > 0 ? Math.max(0, Math.min(dur, cur + delta)) : Math.max(0, cur + delta);
+      const trackKey = `${state.title}|${dur}`;
+      const baseCur =
+        Date.now() < pendingSeekExpiresAt &&
+        pendingSeekTarget !== null &&
+        pendingSeekTrackKey === trackKey
+          ? pendingSeekTarget
+          : state.currentTime || 0;
+      const nextTime = dur > 0 ? Math.max(0, Math.min(dur, baseCur + delta)) : Math.max(0, baseCur + delta);
       return actions.seek(nextTime);
     },
 
@@ -931,6 +989,11 @@
       return { success: Boolean(handled) };
     },
 
+    async navigateMovie(text) {
+      const handled = await dispatchToBridge('navigateMovie', text);
+      return { success: Boolean(handled) };
+    },
+
     getState() {
       return getPlayerState();
     }
@@ -967,7 +1030,7 @@
     sendResponse({ success: false, error: `Unknown action: ${request.action}` });
   };
 
-  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  /* Runtime listener registered inside startPlayerSync() after tab authorization */
 
   /**
    * Observe DOM mutations (debounced) for dynamically mounted media or control bars
@@ -1023,7 +1086,10 @@
   };
 
   function startPlayerSync() {
+    window.addEventListener('message', onBridgeMessage);
+    chrome.runtime.onMessage.addListener(onRuntimeMessage);
     window.addEventListener('pagehide', onPageHide);
+    dispatchToBridge('syncBridge', null, 400);
     const initMedia = findActiveMediaElement();
     if (initMedia) {
       attachMediaListeners(initMedia);
@@ -1037,7 +1103,7 @@
   chrome.runtime
     .sendMessage({ type: 'VERIFY_PLEX_TAB' })
     .then((res) => {
-      if (res && res.authorized === false) {
+      if (!res || res.authorized !== true) {
         teardown();
         window.postMessage(
           { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
@@ -1048,6 +1114,14 @@
       startPlayerSync();
     })
     .catch(() => {
-      startPlayerSync();
+      if (/^https:\/\/app\.plex\.tv(\/|$)/i.test(window.location.href)) {
+        startPlayerSync();
+      } else {
+        teardown();
+        window.postMessage(
+          { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
+          postTargetOrigin
+        );
+      }
     });
 })();
