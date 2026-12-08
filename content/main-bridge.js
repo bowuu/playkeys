@@ -6,11 +6,12 @@
  */
 
 (() => {
-  const BRIDGE_VERSION = 12;
+  const BRIDGE_VERSION = 13;
   const postTargetOrigin =
     window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
 
   if (window.__PLAYKEYS_MAIN_BRIDGE_VERSION__ === BRIDGE_VERSION && typeof window.__PLAYKEYS_MAIN_BRIDGE_CLEANUP__ === 'function') {
+    window.__PLAYKEYS_BRIDGE_DISABLED__ = false;
     return;
   }
 
@@ -22,6 +23,7 @@
     }
   }
 
+  window.__PLAYKEYS_BRIDGE_DISABLED__ = false;
   window.__PLAYKEYS_MAIN_BRIDGE_INITIALIZED__ = true;
   window.__PLAYKEYS_MAIN_BRIDGE_VERSION__ = BRIDGE_VERSION;
 
@@ -52,14 +54,18 @@
     );
     window.__PLAYKEYS_ORIG_MEDIA_SETTER__ = window.navigator.mediaSession.setActionHandler;
 
-    window.navigator.mediaSession.setActionHandler = function (action, handler) {
-      if (typeof handler === 'function') {
-        plexHandlers.set(action, handler);
-      } else {
-        plexHandlers.delete(action);
+    const wrappedMediaSetter = function (action, handler) {
+      if (!window.__PLAYKEYS_BRIDGE_DISABLED__) {
+        if (typeof handler === 'function') {
+          plexHandlers.set(action, handler);
+        } else {
+          plexHandlers.delete(action);
+        }
       }
       return originalSetActionHandler(action, handler);
     };
+    window.__PLAYKEYS_WRAPPED_MEDIA_SETTER__ = wrappedMediaSetter;
+    window.navigator.mediaSession.setActionHandler = wrappedMediaSetter;
   }
 
   /**
@@ -172,6 +178,7 @@
         const resolvedAlbum = info.album || meta.album || '';
 
         return {
+          mediaType: info.mediaType || '',
           title: formattedTitle,
           artist: resolvedArtist,
           album: resolvedAlbum,
@@ -192,28 +199,34 @@
     return null;
   }
 
+  function broadcastMetadataPayload(meta) {
+    window.postMessage(
+      {
+        source: 'PLAYKEYS_PAGE_BRIDGE',
+        type: 'METADATA_UPDATE',
+        data: meta
+      },
+      postTargetOrigin
+    );
+  }
+
   /**
    * Report metadata changes (including clearing to null) to the isolated content script
    */
-  function checkAndBroadcastMetadata() {
+  function checkAndBroadcastMetadata(force = false) {
     const meta = inspectPageMetadata();
     if (!meta) {
-      if (lastReportedMeta !== null) {
+      if (force || lastReportedMeta !== null) {
         lastReportedMeta = null;
-        window.postMessage(
-          {
-            source: 'PLAYKEYS_PAGE_BRIDGE',
-            type: 'METADATA_UPDATE',
-            data: null
-          },
-          postTargetOrigin
-        );
+        broadcastMetadataPayload(null);
       }
       return;
     }
 
     if (
+      force ||
       !lastReportedMeta ||
+      lastReportedMeta.mediaType !== meta.mediaType ||
       lastReportedMeta.title !== meta.title ||
       lastReportedMeta.artist !== meta.artist ||
       lastReportedMeta.album !== meta.album ||
@@ -228,14 +241,7 @@
       lastReportedMeta.videoHeight !== meta.videoHeight
     ) {
       lastReportedMeta = meta;
-      window.postMessage(
-        {
-          source: 'PLAYKEYS_PAGE_BRIDGE',
-          type: 'METADATA_UPDATE',
-          data: meta
-        },
-        postTargetOrigin
-      );
+      broadcastMetadataPayload(meta);
     }
   }
 
@@ -343,6 +349,34 @@
     };
   }
 
+  function dispatchPointerDragStart(el, clientX, clientY, { includeMouse = false } = {}) {
+    const ptrDown = buildPointerInit(clientX, clientY, 1);
+    el.dispatchEvent(new PointerEvent('pointerover', ptrDown));
+    el.dispatchEvent(new PointerEvent('pointerenter', { ...ptrDown, bubbles: false }));
+    if (includeMouse) {
+      const mouseDown = buildMouseInit(clientX, clientY, 1);
+      el.dispatchEvent(new MouseEvent('mouseover', mouseDown));
+      el.dispatchEvent(new MouseEvent('mouseenter', { ...mouseDown, bubbles: false }));
+      el.dispatchEvent(new PointerEvent('pointerdown', ptrDown));
+      el.dispatchEvent(new MouseEvent('mousedown', mouseDown));
+    } else {
+      el.dispatchEvent(new PointerEvent('pointerdown', ptrDown));
+    }
+    return ptrDown;
+  }
+
+  function dispatchPointerDragEnd(el, clientX, clientY, { includeMouse = false, includeClick = false, sendMove = false } = {}) {
+    const ptr = buildPointerInit(clientX, clientY, 1);
+    const mouse = buildMouseInit(clientX, clientY, 1);
+    if (sendMove) {
+      el.dispatchEvent(new PointerEvent('pointermove', ptr));
+      if (includeMouse) el.dispatchEvent(new MouseEvent('mousemove', mouse));
+    }
+    el.dispatchEvent(new PointerEvent('pointerup', { ...ptr, buttons: 0 }));
+    if (includeMouse) el.dispatchEvent(new MouseEvent('mouseup', { ...mouse, buttons: 0 }));
+    if (includeClick) el.dispatchEvent(new MouseEvent('click', buildMouseInit(clientX, clientY, 0)));
+  }
+
   /**
    * Set Plex Web's 0..10 userRating via Radix Slider pointer coordinates or React fiber fallback
    */
@@ -362,17 +396,13 @@
       const clientY = rect.top + rect.height / 2;
 
       await withSpoofedPointerCapture(async () => {
-        const common = buildPointerInit(clientX, clientY, 1);
-        sliderRoot.dispatchEvent(new PointerEvent('pointerover', common));
-        sliderRoot.dispatchEvent(new PointerEvent('pointerenter', { ...common, bubbles: false }));
-        sliderRoot.dispatchEvent(new PointerEvent('pointerdown', common));
-        sliderRoot.dispatchEvent(new PointerEvent('pointermove', common));
+        dispatchPointerDragStart(sliderRoot, clientX, clientY);
+        sliderRoot.dispatchEvent(new PointerEvent('pointermove', buildPointerInit(clientX, clientY, 1)));
 
         // Let React flush the updated value before pointerup triggers onValueCommit
         await new Promise((r) => setTimeout(r, 35));
 
-        sliderRoot.dispatchEvent(new PointerEvent('pointerup', { ...common, buttons: 0 }));
-        sliderRoot.dispatchEvent(new MouseEvent('click', buildMouseInit(clientX, clientY, 0)));
+        dispatchPointerDragEnd(sliderRoot, clientX, clientY, { includeClick: true });
       });
 
       if (getCurrentRating() === clamped) {
@@ -419,7 +449,13 @@
 
     if (target > 0) {
       const volBtn = document.querySelector('button[class*="PlayerControls-volumeButton-"]');
-      if (volBtn && /unmute/i.test(volBtn.getAttribute('aria-label') || '')) {
+      const sliderThumb = slider.querySelector('[role="slider"]');
+      const activeMedia = Array.from(document.querySelectorAll('video, audio')).find((m) => !m.paused) || null;
+      const isMuted =
+        Boolean(activeMedia?.muted) ||
+        sliderThumb?.getAttribute('aria-valuenow') === '0' ||
+        /unmute/i.test(volBtn?.getAttribute('aria-label') || '');
+      if (volBtn && isMuted) {
         volBtn.click();
       }
     }
@@ -444,22 +480,9 @@
     }
 
     await withSpoofedPointerCapture(async () => {
-      const ptrDown = buildPointerInit(clientX, clientY, 1);
-      const mouseDown = buildMouseInit(clientX, clientY, 1);
-
-      slider.dispatchEvent(new PointerEvent('pointerover', ptrDown));
-      slider.dispatchEvent(new PointerEvent('pointerenter', { ...ptrDown, bubbles: false }));
-      slider.dispatchEvent(new MouseEvent('mouseover', mouseDown));
-      slider.dispatchEvent(new MouseEvent('mouseenter', { ...mouseDown, bubbles: false }));
-      slider.dispatchEvent(new PointerEvent('pointerdown', ptrDown));
-      slider.dispatchEvent(new MouseEvent('mousedown', mouseDown));
-
+      dispatchPointerDragStart(slider, clientX, clientY, { includeMouse: true });
       await new Promise((r) => setTimeout(r, 20));
-
-      slider.dispatchEvent(new PointerEvent('pointermove', ptrDown));
-      slider.dispatchEvent(new MouseEvent('mousemove', mouseDown));
-      slider.dispatchEvent(new PointerEvent('pointerup', { ...ptrDown, buttons: 0 }));
-      slider.dispatchEvent(new MouseEvent('mouseup', { ...mouseDown, buttons: 0 }));
+      dispatchPointerDragEnd(slider, clientX, clientY, { includeMouse: true, sendMove: true });
     });
 
     await new Promise((r) => setTimeout(r, 25));
@@ -531,56 +554,91 @@
   }
 
   /**
+   * Shared item normalization for both Plex /playQueues JSON and Redux state entities
+   */
+  function normalizeQueueItem({
+    meta,
+    playQueueItemID,
+    media,
+    part,
+    streams,
+    serverOrigin,
+    token,
+    prevItem = null
+  }) {
+    const thumbPath = meta?.thumb || meta?.parentThumb || meta?.grandparentThumb || '';
+    const streamList = Array.isArray(streams) ? streams : [];
+    const audioStream =
+      streamList.find((s) => Number(s.streamType) === 2 && s.selected) ||
+      streamList.find((s) => Number(s.streamType) === 2) ||
+      null;
+    const videoStream =
+      streamList.find((s) => Number(s.streamType) === 1 && s.selected) ||
+      streamList.find((s) => Number(s.streamType) === 1) ||
+      null;
+
+    let bitrate = Number(media?.bitrate) || Number(audioStream?.bitrate) || 0;
+    if (!bitrate && part?.size) {
+      const durationMs = Number(meta?.duration) || Number(media?.duration) || 0;
+      if (durationMs > 0) {
+        bitrate = Math.round((Number(part.size) * 8) / durationMs);
+      }
+    }
+
+    const audioCodecRaw =
+      (audioStream?.selected && audioStream?.codec) ||
+      media?.audioCodec ||
+      audioStream?.codec ||
+      '';
+    const videoCodecRaw = media?.videoCodec || videoStream?.codec || '';
+    const itemType = meta?.type || (videoCodecRaw ? 'video' : 'track');
+    const isMusicTrack = itemType === 'track';
+
+    return {
+      playQueueItemID: Number(playQueueItemID) || null,
+      ratingKey: meta?.ratingKey ? String(meta.ratingKey) : '',
+      parentRatingKey: meta?.parentRatingKey ? String(meta.parentRatingKey) : '',
+      mediaType: itemType,
+      episodeIndex: Number(meta?.index) || 0,
+      year: Number(meta?.year) || 0,
+      title: meta?.title || 'Unknown Track',
+      artist: isMusicTrack
+        ? meta?.originalTitle || meta?.grandparentTitle || ''
+        : meta?.grandparentTitle || '',
+      album: meta?.parentTitle || '',
+      duration: Math.round((Number(meta?.duration) || 0) / 1000),
+      artworkUrl: buildQueueArtworkUrl(thumbPath, serverOrigin, token),
+      audioCodec: audioCodecRaw ? String(audioCodecRaw).toUpperCase() : prevItem?.audioCodec || '',
+      videoCodec: videoCodecRaw ? String(videoCodecRaw).toUpperCase() : prevItem?.videoCodec || '',
+      bitrate: bitrate || prevItem?.bitrate || 0,
+      audioBitrate: Number(audioStream?.bitrate) || prevItem?.audioBitrate || 0,
+      bitDepth: Number(audioStream?.bitDepth) || prevItem?.bitDepth || 0,
+      samplingRate: Number(audioStream?.samplingRate) || prevItem?.samplingRate || 0,
+      channels:
+        Number(audioStream?.channels || media?.audioChannels) || prevItem?.channels || 0,
+      videoHeight:
+        Number(media?.height || videoStream?.height) || prevItem?.videoHeight || 0
+    };
+  }
+
+  /**
    * Normalize Plex MediaContainer /playQueues JSON into Playkeys queue state
    */
   function normalizeMediaContainerQueue(mc, serverOrigin, token) {
     const metadataList = Array.isArray(mc.Metadata) ? mc.Metadata : [];
     const items = metadataList.map((item) => {
-      const thumbPath = item.thumb || item.parentThumb || item.grandparentThumb || '';
       const media0 = Array.isArray(item.Media) ? item.Media[0] : null;
       const part0 = Array.isArray(media0?.Part) ? media0.Part[0] : null;
       const streams = Array.isArray(part0?.Stream) ? part0.Stream : [];
-      const audioStream =
-        streams.find((s) => Number(s.streamType) === 2 && s.selected) ||
-        streams.find((s) => Number(s.streamType) === 2) ||
-        null;
-      const videoStream =
-        streams.find((s) => Number(s.streamType) === 1 && s.selected) ||
-        streams.find((s) => Number(s.streamType) === 1) ||
-        null;
-      let bitrate = Number(media0?.bitrate) || Number(audioStream?.bitrate) || 0;
-      if (!bitrate && part0?.size) {
-        const durationMs = Number(item.duration) || Number(media0?.duration) || 0;
-        if (durationMs > 0) {
-          bitrate = Math.round((Number(part0.size) * 8) / durationMs);
-        }
-      }
-      const audioCodecRaw = (audioStream?.selected && audioStream?.codec) || media0?.audioCodec || audioStream?.codec || '';
-      const itemType = item.type || (media0?.videoCodec ? 'video' : 'track');
-      const isMusicTrack = itemType === 'track';
-      return {
-        playQueueItemID: Number(item.playQueueItemID) || null,
-        ratingKey: item.ratingKey ? String(item.ratingKey) : '',
-        parentRatingKey: item.parentRatingKey ? String(item.parentRatingKey) : '',
-        mediaType: itemType,
-        episodeIndex: Number(item.index) || 0,
-        year: Number(item.year) || 0,
-        title: item.title || 'Unknown Track',
-        artist: isMusicTrack
-          ? item.originalTitle || item.grandparentTitle || ''
-          : item.grandparentTitle || '',
-        album: item.parentTitle || '',
-        duration: Math.round((Number(item.duration) || 0) / 1000),
-        artworkUrl: buildQueueArtworkUrl(thumbPath, serverOrigin, token),
-        audioCodec: audioCodecRaw ? String(audioCodecRaw).toUpperCase() : '',
-        videoCodec: media0?.videoCodec ? String(media0.videoCodec).toUpperCase() : '',
-        bitrate,
-        audioBitrate: Number(audioStream?.bitrate) || 0,
-        bitDepth: Number(audioStream?.bitDepth) || 0,
-        samplingRate: Number(audioStream?.samplingRate) || 0,
-        channels: Number(audioStream?.channels || media0?.audioChannels) || 0,
-        videoHeight: Number(media0?.height || videoStream?.height) || 0
-      };
+      return normalizeQueueItem({
+        meta: item,
+        playQueueItemID: item.playQueueItemID,
+        media: media0,
+        part: part0,
+        streams,
+        serverOrigin,
+        token
+      });
     });
 
     return {
@@ -683,10 +741,12 @@
     }
 
     if (/\/playQueues(\/|\?|$)/i.test(parsed.pathname) && data?.MediaContainer) {
-      if (/\/playQueues\/\d+/i.test(parsed.pathname)) {
+      const pqIdMatch = /\/playQueues\/(\d+)/i.exec(parsed.pathname);
+      const pqId = pqIdMatch?.[1] || data.MediaContainer.playQueueID;
+      if (pqId && queueStore.token) {
+        queueStore.lastQueueUrl = `${parsed.origin}/playQueues/${pqId}?own=1&X-Plex-Token=${encodeURIComponent(queueStore.token)}`;
+      } else if (pqIdMatch) {
         queueStore.lastQueueUrl = parsed.toString();
-      } else if (data.MediaContainer.playQueueID && queueStore.token) {
-        queueStore.lastQueueUrl = `${parsed.origin}/playQueues/${data.MediaContainer.playQueueID}?own=1&X-Plex-Token=${encodeURIComponent(queueStore.token)}`;
       }
       queueStore.queue = applyPendingSelection(
         normalizeMediaContainerQueue(
@@ -737,8 +797,11 @@
     const origFetch = window.fetch;
     if (typeof origFetch === 'function') {
       window.__PLAYKEYS_ORIG_FETCH__ = origFetch;
-      window.fetch = async function (...args) {
+      const wrappedFetch = async function (...args) {
         const res = await origFetch.apply(this, args);
+        if (window.__PLAYKEYS_BRIDGE_DISABLED__) {
+          return res;
+        }
         try {
           const reqUrl =
             typeof args[0] === 'string'
@@ -758,6 +821,8 @@
         }
         return res;
       };
+      window.__PLAYKEYS_WRAPPED_FETCH__ = wrappedFetch;
+      window.fetch = wrappedFetch;
     }
 
     const origOpen = XMLHttpRequest.prototype.open;
@@ -765,15 +830,20 @@
     window.__PLAYKEYS_ORIG_XHR_OPEN__ = origOpen;
     window.__PLAYKEYS_ORIG_XHR_SEND__ = origSend;
 
-    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-      this.__playkeysReqUrl = typeof url === 'string' ? url : String(url || '');
+    const wrappedXhrOpen = function (method, url, ...rest) {
+      if (!window.__PLAYKEYS_BRIDGE_DISABLED__) {
+        this.__playkeysReqUrl = typeof url === 'string' ? url : String(url || '');
+      }
       return origOpen.call(this, method, url, ...rest);
     };
+    window.__PLAYKEYS_WRAPPED_XHR_OPEN__ = wrappedXhrOpen;
+    XMLHttpRequest.prototype.open = wrappedXhrOpen;
 
-    XMLHttpRequest.prototype.send = function (...args) {
-      if (!this.__playkeysHooked) {
+    const wrappedXhrSend = function (...args) {
+      if (!window.__PLAYKEYS_BRIDGE_DISABLED__ && !this.__playkeysHooked) {
         this.__playkeysHooked = true;
         this.addEventListener('load', function () {
+          if (window.__PLAYKEYS_BRIDGE_DISABLED__) return;
           const reqUrl = this.__playkeysReqUrl || '';
           try {
             if (/\/playQueues(\/|\?|$)/i.test(reqUrl)) {
@@ -800,6 +870,8 @@
       }
       return origSend.apply(this, args);
     };
+    window.__PLAYKEYS_WRAPPED_XHR_SEND__ = wrappedXhrSend;
+    XMLHttpRequest.prototype.send = wrappedXhrSend;
   }
 
   /**
@@ -855,11 +927,16 @@
         '[class*="Player-fullPlayerContainer-"], [class*="PlayerContainer-"], [class*="PlayerControls-"]'
       ) || document;
     const explicit = playerScope.querySelector(
-      'button[aria-label="Minimize Player"], button[title="Minimize Player"], button[aria-description="Minimize Player"], button[class*="minimize" i]'
+      'button[aria-label="Minimize Player"], button[title="Minimize Player"], button[aria-description="Minimize Player"], button[data-testid*="minimize" i], button[class*="minimize" i]'
     );
     if (explicit) return explicit;
 
-    return findButtonByA11yLabel(/^minimize player$/i, playerScope);
+    return (
+      findButtonByA11yLabel(/^minimize player$/i, playerScope) ||
+      playerScope.querySelector(
+        '[class*="Player-fullPlayerContainer-"] button[class*="close" i], [class*="Player-fullPlayerContainer-"] button[class*="chevron" i]'
+      )
+    );
   }
 
   function dispatchRealClick(targetEl) {
@@ -868,17 +945,8 @@
     const clientX = rect.width > 0 ? rect.left + rect.width / 2 : 0;
     const clientY = rect.height > 0 ? rect.top + rect.height / 2 : 0;
 
-    const ptrInit = buildPointerInit(clientX, clientY, 1);
-    const mouseInit = buildMouseInit(clientX, clientY, 1);
-
-    targetEl.dispatchEvent(new PointerEvent('pointerover', ptrInit));
-    targetEl.dispatchEvent(new PointerEvent('pointerenter', { ...ptrInit, bubbles: false }));
-    targetEl.dispatchEvent(new MouseEvent('mouseover', mouseInit));
-    targetEl.dispatchEvent(new MouseEvent('mouseenter', { ...mouseInit, bubbles: false }));
-    targetEl.dispatchEvent(new PointerEvent('pointerdown', ptrInit));
-    targetEl.dispatchEvent(new MouseEvent('mousedown', mouseInit));
-    targetEl.dispatchEvent(new PointerEvent('pointerup', { ...ptrInit, buttons: 0 }));
-    targetEl.dispatchEvent(new MouseEvent('mouseup', { ...mouseInit, buttons: 0 }));
+    dispatchPointerDragStart(targetEl, clientX, clientY, { includeMouse: true });
+    dispatchPointerDragEnd(targetEl, clientX, clientY, { includeMouse: true });
     targetEl.click();
     return true;
   }
@@ -978,9 +1046,10 @@
         links[1]?.textContent?.trim() ||
         '';
       const album = fiberItem?.parentTitle || links[2]?.textContent?.trim() || '';
-      const durationMatch = /(\d+):(\d{2})/.exec(row.textContent || '');
-      const durationFromText = durationMatch
-        ? parseInt(durationMatch[1], 10) * 60 + parseInt(durationMatch[2], 10)
+      const durationMatches = Array.from((row.textContent || '').matchAll(/\b(\d+):(\d{2})\b/g));
+      const lastDurationMatch = durationMatches.length > 0 ? durationMatches[durationMatches.length - 1] : null;
+      const durationFromText = lastDurationMatch
+        ? parseInt(lastDurationMatch[1], 10) * 60 + parseInt(lastDurationMatch[2], 10)
         : 0;
       const duration = fiberItem?.duration
         ? Math.round(Number(fiberItem.duration) / 1000)
@@ -1101,7 +1170,6 @@
           const pqRec = pqEntities[entityId];
           const meta = pqRec?.metadataItem ? metaEntities[pqRec.metadataItem] : null;
           if (!pqRec && !meta) return null;
-          const thumbPath = meta?.thumb || meta?.parentThumb || meta?.grandparentThumb || '';
           const pqItemId = Number(pqRec?.playQueueItemID) || null;
           const prev = pqItemId ? existingById.get(pqItemId) : null;
           const mediaRef = Array.isArray(meta?.media) ? mediaEntities[meta.media[0]] : null;
@@ -1116,52 +1184,16 @@
             : Array.isArray(partRaw?.Stream)
               ? partRaw.Stream
               : [];
-          const audioStreamRef =
-            streamRefs.find((s) => Number(s.streamType) === 2 && s.selected) ||
-            streamRefs.find((s) => Number(s.streamType) === 2) ||
-            null;
-          const videoStreamRef =
-            streamRefs.find((s) => Number(s.streamType) === 1 && s.selected) ||
-            streamRefs.find((s) => Number(s.streamType) === 1) ||
-            null;
-          const audioCodecRaw =
-            (audioStreamRef?.selected && audioStreamRef?.codec) ||
-            mediaRef?.audioCodec ||
-            mediaRaw?.audioCodec ||
-            audioStreamRef?.codec ||
-            '';
-          const videoCodecRaw = mediaRef?.videoCodec || mediaRaw?.videoCodec || '';
-          const bitrateVal = Number(mediaRef?.bitrate || mediaRaw?.bitrate) || 0;
-          const audioBitrateVal = Number(audioStreamRef?.bitrate) || 0;
-          const bitDepthVal = Number(audioStreamRef?.bitDepth) || 0;
-          const samplingRateVal = Number(audioStreamRef?.samplingRate) || 0;
-          const channelsVal = Number(audioStreamRef?.channels || mediaRef?.audioChannels || mediaRaw?.audioChannels) || 0;
-          const videoHeightVal = Number(mediaRef?.height || mediaRaw?.height || videoStreamRef?.height) || 0;
-          const itemType = meta?.type || (videoCodecRaw ? 'video' : 'track');
-          const isMusicTrack = itemType === 'track';
-          return {
+          return normalizeQueueItem({
+            meta,
             playQueueItemID: pqItemId,
-            ratingKey: meta?.ratingKey ? String(meta.ratingKey) : '',
-            parentRatingKey: meta?.parentRatingKey ? String(meta.parentRatingKey) : '',
-            mediaType: itemType,
-            episodeIndex: Number(meta?.index) || 0,
-            year: Number(meta?.year) || 0,
-            title: meta?.title || 'Unknown Track',
-            artist: isMusicTrack
-              ? meta?.originalTitle || meta?.grandparentTitle || ''
-              : meta?.grandparentTitle || '',
-            album: meta?.parentTitle || '',
-            duration: Math.round((Number(meta?.duration) || 0) / 1000),
-            artworkUrl: buildQueueArtworkUrl(thumbPath, serverOrigin, token),
-            audioCodec: audioCodecRaw ? String(audioCodecRaw).toUpperCase() : prev?.audioCodec || '',
-            videoCodec: videoCodecRaw ? String(videoCodecRaw).toUpperCase() : prev?.videoCodec || '',
-            bitrate: bitrateVal || prev?.bitrate || 0,
-            audioBitrate: audioBitrateVal || prev?.audioBitrate || 0,
-            bitDepth: bitDepthVal || prev?.bitDepth || 0,
-            samplingRate: samplingRateVal || prev?.samplingRate || 0,
-            channels: channelsVal || prev?.channels || 0,
-            videoHeight: videoHeightVal || prev?.videoHeight || 0
-          };
+            media: mediaRef || mediaRaw,
+            part: partRef || partRaw,
+            streams: streamRefs,
+            serverOrigin,
+            token,
+            prevItem: prev
+          });
         })
         .filter(Boolean);
 
@@ -1545,18 +1577,6 @@
 
   function navigateToMediaEntity(kind, hintText) {
     const targetText = typeof hintText === 'string' ? hintText.trim().toLowerCase() : '';
-    if (targetText) {
-      const barLinks = document.querySelectorAll(
-        '[class*="AudioVideoPlayerControls"] a, [class*="PlayerControls"] a, [class*="ControlsContainer"] a, [class*="MiniPlayer"] a'
-      );
-      for (const link of barLinks) {
-        if ((link.textContent || '').trim().toLowerCase() === targetText) {
-          link.click();
-          return true;
-        }
-      }
-    }
-
     const specificSelectors =
       kind === 'artist'
         ? [
@@ -1566,13 +1586,23 @@
             '[class*="Metadata-subtitle"] a',
             '[class*="ItemSubtitle"] a'
           ]
-        : [
-            '[data-testid="itemGrandparentTitle"] a',
-            '[data-testid="grandparentTitle"] a',
-            'a[class*="grandparentTitle"]',
-            'a[class*="ItemGrandparentTitle"]',
-            'a[class*="AlbumLink"]'
-          ];
+        : kind === 'movie'
+          ? [
+              '[data-testid="metadataTitle"] a',
+              '[data-testid="title"] a',
+              'a[data-testid="playerTitle"]',
+              '[class*="Metadata-title"] a',
+              '[class*="ItemTitle"] a'
+            ]
+          : [
+              '[data-testid="itemGrandparentTitle"] a',
+              '[data-testid="grandparentTitle"] a',
+              'a[class*="grandparentTitle"]',
+              'a[class*="ItemGrandparentTitle"]',
+              'a[class*="AlbumLink"]',
+              '[data-testid="metadataTitle"] a',
+              '[class*="Metadata-title"] a'
+            ];
 
     for (const sel of specificSelectors) {
       const el = document.querySelector(sel);
@@ -1585,26 +1615,17 @@
     try {
       const ctx = getPlexReduxContext();
       const state = ctx?.store?.getState?.();
-      const pq = state?.ui?.audioVideoPlayer?.playQueue;
-      const pqEntities = state?.entities?.playQueueItems || {};
-      const metaEntities = state?.entities?.metadataItems || {};
-      const selectedId = pq?.playQueueSelectedItemID || queueStore.queue?.selectedItemID;
-      let activeMeta = null;
-
-      for (const rec of Object.values(pqEntities)) {
-        if (rec && Number(rec.playQueueItemID) === Number(selectedId) && rec.metadataItem) {
-          activeMeta = metaEntities[rec.metadataItem] || null;
-          break;
-        }
-      }
+      const activeMeta = getActiveReduxItemMeta();
 
       if (activeMeta) {
         const key =
           kind === 'artist'
             ? activeMeta.grandparentKey ||
               (activeMeta.grandparentRatingKey ? `/library/metadata/${activeMeta.grandparentRatingKey}` : '')
-            : activeMeta.parentKey ||
-              (activeMeta.parentRatingKey ? `/library/metadata/${activeMeta.parentRatingKey}` : '');
+            : kind === 'movie'
+              ? activeMeta.key || (activeMeta.ratingKey ? `/library/metadata/${activeMeta.ratingKey}` : '')
+              : activeMeta.parentKey ||
+                (activeMeta.parentRatingKey ? `/library/metadata/${activeMeta.parentRatingKey}` : '');
         const serverMatch = /#!\/server\/([^/]+)/.exec(window.location.hash || '');
         const avp = state?.ui?.audioVideoPlayer;
         const reduxServer = avp?.serverEntityID
@@ -1623,6 +1644,19 @@
       }
     } catch {
       // ignore Redux fallback errors
+    }
+
+    if (targetText) {
+      const barLinks = document.querySelectorAll(
+        '[class*="AudioVideoPlayerControls"] a, [class*="PlayerControls"] a, [class*="ControlsContainer"] a, [class*="MiniPlayer"] a'
+      );
+      for (const link of barLinks) {
+        if (kind === 'album' && /ArtistLink/i.test(link.className || '')) continue;
+        if ((link.textContent || '').trim().toLowerCase() === targetText) {
+          link.click();
+          return true;
+        }
+      }
     }
 
     return false;
@@ -1723,21 +1757,52 @@
           break;
         }
 
+        case 'navigateMovie': {
+          handled = navigateToMediaEntity('movie', value);
+          break;
+        }
+
+        case 'syncBridge': {
+          checkAndBroadcastMetadata(true);
+          if (queueStore.queue) {
+            broadcastQueueUpdate();
+          }
+          handled = true;
+          break;
+        }
+
         case '__disableBridge__': {
-          if (window.__PLAYKEYS_ORIG_MEDIA_SETTER__ && window.navigator?.mediaSession) {
+          window.__PLAYKEYS_BRIDGE_DISABLED__ = true;
+          if (
+            window.__PLAYKEYS_ORIG_MEDIA_SETTER__ &&
+            window.navigator?.mediaSession &&
+            window.navigator.mediaSession.setActionHandler === window.__PLAYKEYS_WRAPPED_MEDIA_SETTER__
+          ) {
             window.navigator.mediaSession.setActionHandler = window.__PLAYKEYS_ORIG_MEDIA_SETTER__;
             window.__PLAYKEYS_MEDIA_SESSION_HOOKED__ = false;
           }
-          if (window.__PLAYKEYS_ORIG_FETCH__) {
+          if (window.__PLAYKEYS_ORIG_FETCH__ && window.fetch === window.__PLAYKEYS_WRAPPED_FETCH__) {
             window.fetch = window.__PLAYKEYS_ORIG_FETCH__;
           }
-          if (window.__PLAYKEYS_ORIG_XHR_OPEN__) {
+          if (
+            window.__PLAYKEYS_ORIG_XHR_OPEN__ &&
+            XMLHttpRequest.prototype.open === window.__PLAYKEYS_WRAPPED_XHR_OPEN__
+          ) {
             XMLHttpRequest.prototype.open = window.__PLAYKEYS_ORIG_XHR_OPEN__;
           }
-          if (window.__PLAYKEYS_ORIG_XHR_SEND__) {
+          if (
+            window.__PLAYKEYS_ORIG_XHR_SEND__ &&
+            XMLHttpRequest.prototype.send === window.__PLAYKEYS_WRAPPED_XHR_SEND__
+          ) {
             XMLHttpRequest.prototype.send = window.__PLAYKEYS_ORIG_XHR_SEND__;
           }
-          window.__PLAYKEYS_NET_HOOKED__ = false;
+          if (
+            window.fetch === window.__PLAYKEYS_ORIG_FETCH__ &&
+            XMLHttpRequest.prototype.open === window.__PLAYKEYS_ORIG_XHR_OPEN__ &&
+            XMLHttpRequest.prototype.send === window.__PLAYKEYS_ORIG_XHR_SEND__
+          ) {
+            window.__PLAYKEYS_NET_HOOKED__ = false;
+          }
           window.__PLAYKEYS_MAIN_BRIDGE_INITIALIZED__ = false;
           window.__PLAYKEYS_MAIN_BRIDGE_VERSION__ = null;
           window.__PLAYKEYS_MAIN_BRIDGE_CLEANUP__?.();

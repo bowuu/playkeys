@@ -3,13 +3,27 @@
  * Synchronously restores cached theme & accent tokens before first paint to prevent theme flash.
  */
 (() => {
+  document.documentElement.classList.add('is-hydrating');
+  setTimeout(() => {
+    document.documentElement.classList.remove('is-hydrating');
+  }, 350);
+  const defaultTheme = 'dark';
+  const defaultBackground = 'blur';
   try {
     const raw = localStorage.getItem('playkeys_theme_cache');
-    if (!raw) return;
+    if (!raw) {
+      document.documentElement.dataset.theme = defaultTheme;
+      document.documentElement.dataset.background = defaultBackground;
+      return;
+    }
     const cached = JSON.parse(raw);
-    if (!cached || typeof cached !== 'object') return;
+    if (!cached || typeof cached !== 'object') {
+      document.documentElement.dataset.theme = defaultTheme;
+      document.documentElement.dataset.background = defaultBackground;
+      return;
+    }
 
-    const themePref = cached.popupTheme || 'dark';
+    const themePref = cached.popupTheme || defaultTheme;
     const resolved =
       themePref === 'auto'
         ? window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -17,12 +31,13 @@
           : 'light'
         : ['dark', 'light', 'black'].includes(themePref)
           ? themePref
-          : 'dark';
+          : defaultTheme;
     document.documentElement.dataset.theme = resolved;
+    const cachedBg = cached.popupBackground === 'aura' ? 'blur' : cached.popupBackground;
+    document.documentElement.dataset.background = ['blur', 'gradient', 'solid', 'spotlight'].includes(cachedBg)
+      ? cachedBg
+      : defaultBackground;
 
-    if (cached.popupBackground) {
-      document.documentElement.dataset.background = cached.popupBackground;
-    }
     if (cached.tokens && typeof cached.tokens === 'object') {
       const s = document.documentElement.style;
       if (cached.tokens.accent) s.setProperty('--accent', cached.tokens.accent);
@@ -33,6 +48,7 @@
       if (cached.tokens.borderActive) s.setProperty('--border-active', cached.tokens.borderActive);
     }
   } catch {
-    // Ignore storage parse errors
+    document.documentElement.dataset.theme = defaultTheme;
+    document.documentElement.dataset.background = defaultBackground;
   }
 })();

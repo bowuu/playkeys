@@ -22,7 +22,7 @@
   --surface-glass-active: rgba(255, 255, 255, 0.14);
   --surface-glass-thumb: rgba(255, 255, 255, 0.08);
   --queue-active-surface: rgba(24, 25, 31, 0.88);
-  --aura-scrim: rgba(16, 17, 21, 0.64);
+  --blur-scrim: rgba(16, 17, 21, 0.64);
   --bg-gradient: radial-gradient(circle at 50% 18%, #252834 0%, #121316 74%);
   
   --border-subtle: rgba(255, 255, 255, 0.08);
@@ -38,15 +38,14 @@
   --radius-full: 9999px;
   
   --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --shadow-card: 0 8px 24px rgba(0, 0, 0, 0.45);
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.55);
   --artwork-shadow: 0 0 18px rgba(0, 0, 0, 0.45);
   --seek-thumb-bg: #f1f5f9;
   --seek-thumb-bg-hover: #ffffff;
   --seek-thumb-shadow: 0 2px 6px rgba(0, 0, 0, 0.42);
   --seek-thumb-shadow-hover: 0 2px 10px var(--accent-glow), 0 1px 4px rgba(0, 0, 0, 0.35);
-  --squiggle-thumb-filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.38));
-  --squiggle-thumb-filter-hover: drop-shadow(0 2px 6px var(--accent-glow));
+  --wave-thumb-filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.38));
+  --wave-thumb-filter-hover: drop-shadow(0 2px 6px var(--accent-glow));
   --tab-active-color: var(--accent-hover);
   --ui-muted: rgba(120, 128, 142, 0.88);
   --rating-inactive: var(--ui-muted);
@@ -62,7 +61,7 @@
   --surface-glass-active: rgba(255, 255, 255, 0.12);
   --surface-glass-thumb: rgba(255, 255, 255, 0.08);
   --queue-active-surface: rgba(10, 10, 14, 0.9);
-  --aura-scrim: rgba(0, 0, 0, 0.72);
+  --blur-scrim: rgba(0, 0, 0, 0.72);
   --bg-gradient: radial-gradient(circle at 50% 18%, #15171e 0%, #000000 72%);
 }
 
@@ -88,21 +87,20 @@
   --surface-glass-active: rgba(15, 23, 42, 0.08);
   --surface-glass-thumb: rgba(15, 23, 42, 0.07);
   --queue-active-surface: rgba(255, 255, 255, 0.92);
-  --aura-scrim: rgba(244, 245, 247, 0.78);
+  --blur-scrim: rgba(244, 245, 247, 0.78);
   --bg-gradient: radial-gradient(circle at 50% 18%, #ffffff 0%, #e5e8f0 78%);
 
   --border-subtle: rgba(15, 23, 42, 0.1);
   --border-hover: rgba(15, 23, 42, 0.18);
   --border-active: rgba(200, 62, 24, 0.45);
-  --shadow-card: 0 8px 24px rgba(15, 23, 42, 0.12);
   --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.16);
   --artwork-shadow: 0 6px 20px rgba(15, 23, 42, 0.18);
   --seek-thumb-bg: #ffffff;
   --seek-thumb-bg-hover: #ffffff;
   --seek-thumb-shadow: 0 1px 4px rgba(15, 23, 42, 0.28), 0 0 1px rgba(15, 23, 42, 0.16);
   --seek-thumb-shadow-hover: 0 2px 8px var(--accent-glow), 0 1px 3px rgba(15, 23, 42, 0.24);
-  --squiggle-thumb-filter: drop-shadow(0 1px 3px rgba(15, 23, 42, 0.28));
-  --squiggle-thumb-filter-hover: drop-shadow(0 2px 6px var(--accent-glow));
+  --wave-thumb-filter: drop-shadow(0 1px 3px rgba(15, 23, 42, 0.28));
+  --wave-thumb-filter-hover: drop-shadow(0 2px 6px var(--accent-glow));
   --tab-active-color: var(--accent);
   --ui-muted: rgba(71, 85, 105, 0.88);
 }
@@ -336,7 +334,7 @@ body.popout-window .empty-state {
   overflow: hidden;
 }
 
-:root:not([data-background="aura"]):not([data-background="spotlight"]) .backdrop-layer {
+:root:not([data-background="blur"]):not([data-background="spotlight"]) .backdrop-layer {
   display: none;
 }
 
@@ -359,7 +357,7 @@ body.popout-window .empty-state {
 .backdrop-scrim {
   position: absolute;
   inset: 0;
-  background: var(--aura-scrim);
+  background: var(--blur-scrim);
 }
 
 .app-container {
@@ -372,12 +370,16 @@ body.popout-window .empty-state {
   padding: 12px 14px 18px;
 }
 
-:root[data-background="aura"] .quality-pill,
-:root[data-background="aura"] .transport-pill,
-:root[data-background="aura"] .connection-pill-group,
-:root[data-background="aura"] .queue-item,
-:root[data-background="aura"] .queue-empty,
-:root[data-background="aura"] .empty-state,
+:root.is-hydrating .app-container {
+  opacity: 0;
+}
+
+:root[data-background="blur"] .quality-pill,
+:root[data-background="blur"] .transport-pill,
+:root[data-background="blur"] .connection-pill-group,
+:root[data-background="blur"] .queue-item,
+:root[data-background="blur"] .queue-empty,
+:root[data-background="blur"] .empty-state,
 :root[data-background="spotlight"] .quality-pill,
 :root[data-background="spotlight"] .transport-pill,
 :root[data-background="spotlight"] .connection-pill-group,
@@ -388,18 +390,18 @@ body.popout-window .empty-state {
   backdrop-filter: blur(10px);
 }
 
-:root[data-background="aura"] .queue-item:hover,
+:root[data-background="blur"] .queue-item:hover,
 :root[data-background="spotlight"] .queue-item:hover {
   background: var(--surface-glass-hover);
 }
 
-:root[data-background="aura"] .queue-item.active,
+:root[data-background="blur"] .queue-item.active,
 :root[data-background="spotlight"] .queue-item.active {
   background: color-mix(in srgb, var(--accent) 22%, var(--queue-active-surface));
   border-color: var(--border-active);
 }
 
-:root[data-background="aura"] .queue-thumb,
+:root[data-background="blur"] .queue-thumb,
 :root[data-background="spotlight"] .queue-thumb {
   background: var(--surface-glass-thumb);
 }
@@ -641,6 +643,11 @@ body.popout-window .empty-state {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pin-indicator {
+  flex-shrink: 0;
+  opacity: 0.85;
 }
 
 .icon-btn {
@@ -1123,6 +1130,7 @@ body.popout-window .empty-state {
 
 .quality-pill-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 6px;
@@ -1139,8 +1147,7 @@ body.popout-window .empty-state {
   border: 1px solid var(--border-subtle);
   font-size: 10.5px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0.03em;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -1314,7 +1321,7 @@ body.popout-window .empty-state {
   box-shadow: var(--seek-thumb-shadow-hover);
 }
 
-.seek-bar-wrapper.squiggle-mode .seek-slider {
+.seek-bar-wrapper.wave-mode .seek-slider {
   position: relative;
   z-index: 2;
   height: 100%;
@@ -1322,13 +1329,13 @@ body.popout-window .empty-state {
   margin: 0;
 }
 
-.seek-bar-wrapper.squiggle-mode:has(.seek-slider:focus-visible) {
+.seek-bar-wrapper.wave-mode:has(.seek-slider:focus-visible) {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: var(--radius-sm);
 }
 
-.seek-squiggle-svg {
+.seek-wave-svg {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -1338,7 +1345,7 @@ body.popout-window .empty-state {
   overflow: visible;
 }
 
-.squiggle-played {
+.wave-played {
   fill: none;
   stroke: var(--accent);
   stroke-width: 3;
@@ -1346,25 +1353,25 @@ body.popout-window .empty-state {
   stroke-linejoin: round;
 }
 
-.squiggle-unplayed {
+.wave-unplayed {
   stroke: var(--ui-muted);
   stroke-width: 2.75;
   stroke-linecap: round;
 }
 
-.squiggle-thumb {
+.wave-thumb {
   fill: var(--seek-thumb-bg);
-  filter: var(--squiggle-thumb-filter);
+  filter: var(--wave-thumb-filter);
   transform-box: fill-box;
   transform-origin: center;
   transition: fill 0.15s ease, transform 0.15s ease, filter 0.15s ease;
 }
 
-.seek-bar-wrapper.squiggle-mode:hover .squiggle-thumb,
-.seek-bar-wrapper.squiggle-mode.scrubbing .squiggle-thumb {
+.seek-bar-wrapper.wave-mode:hover .wave-thumb,
+.seek-bar-wrapper.wave-mode.scrubbing .wave-thumb {
   fill: var(--seek-thumb-bg-hover);
   transform: scale(1.24);
-  filter: var(--squiggle-thumb-filter-hover);
+  filter: var(--wave-thumb-filter-hover);
 }
 
 .seek-bar-wrapper.minimal-mode .seek-slider {
@@ -1530,10 +1537,6 @@ body.popout-window .empty-state {
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-popover);
   z-index: 120;
-}
-
-.volume-popover.hidden {
-  display: none;
 }
 
 .volume-toggle {

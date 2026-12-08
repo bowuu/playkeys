@@ -5,6 +5,7 @@
  */
 
 import {
+  backfillLegacyServers,
   getPatternPermissionMap,
   isDefaultPlexUrl,
   matchesConfiguredServer
@@ -16,6 +17,11 @@ import {
   VOLUME_STEP_OPTIONS,
   resolveStepOption
 } from '../shared/shortcuts.js';
+import {
+  EXPORT_PREF_DEFAULTS,
+  findLegacySyncMigrations,
+  normalizeIndicatorStyle
+} from '../shared/prefs.js';
 
 // In-memory cache hydrated from chrome.storage.session on service worker wake-up
 const tabStates = new Map();
@@ -177,9 +183,7 @@ async function getToolbarIndicatorStyle() {
   if (toolbarIndicatorStyle !== null) return toolbarIndicatorStyle;
   try {
     const data = await chrome.storage.sync.get({ toolbarIndicatorStyle: 'icon' });
-    toolbarIndicatorStyle = ['icon', 'badge', 'off'].includes(data.toolbarIndicatorStyle)
-      ? data.toolbarIndicatorStyle
-      : 'icon';
+    toolbarIndicatorStyle = normalizeIndicatorStyle(data.toolbarIndicatorStyle);
   } catch {
     toolbarIndicatorStyle = 'icon';
   }
@@ -219,8 +223,7 @@ if (chrome.storage?.onChanged) {
       invalidateCustomOriginsCache();
     }
     if (changes.toolbarIndicatorStyle) {
-      const next = changes.toolbarIndicatorStyle.newValue;
-      toolbarIndicatorStyle = ['icon', 'badge', 'off'].includes(next) ? next : 'icon';
+      toolbarIndicatorStyle = normalizeIndicatorStyle(changes.toolbarIndicatorStyle.newValue);
       lastToolbarSignature = '';
       refreshGlobalBadge();
     }
@@ -260,14 +263,7 @@ async function getAllGrantedCustomServers() {
     const origins = Array.isArray(data.customOrigins) ? data.customOrigins : [];
 
     // Backfill patterns from customOrigins if any legacy entry lacks a customServers record
-    const serverList = [...servers];
-    const seenPatterns = new Set(serverList.map((s) => s?.pattern).filter(Boolean));
-    for (const origin of origins) {
-      if (origin && !seenPatterns.has(origin)) {
-        seenPatterns.add(origin);
-        serverList.push({ pattern: origin, enabled: true });
-      }
-    }
+    const serverList = backfillLegacyServers(servers, origins);
 
     const permMap = await getPatternPermissionMap(serverList);
     const granted = serverList.filter((srv) => srv?.pattern && permMap.get(srv.pattern));
@@ -434,7 +430,7 @@ async function applyToolbarIndicator(state, emptyTitle = 'Playkeys (Idle)', { im
     !state ||
     !state.hasMedia ||
     state.isEnded ||
-    (state.isPaused && !state.isPlaying && state.currentTime === 0);
+    Boolean(state.isStopped);
 
   let visualState = 'idle';
   let title = emptyTitle;
@@ -658,17 +654,19 @@ async function discoverBestPlexTab(prequeriedTabs = null) {
 
   if (plexTabs.length === 0) return null;
 
-  for (const tab of plexTabs) {
-    await ensureScriptsInjected(tab.id);
-    try {
-      const state = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
-      if (state) {
-        tabStates.set(tab.id, state);
+  await Promise.allSettled(
+    plexTabs.map(async (tab) => {
+      await ensureScriptsInjected(tab.id);
+      try {
+        const state = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
+        if (state) {
+          tabStates.set(tab.id, state);
+        }
+      } catch {
+        // Ignore unready tab
       }
-    } catch {
-      // Ignore unready tab
-    }
-  }
+    })
+  );
   await persistSessionState();
 
   const probedBest = await findBestCachedPlexTab();
@@ -792,6 +790,8 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
     if (!state?.isPlaying) {
       willStartPlayback = true;
       effectiveAction = 'play';
+    } else {
+      effectiveAction = 'pause';
     }
   }
 
@@ -867,6 +867,22 @@ chrome.commands.onCommand.addListener(async (command) => {
 });
 
 /**
+ * Allow internal control messages only from extension pages (flyout popup, popout window, options tab),
+ * rejecting messages sent by content scripts inside web pages.
+ */
+function isExtensionPageSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  const extBaseUrl = chrome.runtime.getURL('');
+  if (sender.tab?.url && !sender.tab.url.startsWith(extBaseUrl)) {
+    return false;
+  }
+  if (typeof sender.url === 'string') {
+    return sender.url.startsWith(extBaseUrl);
+  }
+  return !sender.tab;
+}
+
+/**
  * Message Listener: Synchronize state updates, handle popup & options requests
  */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -926,69 +942,81 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'GET_ACTIVE_PLEX_TAB': {
+      if (!isExtensionPageSender(sender)) return;
       (async () => {
-        const allTabs = await chrome.tabs.query({});
-        const tab = await discoverBestPlexTab(allTabs);
-        if (!tab) {
-          const config = await getServerRoutingConfig();
-          let unconfiguredPlexTab = null;
-          for (const t of allTabs) {
-            if (
-              t.url &&
-              isLikelyUnconfiguredPlexUrl(t.url, t.title || '') &&
-              !isConfiguredPlexUrlWithConfig(t.url, config) &&
-              !isKnownDisabledPlexUrlWithConfig(t.url, config)
-            ) {
-              unconfiguredPlexTab = t;
-              break;
+        try {
+          const allTabs = await chrome.tabs.query({});
+          const tab = await discoverBestPlexTab(allTabs);
+          if (!tab) {
+            const config = await getServerRoutingConfig();
+            let unconfiguredPlexTab = null;
+            for (const t of allTabs) {
+              if (
+                t.url &&
+                isLikelyUnconfiguredPlexUrl(t.url, t.title || '') &&
+                !isConfiguredPlexUrlWithConfig(t.url, config) &&
+                !isKnownDisabledPlexUrlWithConfig(t.url, config)
+              ) {
+                unconfiguredPlexTab = t;
+                break;
+              }
+            }
+
+            sendResponse({
+              tab: null,
+              state: null,
+              plexTabs: [],
+              pinnedTabId: pinnedPlexTabId,
+              unconfiguredTab: unconfiguredPlexTab
+                ? { id: unconfiguredPlexTab.id, url: unconfiguredPlexTab.url }
+                : null
+            });
+            return;
+          }
+
+          let state = tabStates.get(tab.id) || null;
+          const hadCachedState = Boolean(state);
+          if (
+            message.forceFresh ||
+            !state ||
+            (state.isPlaying && Date.now() - (state.timestamp || 0) > 400)
+          ) {
+            try {
+              const freshState = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
+              if (freshState) {
+                state = freshState;
+                tabStates.set(tab.id, freshState);
+                if (!hadCachedState) {
+                  await persistSessionState();
+                }
+              }
+            } catch {
+              // Script initializing
             }
           }
 
+          const plexTabs = await listOpenPlexTabs(allTabs);
+          sendResponse({
+            tab: { id: tab.id, title: tab.title, url: tab.url },
+            state,
+            plexTabs,
+            pinnedTabId: pinnedPlexTabId
+          });
+        } catch (err) {
+          console.warn('[Playkeys Background] GET_ACTIVE_PLEX_TAB error:', err);
           sendResponse({
             tab: null,
             state: null,
             plexTabs: [],
-            pinnedTabId: pinnedPlexTabId,
-            unconfiguredTab: unconfiguredPlexTab
-              ? { id: unconfiguredPlexTab.id, url: unconfiguredPlexTab.url }
-              : null
+            pinnedTabId: pinnedPlexTabId
           });
-          return;
         }
-
-        let state = tabStates.get(tab.id) || null;
-        const hadCachedState = Boolean(state);
-        if (
-          message.forceFresh ||
-          !state ||
-          (state.isPlaying && Date.now() - (state.timestamp || 0) > 400)
-        ) {
-          try {
-            const freshState = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
-            if (freshState) {
-              state = freshState;
-              tabStates.set(tab.id, freshState);
-              if (!hadCachedState) {
-                await persistSessionState();
-              }
-            }
-          } catch {
-            // Script initializing
-          }
-        }
-
-        const plexTabs = await listOpenPlexTabs(allTabs);
-        sendResponse({
-          tab: { id: tab.id, title: tab.title, url: tab.url },
-          state,
-          plexTabs,
-          pinnedTabId: pinnedPlexTabId
-        });
       })();
       return true;
     }
 
     case 'SET_PINNED_PLEX_TAB': {
+      if (!isExtensionPageSender(sender)) return;
       (async () => {
         await ensureSessionLoaded();
         const nextId = Number.isInteger(message.tabId) ? message.tabId : null;
@@ -1011,6 +1039,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'EXECUTE_PLAYER_ACTION': {
+      if (!isExtensionPageSender(sender)) return;
       (async () => {
         const targetTabId = Number.isInteger(message.tabId) ? message.tabId : null;
         const result = await dispatchPlayerAction(message.action, message.value, { targetTabId });
@@ -1020,6 +1049,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'FOCUS_PLEX_TAB': {
+      if (!isExtensionPageSender(sender)) return;
       (async () => {
         const targetTabId = message.tabId || (await discoverBestPlexTab())?.id;
         if (targetTabId) {
@@ -1035,6 +1065,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'OPEN_POPOUT_WINDOW': {
+      if (!isExtensionPageSender(sender)) return;
       (async () => {
         const popoutUrl = chrome.runtime.getURL('popup/popup.html?popout=1');
         try {
@@ -1045,14 +1076,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ success: true, reused: true });
             return;
           }
-          const requestedWidth = Number(message.width) || 386;
-          const requestedHeight = Number(message.height) || 619;
-          const created = await chrome.windows.create({
+
+          let savedBounds = null;
+          try {
+            if (chrome.storage.local) {
+              const stored = await chrome.storage.local.get({ popoutBounds: null });
+              savedBounds = stored.popoutBounds || null;
+            }
+          } catch {
+            // Ignore local storage errors
+          }
+
+          const requestedWidth = Number(savedBounds?.width) || Number(message.width) || 386;
+          const requestedHeight = Number(savedBounds?.height) || Number(message.height) || 619;
+          const createOpts = {
             url: popoutUrl,
             type: 'popup',
-            width: Math.max(320, Math.min(600, requestedWidth)),
-            height: Math.max(460, Math.min(720, requestedHeight))
-          });
+            width: Math.max(320, Math.min(900, Math.round(requestedWidth))),
+            height: Math.max(460, Math.min(1100, Math.round(requestedHeight)))
+          };
+          if (Number.isInteger(savedBounds?.left) && Number.isInteger(savedBounds?.top)) {
+            createOpts.left = savedBounds.left;
+            createOpts.top = savedBounds.top;
+          }
+
+          let created;
+          try {
+            created = await chrome.windows.create(createOpts);
+          } catch {
+            // Fallback without saved coordinates if monitor setup changed
+            delete createOpts.left;
+            delete createOpts.top;
+            created = await chrome.windows.create(createOpts);
+          }
           if (created?.id) {
             setTimeout(() => {
               chrome.windows.update(created.id, { focused: true }).catch(() => {});
@@ -1068,6 +1124,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'SYNC_CUSTOM_ORIGINS': {
+      if (!isExtensionPageSender(sender)) return;
       (async () => {
         await ensureSessionLoaded();
         invalidateCustomOriginsCache();
@@ -1164,29 +1221,40 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  const urlToCheck = changeInfo.url || (changeInfo.status === 'complete' ? tab?.url : '');
-  if (!urlToCheck || !/^https?:\/\//i.test(urlToCheck)) {
-    if (!changeInfo.url || !tabStates.has(tabId)) return;
-  }
-
-  await ensureSessionLoaded();
+  if (!changeInfo.url && changeInfo.status !== 'complete') return;
 
   if (changeInfo.url) {
-    const isPlex = await isConfiguredPlexUrl(changeInfo.url);
+    await ensureSessionLoaded();
+    const isPlex = /^https?:\/\//i.test(changeInfo.url) && (await isConfiguredPlexUrl(changeInfo.url));
     if (!isPlex && clearTabState(tabId, { clearPinned: true })) {
       await persistSessionState();
       await refreshGlobalBadge();
     }
   }
 
-  if (changeInfo.status === 'complete' && tab?.url && (await isConfiguredPlexUrl(tab.url))) {
-    await ensureScriptsInjected(tabId);
+  if (changeInfo.status === 'complete' && tab?.url && /^https?:\/\//i.test(tab.url)) {
+    if (await isConfiguredPlexUrl(tab.url)) {
+      await ensureScriptsInjected(tabId);
+    }
   }
 });
+
+async function migrateStoredSyncPrefs() {
+  try {
+    const data = await chrome.storage.sync.get(EXPORT_PREF_DEFAULTS);
+    const patch = findLegacySyncMigrations(data);
+    if (patch) {
+      await chrome.storage.sync.set(patch);
+    }
+  } catch (err) {
+    console.warn('[Playkeys Background] Prefs migration skipped:', err);
+  }
+}
 
 // Initialization on install / browser startup
 chrome.runtime.onInstalled.addListener(async () => {
   console.log('[Playkeys Background] Installed / Updated');
+  await migrateStoredSyncPrefs();
   await updateDynamicContentScripts();
   await injectIntoAllOpenPlexTabs();
   await refreshGlobalBadge();

@@ -9,40 +9,73 @@ export const DEFAULT_CUSTOM_HEX = '#f43f5e';
 export const ACCENT_PRESETS = [
   {
     id: 'ember',
-    label: 'Crimson Ember',
+    label: 'Ember',
     description: 'Rich burnt orange-red default with high contrast.',
     dark: { accent: '#e04f26', hover: '#f2643d', contrast: '#ffffff' },
     light: { accent: '#c83e18', hover: '#e04f26', contrast: '#ffffff' }
   },
   {
     id: 'amber',
-    label: 'Amber Gold',
+    label: 'Amber',
     description: 'Warm golden amber accent inspired by classic media players.',
     dark: { accent: '#f59e0b', hover: '#fbbf24', contrast: '#121316' },
     light: { accent: '#b45309', hover: '#d97706', contrast: '#ffffff' }
   },
   {
     id: 'emerald',
-    label: 'Emerald Green',
+    label: 'Emerald',
     description: 'Crisp vibrant green accent for dark or light setups.',
     dark: { accent: '#10b981', hover: '#34d399', contrast: '#121316' },
     light: { accent: '#059669', hover: '#10b981', contrast: '#ffffff' }
   },
   {
+    id: 'cyan',
+    label: 'Cyan',
+    description: 'Bright aqua cyan accent with clean dark and light contrast.',
+    dark: { accent: '#06b6d4', hover: '#22d3ee', contrast: '#121316' },
+    light: { accent: '#0e7490', hover: '#0891b2', contrast: '#ffffff' }
+  },
+  {
     id: 'cobalt',
-    label: 'Cobalt Blue',
+    label: 'Cobalt',
     description: 'Crisp electric blue accent for dark or light setups.',
     dark: { accent: '#3b82f6', hover: '#60a5fa', contrast: '#ffffff' },
     light: { accent: '#2563eb', hover: '#3b82f6', contrast: '#ffffff' }
   },
   {
     id: 'violet',
-    label: 'Royal Violet',
+    label: 'Violet',
     description: 'Deep studio violet accent with soft ambient glow.',
     dark: { accent: '#8b5cf6', hover: '#a78bfa', contrast: '#ffffff' },
     light: { accent: '#7c3aed', hover: '#8b5cf6', contrast: '#ffffff' }
+  },
+  {
+    id: 'rose',
+    label: 'Rose',
+    description: 'Vibrant rose pink accent for modern dark and light themes.',
+    dark: { accent: '#ec4899', hover: '#f472b6', contrast: '#ffffff' },
+    light: { accent: '#db2777', hover: '#ec4899', contrast: '#ffffff' }
   }
 ];
+
+export const DEFAULT_BACKGROUND_ID = 'blur';
+
+export const VALID_BACKGROUND_IDS = new Set([
+  'blur',
+  'spotlight',
+  'gradient',
+  'solid'
+]);
+
+/**
+ * Normalize a popup background style, migrating legacy 'aura' to 'blur'.
+ * @param {string} rawBackground
+ * @returns {'blur'|'spotlight'|'gradient'|'solid'}
+ */
+export function normalizeBackgroundStyle(rawBackground) {
+  const mapped = rawBackground === 'aura' ? 'blur' : rawBackground;
+  return VALID_BACKGROUND_IDS.has(mapped) ? mapped : DEFAULT_BACKGROUND_ID;
+}
 
 export const VALID_ACCENT_IDS = new Set([
   ...ACCENT_PRESETS.map((p) => p.id),
@@ -129,7 +162,20 @@ export function resolveAccentTokens(accentId, customHex = DEFAULT_CUSTOM_HEX, re
   } else {
     const validHex = normalizeHex(customHex, DEFAULT_CUSTOM_HEX);
     const lum = relativeLuminance(validHex);
-    accent = isLight && lum > 0.62 ? shiftColor(validHex, { r: 0, g: 0, b: 0 }, 0.28) : validHex;
+    if (isLight && lum > 0.45) {
+      // Darken light custom accents iteratively until readable against light/white surfaces
+      let shifted = validHex;
+      for (const step of [0.25, 0.4, 0.55, 0.68]) {
+        shifted = shiftColor(validHex, { r: 0, g: 0, b: 0 }, step);
+        if (relativeLuminance(shifted) <= 0.24) break;
+      }
+      accent = shifted;
+    } else if (!isLight && lum < 0.04) {
+      // Lift ultra-dark custom accents slightly so icons/text remain visible on dark/OLED surfaces
+      accent = shiftColor(validHex, { r: 255, g: 255, b: 255 }, 0.22);
+    } else {
+      accent = validHex;
+    }
     hover = isLight
       ? shiftColor(accent, { r: 0, g: 0, b: 0 }, 0.14)
       : shiftColor(accent, { r: 255, g: 255, b: 255 }, 0.18);
@@ -162,4 +208,38 @@ export function applyAccentToRoot(accentId, customHex = DEFAULT_CUSTOM_HEX, reso
   rootStyle.setProperty('--accent-subtle', tokens.subtle);
   rootStyle.setProperty('--accent-glow', tokens.glow);
   rootStyle.setProperty('--border-active', tokens.borderActive);
+}
+
+/**
+ * Resolve 'auto'|'dark'|'light'|'black' against system color scheme.
+ * @param {string} themePref
+ * @param {boolean} prefersDark
+ * @returns {'dark'|'light'|'black'}
+ */
+export function resolveThemeName(themePref, prefersDark = true) {
+  if (themePref === 'auto') return prefersDark ? 'dark' : 'light';
+  return ['dark', 'light', 'black'].includes(themePref) ? themePref : 'dark';
+}
+
+/**
+ * Cache resolved theme, background, and accent tokens in localStorage for pre-paint theme-init.js.
+ * @param {{ popupTheme: string, popupBackground: string, accentColor: string, customAccentHex: string }} prefs
+ * @param {boolean} prefersDark
+ */
+export function persistThemeCache({ popupTheme, popupBackground, accentColor, customAccentHex }, prefersDark = true) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const resolvedTheme = resolveThemeName(popupTheme, prefersDark);
+    const tokens = resolveAccentTokens(accentColor, customAccentHex, resolvedTheme);
+    localStorage.setItem(
+      'playkeys_theme_cache',
+      JSON.stringify({
+        popupTheme: ['auto', 'dark', 'light', 'black'].includes(popupTheme) ? popupTheme : 'dark',
+        popupBackground: normalizeBackgroundStyle(popupBackground),
+        tokens
+      })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
 }
