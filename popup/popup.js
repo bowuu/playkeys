@@ -5,7 +5,12 @@
  * and player control dispatching.
  */
 
-import { normalizeServerInput, saveCustomServer } from '../shared/servers.js';
+import {
+  formatHostDisplay,
+  getPatternPermissionMap,
+  normalizeServerInput,
+  saveCustomServer
+} from '../shared/servers.js';
 import {
   DEFAULT_ACCENT_ID,
   DEFAULT_CUSTOM_HEX,
@@ -16,7 +21,12 @@ import {
 } from '../shared/accents.js';
 import {
   DEFAULT_POPUP_SHORTCUTS,
+  DEFAULT_SEEK_STEP,
+  DEFAULT_VOLUME_STEP,
+  SEEK_STEP_OPTIONS,
+  VOLUME_STEP_OPTIONS,
   resolvePopupShortcuts,
+  resolveStepOption,
   serializeKeyEvent
 } from '../shared/shortcuts.js';
 
@@ -81,7 +91,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const trackArtist = document.getElementById('trackArtist');
   const trackAlbum = document.getElementById('trackAlbum');
   const qualityPillRow = document.getElementById('qualityPillRow');
-  const qualityPill = document.getElementById('qualityPill');
+  const qualityPillVideo = document.getElementById('qualityPillVideo');
+  const qualityPillAudio = document.getElementById('qualityPillAudio');
 
   // Rating Controls
   const ratingSection = document.getElementById('ratingSection');
@@ -154,12 +165,14 @@ document.addEventListener('DOMContentLoaded', () => {
   let currentState = null;
   let detectedTab = null;
   let availablePlexTabs = [];
+  let pinnedTabId = null;
   let launchableServers = [
     { id: 'builtin', name: 'Plex Web', host: 'app.plex.tv', url: 'https://app.plex.tv/desktop' }
   ];
   let defaultLaunchServer = launchableServers[0];
   let isUserScrubbing = false;
   let isPointerScrubbing = false;
+  let lastPointerScrubEndAt = 0;
   let isUserAdjustingVolume = false;
   let isPointerAdjustingVolume = false;
   let volumeLockUntil = 0;
@@ -173,6 +186,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let customAccentHex = DEFAULT_CUSTOM_HEX;
   let popupBackground = 'aura';
   let popupShortcuts = { ...DEFAULT_POPUP_SHORTCUTS };
+  let seekStepSeconds = DEFAULT_SEEK_STEP;
+  let volumeStepPercent = DEFAULT_VOLUME_STEP;
   const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
   let hoverRating = null;
   let activeViewTab = 'player';
@@ -664,25 +679,37 @@ document.addEventListener('DOMContentLoaded', () => {
     updateMetaBounce(trackAlbum);
   }
 
-  function formatHostDisplay(urlStr, fallback = 'Plex Web') {
-    try {
-      const url = new URL(urlStr);
-      return url.port ? `${url.hostname}:${url.port}` : url.hostname.replace('www.', '');
-    } catch {
-      return fallback;
+  function setPillFields(pillEl, parts = []) {
+    pillEl.replaceChildren();
+    for (const part of parts) {
+      const span = document.createElement('span');
+      span.className = 'quality-field';
+      span.textContent = part;
+      pillEl.appendChild(span);
     }
+    pillEl.classList.toggle('hidden', parts.length === 0);
+  }
+
+  function renderQualityPill(videoParts = [], audioParts = []) {
+    if (!qualityPillRow || !qualityPillVideo || !qualityPillAudio) return;
+    setPillFields(qualityPillVideo, videoParts);
+    setPillFields(qualityPillAudio, audioParts);
+    qualityPillRow.classList.toggle('hidden', videoParts.length === 0 && audioParts.length === 0);
   }
 
   /**
    * Render state into UI
    */
-  function renderState(tab, state, unconfigured, plexTabs = null) {
+  function renderState(tab, state, unconfigured, plexTabs = null, nextPinnedTabId = undefined) {
     const prevTabId = activeTab?.id ?? null;
     activeTab = tab;
     currentState = state;
     detectedTab = unconfigured;
     if (Array.isArray(plexTabs)) {
       availablePlexTabs = plexTabs;
+    }
+    if (nextPinnedTabId !== undefined) {
+      pinnedTabId = Number.isInteger(nextPinnedTabId) ? nextPinnedTabId : null;
     }
 
     if (prevTabId !== null && (!tab || tab.id !== prevTabId)) {
@@ -791,8 +818,7 @@ document.addEventListener('DOMContentLoaded', () => {
       trackAlbum.removeAttribute('role');
       trackAlbum.removeAttribute('tabindex');
       trackAlbum.removeAttribute('aria-label');
-      if (qualityPill) qualityPill.textContent = '';
-      if (qualityPillRow) qualityPillRow.classList.add('hidden');
+      if (qualityPillRow) renderQualityPill('', '');
       updateArtwork('');
       renderRating(null);
       renderTimeLabels(0, 0);
@@ -847,20 +873,20 @@ document.addEventListener('DOMContentLoaded', () => {
       trackAlbum.removeAttribute('aria-label');
     }
 
-    const qualityParts = [];
+    const videoParts = [];
+    const audioParts = [];
     if (state.hasMedia) {
-      if (state.videoCodec && state.audioCodec) {
-        qualityParts.push(state.videoCodec, state.audioCodec);
+      if (state.videoCodec) {
+        videoParts.push(state.videoCodec);
+        if (state.videoHeight > 0) videoParts.push(`${state.videoHeight}p`);
+        if (state.audioCodec) audioParts.push(state.audioCodec);
+        if (state.audioBitrate > 0) audioParts.push(`${state.audioBitrate} kbps`);
       } else {
-        if (state.audioCodec) qualityParts.push(state.audioCodec);
-        if (state.bitrate > 0) qualityParts.push(`${state.bitrate} kbps`);
+        if (state.audioCodec) audioParts.push(state.audioCodec);
+        if (state.bitrate > 0) audioParts.push(`${state.bitrate} kbps`);
       }
     }
-    const qualityText = qualityParts.join(' \u2022 ');
-    if (qualityPill && qualityPillRow) {
-      qualityPill.textContent = qualityText;
-      qualityPillRow.classList.toggle('hidden', !qualityText);
-    }
+    renderQualityPill(videoParts, audioParts);
 
     updateArtwork(state.artworkUrl);
     renderRating(state);
@@ -1019,12 +1045,18 @@ document.addEventListener('DOMContentLoaded', () => {
         forceFresh
       });
       if (response) {
-        renderState(response.tab, response.state, response.unconfiguredTab, response.plexTabs);
+        renderState(
+          response.tab,
+          response.state,
+          response.unconfiguredTab,
+          response.plexTabs,
+          response.pinnedTabId
+        );
       } else {
-        renderState(null, null, null);
+        renderState(null, null, null, null, null);
       }
     } catch {
-      renderState(null, null, null);
+      renderState(null, null, null, null, null);
     }
   }
 
@@ -1140,7 +1172,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   seekBar.addEventListener('change', async () => {
-    if (!isPointerScrubbing) {
+    if (!isPointerScrubbing && performance.now() - lastPointerScrubEndAt > 120) {
       isUserScrubbing = false;
       await commitSeekPercent(parseFloat(seekBar.value) || 0);
     }
@@ -1148,6 +1180,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const endScrubbing = async () => {
     if (isPointerScrubbing || isUserScrubbing) {
+      lastPointerScrubEndAt = performance.now();
       isPointerScrubbing = false;
       isUserScrubbing = false;
       seekBarWrapper.classList.remove('scrubbing');
@@ -1162,10 +1195,10 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('blur', endScrubbing);
 
   // Handle Controls Click Events
-  async function dispatchAndRefresh(action, delayMs = 180) {
+  async function dispatchAndRefresh(action, delayMs = 180, value = null) {
     actionRefreshLockUntil = Date.now() + 900;
     try {
-      await sendPlayerAction(action);
+      await sendPlayerAction(action, value);
     } finally {
       setTimeout(() => {
         actionRefreshLockUntil = 0;
@@ -1182,6 +1215,7 @@ document.addEventListener('DOMContentLoaded', () => {
           playbackAnchorTime + Math.max(0, (performance.now() - playbackAnchorPerf) / 1000)
         );
       }
+      currentState.timestamp = Date.now();
       currentState.isPlaying = !currentState.isPlaying;
       currentState.isPaused = !currentState.isPlaying;
       renderState(activeTab, currentState, detectedTab);
@@ -1319,8 +1353,85 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   };
 
+  /**
+   * Bind shared menu-popover behavior: toggle, arrow/home/end keyboard nav, Tab/Escape/outside-click close
+   */
+  function bindMenuPopover({
+    container,
+    triggerBtn,
+    popover,
+    itemSelector,
+    canOpen = () => true,
+    onBeforeOpen = null,
+    toggleActiveClass = false,
+    focusSelector = null
+  }) {
+    if (!container || !triggerBtn || !popover) return () => {};
+
+    const setOpen = (open) => {
+      if (open && !canOpen()) return;
+      if (open && onBeforeOpen) onBeforeOpen();
+      popover.classList.toggle('hidden', !open);
+      if (toggleActiveClass) triggerBtn.classList.toggle('active', open);
+      triggerBtn.setAttribute('aria-expanded', String(open));
+      if (open) {
+        const focusTarget =
+          (focusSelector && popover.querySelector(focusSelector)) ||
+          popover.querySelector(itemSelector);
+        if (focusTarget) focusTarget.focus();
+      }
+    };
+
+    popover.addEventListener('keydown', (e) => {
+      const items = Array.from(popover.querySelectorAll(itemSelector));
+      if (!items.length) return;
+      const curIdx = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        items[(curIdx + 1 + items.length) % items.length].focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(curIdx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      } else if (e.key === 'Tab') {
+        setOpen(false);
+      }
+    });
+
+    triggerBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const isOpen = !popover.classList.contains('hidden');
+      setOpen(!isOpen);
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!container.contains(e.target)) {
+        setOpen(false);
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !popover.classList.contains('hidden')) {
+        const wasFocusedInside = container.contains(document.activeElement);
+        setOpen(false);
+        if (wasFocusedInside) {
+          triggerBtn.focus();
+        }
+      }
+    });
+
+    return setOpen;
+  }
+
   // Header Connection Split Control: Badge focuses active tab; Caret switches applet tab
   if (headerConnectionControl && connectionBadge && btnTabSwitcher && tabSwitcherPopover) {
+    let setTabSwitcherOpen = () => {};
+
     const renderTabSwitcherList = () => {
       tabSwitcherPopover.innerHTML = '';
       availablePlexTabs.forEach((t) => {
@@ -1372,43 +1483,38 @@ document.addEventListener('DOMContentLoaded', () => {
 
         tabSwitcherPopover.appendChild(btn);
       });
+
+      if (pinnedTabId !== null && availablePlexTabs.some((t) => t.id === pinnedTabId)) {
+        const divider = document.createElement('div');
+        divider.className = 'tab-switcher-divider';
+        divider.setAttribute('role', 'separator');
+        tabSwitcherPopover.appendChild(divider);
+
+        const autoBtn = document.createElement('button');
+        autoBtn.type = 'button';
+        autoBtn.className = 'tab-switcher-item tab-switcher-reset';
+        autoBtn.setAttribute('role', 'menuitem');
+        autoBtn.textContent = 'Auto-select active tab';
+        autoBtn.addEventListener('click', async () => {
+          setTabSwitcherOpen(false);
+          await chrome.runtime.sendMessage({ type: 'SET_PINNED_PLEX_TAB', tabId: null });
+          await refreshActiveTab(true);
+        });
+        tabSwitcherPopover.appendChild(autoBtn);
+      }
     };
 
-    const setTabSwitcherOpen = (open) => {
-      if (open && availablePlexTabs.length <= 1) return;
-      if (open) {
+    setTabSwitcherOpen = bindMenuPopover({
+      container: headerConnectionControl,
+      triggerBtn: btnTabSwitcher,
+      popover: tabSwitcherPopover,
+      itemSelector: '.tab-switcher-item',
+      canOpen: () => availablePlexTabs.length > 1,
+      toggleActiveClass: true,
+      focusSelector: '.tab-switcher-item.active',
+      onBeforeOpen: () => {
         renderTabSwitcherList();
         closeVolumePopover();
-      }
-      tabSwitcherPopover.classList.toggle('hidden', !open);
-      btnTabSwitcher.classList.toggle('active', open);
-      btnTabSwitcher.setAttribute('aria-expanded', String(open));
-      if (open) {
-        const focusTarget =
-          tabSwitcherPopover.querySelector('.tab-switcher-item.active') ||
-          tabSwitcherPopover.querySelector('.tab-switcher-item');
-        if (focusTarget) focusTarget.focus();
-      }
-    };
-
-    tabSwitcherPopover.addEventListener('keydown', (e) => {
-      const items = Array.from(tabSwitcherPopover.querySelectorAll('.tab-switcher-item'));
-      if (!items.length) return;
-      const curIdx = items.indexOf(document.activeElement);
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        items[(curIdx + 1 + items.length) % items.length].focus();
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        items[(curIdx - 1 + items.length) % items.length].focus();
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        items[0].focus();
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        items[items.length - 1].focus();
-      } else if (e.key === 'Tab') {
-        setTabSwitcherOpen(false);
       }
     });
 
@@ -1416,28 +1522,6 @@ document.addEventListener('DOMContentLoaded', () => {
       setTabSwitcherOpen(false);
       if (activeTab && activeTab.id) {
         chrome.runtime.sendMessage({ type: 'FOCUS_PLEX_TAB', tabId: activeTab.id });
-      }
-    });
-
-    btnTabSwitcher.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const isOpen = !tabSwitcherPopover.classList.contains('hidden');
-      setTabSwitcherOpen(!isOpen);
-    });
-
-    document.addEventListener('click', (e) => {
-      if (!headerConnectionControl.contains(e.target)) {
-        setTabSwitcherOpen(false);
-      }
-    });
-
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !tabSwitcherPopover.classList.contains('hidden')) {
-        const wasFocusedInside = headerConnectionControl.contains(document.activeElement);
-        setTabSwitcherOpen(false);
-        if (wasFocusedInside) {
-          btnTabSwitcher.focus();
-        }
       }
     });
   }
@@ -1536,16 +1620,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function setLaunchMenuOpen(open) {
-    if (!launchServerPopover || !btnLaunchMenu) return;
-    if (open && launchableServers.length <= 1) return;
-    launchServerPopover.classList.toggle('hidden', !open);
-    btnLaunchMenu.setAttribute('aria-expanded', String(open));
-    if (open) {
-      const firstItem = launchServerPopover.querySelector('.launch-server-item');
-      if (firstItem) firstItem.focus();
-    }
-  }
+  let setLaunchMenuOpen = () => {};
 
   function renderLaunchServers() {
     if (!openPlexWebBtn) return;
@@ -1617,16 +1692,12 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       const builtinEnabled = data.builtinServerEnabled !== false;
       const customList = Array.isArray(data.customServers) ? data.customServers : [];
+      const enabledServers = customList.filter((srv) => srv?.pattern && srv.enabled !== false);
+      const permMap = await getPatternPermissionMap(enabledServers);
       const authorized = [];
 
-      for (const srv of customList) {
-        if (!srv?.pattern || srv.enabled === false) continue;
-        try {
-          const ok = await chrome.permissions.contains({ origins: [srv.pattern] });
-          if (!ok) continue;
-        } catch {
-          continue;
-        }
+      for (const srv of enabledServers) {
+        if (!permMap.get(srv.pattern)) continue;
         const launchUrl = srv.displayUrl || srv.pattern.replace(/\*$/, '');
         if (!/^https?:\/\//i.test(launchUrl)) continue;
         authorized.push({
@@ -1655,47 +1726,12 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   if (btnLaunchMenu && launchServerPopover && launchSplitGroup) {
-    btnLaunchMenu.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const isOpen = !launchServerPopover.classList.contains('hidden');
-      setLaunchMenuOpen(!isOpen);
-    });
-
-    launchServerPopover.addEventListener('keydown', (e) => {
-      const items = Array.from(launchServerPopover.querySelectorAll('.launch-server-item'));
-      if (!items.length) return;
-      const curIdx = items.indexOf(document.activeElement);
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        items[(curIdx + 1 + items.length) % items.length].focus();
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        items[(curIdx - 1 + items.length) % items.length].focus();
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        items[0].focus();
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        items[items.length - 1].focus();
-      } else if (e.key === 'Tab') {
-        setLaunchMenuOpen(false);
-      }
-    });
-
-    document.addEventListener('click', (e) => {
-      if (!launchSplitGroup.contains(e.target)) {
-        setLaunchMenuOpen(false);
-      }
-    });
-
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !launchServerPopover.classList.contains('hidden')) {
-        const wasFocusedInside = launchSplitGroup.contains(document.activeElement);
-        setLaunchMenuOpen(false);
-        if (wasFocusedInside) {
-          btnLaunchMenu.focus();
-        }
-      }
+    setLaunchMenuOpen = bindMenuPopover({
+      container: launchSplitGroup,
+      triggerBtn: btnLaunchMenu,
+      popover: launchServerPopover,
+      itemSelector: '.launch-server-item',
+      canOpen: () => launchableServers.length > 1
     });
   }
 
@@ -1746,8 +1782,17 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function formatDurationSummary(totalSeconds) {
+    if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '';
+    const mins = Math.round(totalSeconds / 60);
+    if (mins < 60) return `${Math.max(1, mins)}m`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+  }
+
   /**
-   * Update queue meta subtitle with optional filtered count
+   * Update queue meta subtitle with optional filtered count & total duration
    */
   function updateQueueMetaText(visibleCount = null) {
     if (!currentQueue || !Array.isArray(currentQueue.items) || currentQueue.items.length === 0) {
@@ -1755,11 +1800,13 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     const totalCount = currentQueue.totalCount || currentQueue.items.length;
+    const totalSeconds = currentQueue.items.reduce((sum, it) => sum + (Number(it.duration) || 0), 0);
+    const durationSuffix = totalSeconds > 0 ? ` • ${formatDurationSummary(totalSeconds)}` : '';
     const shuffledSuffix = currentQueue.shuffled ? ' • Shuffled' : '';
     if (visibleCount !== null && queueFilterQuery.trim()) {
       queueMeta.textContent = `${visibleCount.toLocaleString()} of ${totalCount.toLocaleString()} item${totalCount === 1 ? '' : 's'}${shuffledSuffix}`;
     } else {
-      queueMeta.textContent = `${totalCount.toLocaleString()} item${totalCount === 1 ? '' : 's'}${shuffledSuffix}`;
+      queueMeta.textContent = `${totalCount.toLocaleString()} item${totalCount === 1 ? '' : 's'}${durationSuffix}${shuffledSuffix}`;
     }
   }
 
@@ -1847,6 +1894,7 @@ document.addEventListener('DOMContentLoaded', () => {
       rowBtn.type = 'button';
       rowBtn.className = `queue-item${isSelected ? ' active' : ''}`;
       rowBtn.dataset.itemId = String(item.playQueueItemID);
+      rowBtn.dataset.itemIndex = String(index);
       rowBtn.dataset.searchText = `${item.title || ''} ${item.artist || ''} ${item.album || ''}`.toLowerCase();
       if (isSelected) {
         rowBtn.setAttribute('aria-current', 'true');
@@ -1889,36 +1937,6 @@ document.addEventListener('DOMContentLoaded', () => {
       rowBtn.appendChild(info);
       if (durEl.textContent) rowBtn.appendChild(durEl);
 
-      rowBtn.addEventListener('click', async () => {
-        rowBtn.disabled = true;
-        actionRefreshLockUntil = Date.now() + 1200;
-        const res = await sendPlayerAction('playQueueItem', {
-          playQueueItemID: item.playQueueItemID,
-          title: item.title,
-          artist: item.artist,
-          album: item.album,
-          index
-        });
-        rowBtn.disabled = false;
-
-        if (res?.success) {
-          if (res.queue) {
-            renderQueue(res.queue);
-          } else if (currentQueue) {
-            currentQueue.selectedItemID = item.playQueueItemID;
-            renderQueue(currentQueue);
-          }
-          setTimeout(() => {
-            actionRefreshLockUntil = 0;
-            refreshActiveTab(true);
-          }, 350);
-        } else {
-          actionRefreshLockUntil = 0;
-          console.warn('[Playkeys Popup] Failed to switch queue item:', res?.error || item.title);
-          loadQueue(true);
-        }
-      });
-
       fragment.appendChild(rowBtn);
     });
 
@@ -1940,6 +1958,42 @@ document.addEventListener('DOMContentLoaded', () => {
       queueList.scrollTop = prevScrollTop;
     }
   }
+
+  queueList.addEventListener('click', async (e) => {
+    const rowBtn = e.target.closest('.queue-item');
+    if (!rowBtn || rowBtn.disabled || !currentQueue?.items) return;
+    const index = Number(rowBtn.dataset.itemIndex);
+    const item = Number.isInteger(index) ? currentQueue.items[index] : null;
+    if (!item) return;
+
+    rowBtn.disabled = true;
+    actionRefreshLockUntil = Date.now() + 1200;
+    const res = await sendPlayerAction('playQueueItem', {
+      playQueueItemID: item.playQueueItemID,
+      title: item.title,
+      artist: item.artist,
+      album: item.album,
+      index
+    });
+    rowBtn.disabled = false;
+
+    if (res?.success) {
+      if (res.queue) {
+        renderQueue(res.queue);
+      } else if (currentQueue) {
+        currentQueue.selectedItemID = item.playQueueItemID;
+        renderQueue(currentQueue);
+      }
+      setTimeout(() => {
+        actionRefreshLockUntil = 0;
+        refreshActiveTab(true);
+      }, 350);
+    } else {
+      actionRefreshLockUntil = 0;
+      console.warn('[Playkeys Popup] Failed to switch queue item:', res?.error || item.title);
+      loadQueue(true);
+    }
+  });
 
   /**
    * Fetch Play Queue from the active Plex tab
@@ -2092,10 +2146,10 @@ document.addEventListener('DOMContentLoaded', () => {
         dispatchAndRefresh('previous', 250);
         break;
       case 'volumeUp':
-        dispatchAndRefresh('volumeUp', 120);
+        dispatchAndRefresh('volumeUp', 120, volumeStepPercent / 100);
         break;
       case 'volumeDown':
-        dispatchAndRefresh('volumeDown', 120);
+        dispatchAndRefresh('volumeDown', 120, volumeStepPercent / 100);
         break;
       case 'toggleMute':
         dispatchAndRefresh('toggleMute', 150);
@@ -2107,10 +2161,10 @@ document.addEventListener('DOMContentLoaded', () => {
         dispatchAndRefresh('toggleRepeat', 200);
         break;
       case 'seekForward':
-        sendPlayerAction('seekBy', 10).then(() => setTimeout(() => refreshActiveTab(true), 150));
+        sendPlayerAction('seekBy', seekStepSeconds).then(() => setTimeout(() => refreshActiveTab(true), 150));
         break;
       case 'seekBack':
-        sendPlayerAction('seekBy', -10).then(() => setTimeout(() => refreshActiveTab(true), 150));
+        sendPlayerAction('seekBy', -seekStepSeconds).then(() => setTimeout(() => refreshActiveTab(true), 150));
         break;
     }
   });
@@ -2120,7 +2174,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!message) return;
 
     if (message.type === 'PLEX_QUEUE_UPDATE') {
-      if (!sender.tab || !activeTab || sender.tab.id === activeTab.id) {
+      if (sender.tab && activeTab && sender.tab.id === activeTab.id) {
         renderQueue(message.queue || null);
       }
       return;
@@ -2168,6 +2222,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (changes.popupShortcuts) {
       popupShortcuts = resolvePopupShortcuts(changes.popupShortcuts.newValue);
+    }
+    if (changes.seekStepSeconds) {
+      seekStepSeconds = resolveStepOption(
+        changes.seekStepSeconds.newValue,
+        SEEK_STEP_OPTIONS,
+        DEFAULT_SEEK_STEP
+      );
+    }
+    if (changes.volumeStepPercent) {
+      volumeStepPercent = resolveStepOption(
+        changes.volumeStepPercent.newValue,
+        VOLUME_STEP_OPTIONS,
+        DEFAULT_VOLUME_STEP
+      );
     }
     if (changes.customServers || changes.defaultLaunchServerId || changes.builtinServerEnabled) {
       loadLaunchableServers();
@@ -2226,12 +2294,24 @@ document.addEventListener('DOMContentLoaded', () => {
       popupBackground: 'aura',
       ratingMode: 'half_stars',
       progressBarStyle: 'squiggle',
-      popupShortcuts: DEFAULT_POPUP_SHORTCUTS
+      popupShortcuts: DEFAULT_POPUP_SHORTCUTS,
+      seekStepSeconds: DEFAULT_SEEK_STEP,
+      volumeStepPercent: DEFAULT_VOLUME_STEP
     })
     .then((data) => {
       accentColor = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
       customAccentHex = normalizeHex(data.customAccentHex, DEFAULT_CUSTOM_HEX);
       popupShortcuts = resolvePopupShortcuts(data.popupShortcuts);
+      seekStepSeconds = resolveStepOption(
+        data.seekStepSeconds,
+        SEEK_STEP_OPTIONS,
+        DEFAULT_SEEK_STEP
+      );
+      volumeStepPercent = resolveStepOption(
+        data.volumeStepPercent,
+        VOLUME_STEP_OPTIONS,
+        DEFAULT_VOLUME_STEP
+      );
       applyPopupTheme(data.popupTheme);
       applyPopupBackground(data.popupBackground);
       ratingMode = data.ratingMode || 'half_stars';
@@ -2245,6 +2325,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!document.hidden && Date.now() >= actionRefreshLockUntil) {
       refreshActiveTab(true);
     }
-  }, 2500);
+  }, 5000);
   refreshActiveTab(true).then(() => loadQueue(false));
 });

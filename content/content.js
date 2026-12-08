@@ -22,6 +22,8 @@
   let domObserver = null;
 
   const MEDIA_EVENTS = ['play', 'pause', 'volumechange', 'ended', 'loadedmetadata', 'seeked'];
+  const postTargetOrigin =
+    window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
 
   /**
    * Check whether the extension runtime context is still valid
@@ -127,7 +129,7 @@
           value,
           requestId
         },
-        '*'
+        postTargetOrigin
       );
 
       timeoutId = setTimeout(() => {
@@ -257,16 +259,23 @@
     };
 
     const selectors = selectorMatrix[buttonType] || [];
-    for (const sel of selectors) {
-      try {
-        const matches = Array.from(document.querySelectorAll(sel));
-        for (const el of matches) {
-          if (el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0)) {
-            return el;
+    const playerRoots = Array.from(
+      document.querySelectorAll('[class*="PlayerControls-"], [class*="PlayerContainer-"]')
+    );
+    const searchRoots = playerRoots.length > 0 ? [...playerRoots, document] : [document];
+
+    for (const root of searchRoots) {
+      for (const sel of selectors) {
+        try {
+          const matches = Array.from(root.querySelectorAll(sel));
+          for (const el of matches) {
+            if (el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0)) {
+              return el;
+            }
           }
+        } catch {
+          // Ignore unsupported selector
         }
-      } catch {
-        // Ignore unsupported selector
       }
     }
     return null;
@@ -452,9 +461,18 @@
     const repeatBtn = findButton('repeat');
     if (repeatBtn) {
       const ariaLabel = (repeatBtn.getAttribute('aria-label') || '').toLowerCase();
-      const ariaChecked = repeatBtn.getAttribute('aria-checked');
-      if (ariaChecked === 'true' || repeatBtn.className.includes('Active')) {
-        repeatMode = ariaLabel.includes('one') ? 'one' : 'all';
+      const testId = (repeatBtn.getAttribute('data-testid') || '').toLowerCase();
+      const isRepeatActive =
+        repeatBtn.getAttribute('aria-checked') === 'true' ||
+        repeatBtn.getAttribute('aria-pressed') === 'true' ||
+        repeatBtn.classList.contains('active') ||
+        repeatBtn.getAttribute('data-is-active') === 'true' ||
+        repeatBtn.className.includes('Active');
+      if (isRepeatActive) {
+        repeatMode =
+          ariaLabel.includes('one') || /\b1\b/.test(ariaLabel) || testId.includes('one')
+            ? 'one'
+            : 'all';
       }
     }
 
@@ -495,6 +513,11 @@
       audioCodec: bridgeMetadata?.audioCodec || '',
       videoCodec: bridgeMetadata?.videoCodec || '',
       bitrate: Number(bridgeMetadata?.bitrate) || 0,
+      audioBitrate: Number(bridgeMetadata?.audioBitrate) || 0,
+      bitDepth: Number(bridgeMetadata?.bitDepth) || 0,
+      samplingRate: Number(bridgeMetadata?.samplingRate) || 0,
+      channels: Number(bridgeMetadata?.channels) || 0,
+      videoHeight: Number(bridgeMetadata?.videoHeight) || 0,
       pageUrl: window.location.href,
       timestamp: Date.now()
     };
@@ -525,6 +548,11 @@
       lastBroadcastState.audioCodec === state.audioCodec &&
       lastBroadcastState.videoCodec === state.videoCodec &&
       lastBroadcastState.bitrate === state.bitrate &&
+      lastBroadcastState.audioBitrate === state.audioBitrate &&
+      lastBroadcastState.bitDepth === state.bitDepth &&
+      lastBroadcastState.samplingRate === state.samplingRate &&
+      lastBroadcastState.channels === state.channels &&
+      lastBroadcastState.videoHeight === state.videoHeight &&
       lastBroadcastState.isShuffle === state.isShuffle &&
       lastBroadcastState.repeatMode === state.repeatMode &&
       lastBroadcastState.canRate === state.canRate &&
@@ -740,20 +768,24 @@
       return { success: false };
     },
 
-    async volumeUp() {
+    async volumeUp(step = 0.05) {
       const current = getCurrentVolumeLevel();
       if (current !== null) {
-        const nextVol = Math.min(1, Math.round((current + 0.05) * 100) / 100);
+        const parsed = parseFloat(step);
+        const delta = Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : 0.05;
+        const nextVol = Math.min(1, Math.round((current + delta) * 100) / 100);
         await actions.setVolume(nextVol);
         return { success: true, volume: nextVol };
       }
       return { success: false };
     },
 
-    async volumeDown() {
+    async volumeDown(step = 0.05) {
       const current = getCurrentVolumeLevel();
       if (current !== null) {
-        const nextVol = Math.max(0, Math.round((current - 0.05) * 100) / 100);
+        const parsed = parseFloat(step);
+        const delta = Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : 0.05;
+        const nextVol = Math.max(0, Math.round((current - delta) * 100) / 100);
         await actions.setVolume(nextVol);
         return { success: true, volume: nextVol };
       }
@@ -919,7 +951,7 @@
       teardown();
       window.postMessage(
         { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
-        '*'
+        postTargetOrigin
       );
       sendResponse({ disabled: true });
       return;
@@ -941,7 +973,7 @@
    * Observe DOM mutations (debounced) for dynamically mounted media or control bars
    */
   function setupDOMObserver() {
-    const targetNode = document.body || document.documentElement;
+    const targetNode = document.querySelector('#plex') || document.body || document.documentElement;
     if (!targetNode) return;
 
     domObserver = new MutationObserver(() => {
@@ -1009,7 +1041,7 @@
         teardown();
         window.postMessage(
           { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
-          '*'
+          postTargetOrigin
         );
         return;
       }

@@ -5,6 +5,21 @@
  */
 
 /**
+ * Format a server or tab URL into a compact host[:port] label.
+ * @param {string} urlStr
+ * @param {string} fallback
+ * @returns {string}
+ */
+export function formatHostDisplay(urlStr, fallback = 'Plex Web') {
+  try {
+    const url = new URL(urlStr);
+    return url.port ? `${url.hostname}:${url.port}` : url.hostname.replace(/^www\./, '');
+  } catch {
+    return fallback;
+  }
+}
+
+/**
  * Check whether a URL points to the built-in Plex Web app (app.plex.tv).
  * @param {string} url
  * @returns {boolean}
@@ -147,11 +162,16 @@ export async function saveCustomServer(normalized) {
     origins.push(normalized.pattern);
   }
 
-  const existingIndex = servers.findIndex((s) => s.pattern === normalized.pattern);
+  const existingIndex = servers.findIndex((s) =>
+    s.displayUrl && normalized.displayUrl
+      ? s.displayUrl === normalized.displayUrl
+      : s.pattern === normalized.pattern
+  );
   if (existingIndex !== -1) {
     const existing = servers[existingIndex];
     const updatedServer = {
       ...existing,
+      pattern: normalized.pattern,
       displayName: normalized.displayName,
       displayUrl: normalized.displayUrl,
       name: `Custom Server (${normalized.displayName})`,
@@ -163,7 +183,7 @@ export async function saveCustomServer(normalized) {
   }
 
   const newServer = {
-    id: 'srv_' + Date.now(),
+    id: `srv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     pattern: normalized.pattern,
     displayName: normalized.displayName,
     displayUrl: normalized.displayUrl,
@@ -175,4 +195,34 @@ export async function saveCustomServer(normalized) {
   servers.push(newServer);
   await chrome.storage.sync.set({ customServers: servers, customOrigins: origins });
   return { added: true, updated: false, server: newServer };
+}
+
+/**
+ * Check runtime origin permissions once per unique pattern for a list of servers.
+ * @param {Array<{ pattern?: string }>} servers
+ * @returns {Promise<Map<string, boolean>>}
+ */
+export async function getPatternPermissionMap(servers) {
+  const permissionByPattern = new Map();
+  if (!Array.isArray(servers) || !chrome.permissions?.contains) {
+    return permissionByPattern;
+  }
+
+  const uniquePatterns = new Set();
+  for (const srv of servers) {
+    if (srv?.pattern) uniquePatterns.add(srv.pattern);
+  }
+
+  await Promise.all(
+    Array.from(uniquePatterns).map(async (pattern) => {
+      try {
+        const ok = await chrome.permissions.contains({ origins: [pattern] });
+        permissionByPattern.set(pattern, Boolean(ok));
+      } catch {
+        permissionByPattern.set(pattern, false);
+      }
+    })
+  );
+
+  return permissionByPattern;
 }

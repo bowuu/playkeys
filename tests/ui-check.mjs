@@ -205,7 +205,12 @@ function buildChromeMockScript(scenario) {
     hasMedia: scenario.hasMedia !== false,
     isPlaying: scenario.isPlaying ?? true,
     audioCodec: scenario.audioCodec ?? 'MP3',
+    videoCodec: scenario.videoCodec ?? '',
     bitrate: scenario.bitrate ?? 274,
+    audioBitrate: scenario.audioBitrate ?? 0,
+    bitDepth: scenario.bitDepth ?? 0,
+    samplingRate: scenario.samplingRate ?? 0,
+    videoHeight: scenario.videoHeight ?? 0,
     artworkUrl: scenario.artworkUrl ?? SAMPLE_ARTWORK_URL,
   });
 
@@ -245,7 +250,11 @@ function buildChromeMockScript(scenario) {
       userRating: CFG.userRating,
       audioCodec: CFG.audioCodec,
       bitrate: CFG.bitrate,
-      videoCodec: '',
+      audioBitrate: CFG.audioBitrate,
+      bitDepth: CFG.bitDepth,
+      samplingRate: CFG.samplingRate,
+      videoHeight: CFG.videoHeight,
+      videoCodec: CFG.videoCodec,
     };
 
     window.chrome = {
@@ -470,6 +479,27 @@ async function runScenario(cdp, baseUrl, scenario) {
             playerVisible: Boolean(playerPanel && !playerPanel.classList.contains('hidden')),
             optionsBtnBottom: optionsBtn ? Math.round(optionsBtn.bottom) : 0,
             bannerVisible: Boolean(banner && !banner.classList.contains('hidden')),
+            qualityVideoFields: Array.from(document.querySelectorAll('#qualityPillVideo .quality-field')).map((el) => el.textContent),
+            qualityAudioFields: Array.from(document.querySelectorAll('#qualityPillAudio .quality-field')).map((el) => el.textContent),
+            qualitySeparatorContent: (() => {
+              const second = document.querySelector('#qualityPillAudio .quality-field + .quality-field');
+              return second ? getComputedStyle(second, '::before').content : '';
+            })(),
+            qualityGroupCenter: (() => {
+              const v = document.getElementById('qualityPillVideo');
+              const a = document.getElementById('qualityPillAudio');
+              if (!v || !a || v.classList.contains('hidden') || a.classList.contains('hidden')) return null;
+              return (v.getBoundingClientRect().left + a.getBoundingClientRect().right) / 2;
+            })(),
+            qualityGap: (() => {
+              const v = document.getElementById('qualityPillVideo');
+              const a = document.getElementById('qualityPillAudio');
+              if (!v || !a || v.classList.contains('hidden') || a.classList.contains('hidden')) return null;
+              return Math.round(a.getBoundingClientRect().left - v.getBoundingClientRect().right);
+            })(),
+            queueMetaText: document.getElementById('queueMeta')?.textContent || '',
+            seekStepCount: document.querySelectorAll('#seekStepGrid .step-pill').length,
+            volumeStepCount: document.querySelectorAll('#volumeStepGrid .step-pill').length,
             optionsVersion: document.querySelector('.version-tag')?.textContent || '',
           };
         })()`,
@@ -695,6 +725,7 @@ async function main() {
     });
     assert.equal(queueView.errors.length, 0);
     assert.equal(queueView.metrics.bodyHeight, baseline.metrics.bodyHeight, 'Queue height must match Player height');
+    assert.ok(queueView.metrics.queueMetaText.includes('10 items') && queueView.metrics.queueMetaText.includes('19m'), `Unexpected queue meta: ${queueView.metrics.queueMetaText}`);
     captures.push({
       title: 'Queue Tab',
       meta: `${queueView.metrics.bodyWidth}x${queueView.metrics.bodyHeight}`,
@@ -801,6 +832,39 @@ async function main() {
     });
     assert.equal(optionsView.errors.length, 0);
     assert.ok(optionsView.metrics.optionsVersion.includes(`v${manifest.version}`), `Options version mismatch: ${optionsView.metrics.optionsVersion}`);
+    assert.equal(optionsView.metrics.seekStepCount, 4, 'Options should render 4 seek step pills');
+    assert.equal(optionsView.metrics.volumeStepCount, 3, 'Options should render 3 volume step pills');
+
+    // Audio-only Quality Pill check (codec + bitrate only, Unicode black square separator)
+    const audioRes = await runScenario(cdp, baseUrl, {
+      audioCodec: 'FLAC',
+      bitDepth: 24,
+      samplingRate: 96000,
+      bitrate: 2900,
+    });
+    assert.equal(audioRes.errors.length, 0);
+    assert.deepEqual(audioRes.metrics.qualityVideoFields, []);
+    assert.deepEqual(audioRes.metrics.qualityAudioFields, ['FLAC', '2900 kbps']);
+    assert.equal(audioRes.metrics.qualitySeparatorContent, '"\u25A0"');
+    assert.equal(audioRes.metrics.qualityGroupCenter, null);
+
+    // Video + Audio split Quality Pills check (combined 2-pill group centered)
+    const videoRes = await runScenario(cdp, baseUrl, {
+      videoHeight: 1080,
+      videoCodec: 'H264',
+      audioCodec: 'EAC3',
+      audioBitrate: 640,
+      bitrate: 12400,
+    });
+    assert.equal(videoRes.errors.length, 0);
+    assert.deepEqual(videoRes.metrics.qualityVideoFields, ['H264', '1080p']);
+    assert.deepEqual(videoRes.metrics.qualityAudioFields, ['EAC3', '640 kbps']);
+    assert.equal(videoRes.metrics.qualitySeparatorContent, '"\u25A0"');
+    assert.equal(videoRes.metrics.qualityGap, 6);
+    assert.ok(
+      Math.abs(videoRes.metrics.qualityGroupCenter - videoRes.metrics.bodyWidth / 2) <= 1,
+      `Pill group center ${videoRes.metrics.qualityGroupCenter} not centered on ${videoRes.metrics.bodyWidth / 2}`
+    );
 
     // 13. Progress bar thickness consistency checks (flat/dot = 4px, minimal = 7px, squiggle = 3px)
     const flatBar = await runScenario(cdp, baseUrl, { progressStyle: 'flat' });

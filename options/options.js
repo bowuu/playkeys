@@ -4,7 +4,11 @@
  * custom server storage, tab navigation, and shortcut settings.
  */
 
-import { normalizeServerInput, saveCustomServer } from '../shared/servers.js';
+import {
+  getPatternPermissionMap,
+  normalizeServerInput,
+  saveCustomServer
+} from '../shared/servers.js';
 import {
   DEFAULT_ACCENT_ID,
   DEFAULT_CUSTOM_HEX,
@@ -15,7 +19,12 @@ import {
 import {
   POPUP_SHORTCUT_ACTIONS,
   DEFAULT_POPUP_SHORTCUTS,
+  SEEK_STEP_OPTIONS,
+  DEFAULT_SEEK_STEP,
+  VOLUME_STEP_OPTIONS,
+  DEFAULT_VOLUME_STEP,
   resolvePopupShortcuts,
+  resolveStepOption,
   serializeKeyEvent,
   formatShortcutLabel
 } from '../shared/shortcuts.js';
@@ -33,6 +42,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // Preferences references
   const prefsSavedNotice = document.getElementById('prefsSavedNotice');
   const prefsSavedNoticeText = document.getElementById('prefsSavedNoticeText');
+  const shortcutsSavedNotice = document.getElementById('shortcutsSavedNotice');
+  const shortcutsSavedNoticeText = document.getElementById('shortcutsSavedNoticeText');
   const popupThemeGrid = document.getElementById('popupThemeGrid');
   const popupThemeRadios = document.querySelectorAll('input[name="popupTheme"]');
   const accentColorGrid = document.getElementById('accentColorGrid');
@@ -58,6 +69,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const toolbarIndicatorRadios = document.querySelectorAll('input[name="toolbarIndicatorStyle"]');
   const popupShortcutsBody = document.getElementById('popupShortcutsBody');
   const btnResetPopupShortcuts = document.getElementById('btnResetPopupShortcuts');
+  const seekStepGrid = document.getElementById('seekStepGrid');
+  const seekStepRadios = document.querySelectorAll('input[name="seekStepSeconds"]');
+  const volumeStepGrid = document.getElementById('volumeStepGrid');
+  const volumeStepRadios = document.querySelectorAll('input[name="volumeStepPercent"]');
 
   // Server management references
   const addServerForm = document.getElementById('addServerForm');
@@ -152,16 +167,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function getPermissionsById(servers) {
+    const permMap = await getPatternPermissionMap(servers);
     const permissionsById = new Map();
     for (const s of servers) {
-      try {
-        permissionsById.set(
-          s.id,
-          await chrome.permissions.contains({ origins: [s.pattern] })
-        );
-      } catch {
-        permissionsById.set(s.id, false);
-      }
+      permissionsById.set(s.id, Boolean(s.pattern && permMap.get(s.pattern)));
     }
     return permissionsById;
   }
@@ -478,14 +487,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!confirmed) return;
 
     try {
-      try {
-        await chrome.permissions.remove({
-          origins: [server.pattern]
-        });
-      } catch (permErr) {
-        console.warn('[Playkeys Options] Permission revoke notice:', permErr);
-      }
-
       const data = await chrome.storage.sync.get({
         customServers: [],
         customOrigins: [],
@@ -493,7 +494,20 @@ document.addEventListener('DOMContentLoaded', () => {
         defaultLaunchServerId: 'builtin'
       });
       const filteredServers = (data.customServers || []).filter((s) => s.id !== server.id);
-      const filteredOrigins = (data.customOrigins || []).filter((orig) => orig !== server.pattern);
+      const patternStillUsed = filteredServers.some((s) => s.pattern === server.pattern);
+      const filteredOrigins = patternStillUsed
+        ? data.customOrigins || []
+        : (data.customOrigins || []).filter((orig) => orig !== server.pattern);
+
+      if (!patternStillUsed) {
+        try {
+          await chrome.permissions.remove({
+            origins: [server.pattern]
+          });
+        } catch (permErr) {
+          console.warn('[Playkeys Options] Permission revoke notice:', permErr);
+        }
+      }
 
       const permissionsById = await getPermissionsById(filteredServers);
       const { nextBuiltinEnabled, nextDefaultId } = resolveActiveServerConfig(
@@ -565,22 +579,40 @@ document.addEventListener('DOMContentLoaded', () => {
    * Load and bind Popup & Rating Preferences
    */
   let prefsToastTimer = null;
+  let shortcutsToastTimer = null;
+
+  function showHeaderToast(noticeEl, textEl, message, isShortcut = false) {
+    if (!noticeEl || !textEl) return;
+    textEl.textContent = message;
+    noticeEl.classList.add('visible');
+    noticeEl.setAttribute('aria-hidden', 'false');
+    if (isShortcut) {
+      clearTimeout(shortcutsToastTimer);
+      shortcutsToastTimer = setTimeout(() => {
+        noticeEl.classList.remove('visible');
+        noticeEl.setAttribute('aria-hidden', 'true');
+      }, 2600);
+    } else {
+      clearTimeout(prefsToastTimer);
+      prefsToastTimer = setTimeout(() => {
+        noticeEl.classList.remove('visible');
+        noticeEl.setAttribute('aria-hidden', 'true');
+      }, 2600);
+    }
+  }
+
   function showPrefsToast(message) {
-    if (!prefsSavedNotice || !prefsSavedNoticeText) return;
-    prefsSavedNoticeText.textContent = message;
-    prefsSavedNotice.classList.add('visible');
-    prefsSavedNotice.setAttribute('aria-hidden', 'false');
-    clearTimeout(prefsToastTimer);
-    prefsToastTimer = setTimeout(() => {
-      prefsSavedNotice.classList.remove('visible');
-      prefsSavedNotice.setAttribute('aria-hidden', 'true');
-    }, 2600);
+    showHeaderToast(prefsSavedNotice, prefsSavedNoticeText, message, false);
+  }
+
+  function showShortcutsToast(message) {
+    showHeaderToast(shortcutsSavedNotice, shortcutsSavedNoticeText, message, true);
   }
 
   function highlightSelectedCard(grid, attrName, value) {
     if (!grid) return;
-    grid.querySelectorAll('.mode-card, .accent-pill').forEach((card) => {
-      card.classList.toggle('selected', card.getAttribute(attrName) === value);
+    grid.querySelectorAll('.mode-card, .accent-pill, .step-pill').forEach((card) => {
+      card.classList.toggle('selected', card.getAttribute(attrName) === String(value));
     });
   }
 
@@ -590,6 +622,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const VALID_PROGRESS_STYLES = new Set(['flat', 'squiggle', 'minimal', 'dot']);
   const VALID_INDICATOR_STYLES = new Set(['icon', 'badge', 'off']);
   let currentPopupShortcuts = { ...DEFAULT_POPUP_SHORTCUTS };
+  let currentSeekStep = DEFAULT_SEEK_STEP;
+  let currentVolumeStep = DEFAULT_VOLUME_STEP;
   let listeningShortcutActionId = null;
   let currentAccentId = DEFAULT_ACCENT_ID;
   let currentCustomHex = DEFAULT_CUSTOM_HEX;
@@ -632,10 +666,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function applyCardSelection(grid, radios, attrName, value) {
+    const strVal = String(value);
     radios.forEach((radio) => {
-      radio.checked = radio.value === value;
+      radio.checked = radio.value === strVal;
     });
-    highlightSelectedCard(grid, attrName, value);
+    highlightSelectedCard(grid, attrName, strVal);
   }
 
   function renderPickerUi(hsv) {
@@ -697,7 +732,9 @@ document.addEventListener('DOMContentLoaded', () => {
         ratingMode: 'half_stars',
         progressBarStyle: 'squiggle',
         toolbarIndicatorStyle: 'icon',
-        popupShortcuts: DEFAULT_POPUP_SHORTCUTS
+        popupShortcuts: DEFAULT_POPUP_SHORTCUTS,
+        seekStepSeconds: DEFAULT_SEEK_STEP,
+        volumeStepPercent: DEFAULT_VOLUME_STEP
       });
       const theme = VALID_THEMES.has(data.popupTheme) ? data.popupTheme : 'dark';
       const accentId = VALID_ACCENT_IDS.has(data.accentColor) ? data.accentColor : DEFAULT_ACCENT_ID;
@@ -711,6 +748,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
       currentAccentId = accentId;
       currentPopupShortcuts = resolvePopupShortcuts(data.popupShortcuts);
+      currentSeekStep = resolveStepOption(
+        data.seekStepSeconds,
+        SEEK_STEP_OPTIONS,
+        DEFAULT_SEEK_STEP
+      );
+      currentVolumeStep = resolveStepOption(
+        data.volumeStepPercent,
+        VOLUME_STEP_OPTIONS,
+        DEFAULT_VOLUME_STEP
+      );
       syncCustomAccentDisplay(customHex);
       applyAccentToRoot(accentId, customHex, 'dark');
 
@@ -720,6 +767,9 @@ document.addEventListener('DOMContentLoaded', () => {
       applyCardSelection(ratingModeGrid, ratingModeRadios, 'data-mode', mode);
       applyCardSelection(progressBarStyleGrid, progressBarStyleRadios, 'data-style', style);
       applyCardSelection(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', indicator);
+      applyCardSelection(seekStepGrid, seekStepRadios, 'data-step', currentSeekStep);
+      applyCardSelection(volumeStepGrid, volumeStepRadios, 'data-step', currentVolumeStep);
+      updateStepDescriptions();
       renderPopupShortcutsTable();
     } catch (err) {
       console.warn('[Playkeys Options] Preferences load error:', err);
@@ -915,6 +965,72 @@ document.addEventListener('DOMContentLoaded', () => {
   bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, 'squiggle', 'Progress bar style saved.');
   bindCardPreference(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', 'toolbarIndicatorStyle', VALID_INDICATOR_STYLES, 'icon', 'Toolbar indicator saved.');
 
+  function getActionDisplayInfo(action) {
+    switch (action.id) {
+      case 'volumeUp':
+        return { label: action.label, description: `Increase volume by ${currentVolumeStep}%` };
+      case 'volumeDown':
+        return { label: action.label, description: `Decrease volume by ${currentVolumeStep}%` };
+      case 'seekBack':
+        return {
+          label: `Seek Back ${currentSeekStep}s`,
+          description: `Rewind playback by ${currentSeekStep} seconds`
+        };
+      case 'seekForward':
+        return {
+          label: `Seek Forward ${currentSeekStep}s`,
+          description: `Advance playback by ${currentSeekStep} seconds`
+        };
+      default:
+        return { label: action.label, description: action.description };
+    }
+  }
+
+  function updateStepDescriptions() {
+    const updates = [
+      ['volume_up', `Increase volume by ${currentVolumeStep}%`],
+      ['volume_down', `Decrease volume by ${currentVolumeStep}%`],
+      ['seek_forward', `Jump forward ${currentSeekStep} seconds`],
+      ['seek_backward', `Jump back ${currentSeekStep} seconds`]
+    ];
+    for (const [cmd, desc] of updates) {
+      const cell = document.querySelector(`tr[data-command="${cmd}"] .cmd-desc-cell`);
+      if (cell) cell.textContent = desc;
+    }
+  }
+
+  seekStepRadios.forEach((radio) => {
+    radio.addEventListener('change', async () => {
+      if (!radio.checked) return;
+      currentSeekStep = resolveStepOption(radio.value, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP);
+      highlightSelectedCard(seekStepGrid, 'data-step', currentSeekStep);
+      updateStepDescriptions();
+      renderPopupShortcutsTable();
+      try {
+        await chrome.storage.sync.set({ seekStepSeconds: currentSeekStep });
+        showShortcutsToast(`Seek step set to ${currentSeekStep}s.`);
+      } catch (err) {
+        console.warn('[Playkeys Options] seekStepSeconds save error:', err);
+      }
+    });
+  });
+
+  volumeStepRadios.forEach((radio) => {
+    radio.addEventListener('change', async () => {
+      if (!radio.checked) return;
+      currentVolumeStep = resolveStepOption(radio.value, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP);
+      highlightSelectedCard(volumeStepGrid, 'data-step', currentVolumeStep);
+      updateStepDescriptions();
+      renderPopupShortcutsTable();
+      try {
+        await chrome.storage.sync.set({ volumeStepPercent: currentVolumeStep });
+        showShortcutsToast(`Volume step set to ${currentVolumeStep}%.`);
+      } catch (err) {
+        console.warn('[Playkeys Options] volumeStepPercent save error:', err);
+      }
+    });
+  });
+
   /**
    * Render & Bind Customizable Popup Shortcuts
    */
@@ -923,11 +1039,12 @@ document.addEventListener('DOMContentLoaded', () => {
     popupShortcutsBody.replaceChildren();
 
     for (const action of POPUP_SHORTCUT_ACTIONS) {
+      const display = getActionDisplayInfo(action);
       const tr = document.createElement('tr');
 
       const actionTd = document.createElement('td');
       actionTd.className = 'action-cell';
-      actionTd.textContent = action.label;
+      actionTd.textContent = display.label;
 
       const keyTd = document.createElement('td');
       const bindBtn = document.createElement('button');
@@ -940,7 +1057,7 @@ document.addEventListener('DOMContentLoaded', () => {
         : currentBinding
           ? formatShortcutLabel(currentBinding)
           : 'Unassigned';
-      bindBtn.setAttribute('aria-label', `${action.label} shortcut: ${currentBinding ? formatShortcutLabel(currentBinding) : 'Unassigned'}. Click to change.`);
+      bindBtn.setAttribute('aria-label', `${display.label} shortcut: ${currentBinding ? formatShortcutLabel(currentBinding) : 'Unassigned'}. Click to change.`);
 
       bindBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -955,7 +1072,7 @@ document.addEventListener('DOMContentLoaded', () => {
       keyTd.appendChild(bindBtn);
 
       const descTd = document.createElement('td');
-      descTd.textContent = action.description;
+      descTd.textContent = display.description;
 
       tr.appendChild(actionTd);
       tr.appendChild(keyTd);
@@ -969,7 +1086,7 @@ document.addEventListener('DOMContentLoaded', () => {
     renderPopupShortcutsTable();
     try {
       await chrome.storage.sync.set({ popupShortcuts: currentPopupShortcuts });
-      showPrefsToast(toastMsg);
+      showShortcutsToast(toastMsg);
     } catch (err) {
       console.warn('[Playkeys Options] popupShortcuts save error:', err);
     }

@@ -14,9 +14,9 @@ A Chrome extension that adds global media keys, dynamic playback status icons, a
 
 ## Features
 
-- **Global media shortcuts:** Control playback with hardware media keys (`Play/Pause`, `Next`, `Previous`, `Stop`) or assign optional volume, mute, and ±15s seek shortcuts from anywhere in your OS.
+- **Global media shortcuts:** Control playback with hardware media keys (`Play/Pause`, `Next`, `Previous`, `Stop`) or assign optional volume, mute, and configurable seek shortcuts from anywhere in your OS.
 - **Dynamic toolbar state icon:** Extension keycap icon switches cleanly between idle, playing (centered ember play keycap), and paused (slate-bordered pause keycap) states—with options in Settings to use the classic corner squircle badge or a static icon.
-- **Popup & popout player:** Track info with clickable title/artist/album navigation, album art, codec/bitrate pill, progress bar (wavy squiggle, flat, dot, or minimal) with scrubbing and remaining-time toggle, volume control, track ratings (5-star half/whole or thumbs up/down), Play Queue view with live filter and jump-to-current, and split-pill tab focusing/switching.
+- **Popup & popout player:** Track info with clickable title/artist/album navigation, album art, codec/quality pill, progress bar (wavy squiggle, flat, dot, or minimal) with scrubbing and remaining-time toggle, volume control, track ratings (5-star half/whole or thumbs up/down), Play Queue view with live filter, duration summary, and jump-to-current, and split-pill tab focusing/switching.
 - **Customizable appearance & WASD popup shortcuts:** Dark, Light, Black (OLED), and Auto themes; Album Aura, Spotlight, Gradient, and Solid backgrounds; preset or custom hex accent colors; and rebindable WASD-centered popup hotkeys.
 - **Custom server support:** Connect local or self-hosted Plex Media Server instances on demand with port-aware matching, enable/disable toggles, and default launch server selection.
 - **Lightweight & private:** Manifest V3, no external dependencies or build steps, and zero telemetry.
@@ -35,11 +35,11 @@ A Chrome extension that adds global media keys, dynamic playback status icons, a
 | **Next Track** | `MediaNextTrack` | Global | Skip to next track or episode |
 | **Previous Track** | `MediaPrevTrack` | Global | Return to previous track or restart current |
 | **Stop** | `MediaStop` | Global | Stop playback and reset toolbar icon |
-| **Volume Up** | *Unassigned* | In Chrome / Global | Increase volume by 5% |
-| **Volume Down** | *Unassigned* | In Chrome / Global | Decrease volume by 5% |
+| **Volume Up** | *Unassigned* | In Chrome / Global | Increase volume (default 5%, configurable) |
+| **Volume Down** | *Unassigned* | In Chrome / Global | Decrease volume (default 5%, configurable) |
 | **Toggle Mute** | *Unassigned* | In Chrome / Global | Mute / unmute audio |
-| **Seek Forward 15s** | *Unassigned* | In Chrome / Global | Jump forward 15 seconds |
-| **Seek Back 15s** | *Unassigned* | In Chrome / Global | Jump back 15 seconds |
+| **Seek Forward** | *Unassigned* | In Chrome / Global | Jump forward (default 15s, configurable) |
+| **Seek Back** | *Unassigned* | In Chrome / Global | Jump back (default 15s, configurable) |
 
 Global shortcuts (including optional keys, due to Chrome's 4-default-shortcut limit) can be customized at `chrome://extensions/shortcuts`.
 
@@ -50,9 +50,9 @@ When the popup or popout mini-player is open and focused, you can control playba
 | Action | Default Key | Description |
 | :--- | :--- | :--- |
 | **Play / Pause** | `Space` | Toggle playback |
-| **Volume Up / Down** | `W` / `S` | Adjust volume by ±5% |
+| **Volume Up / Down** | `W` / `S` | Adjust volume by configured step (default ±5%) |
 | **Previous / Next Track** | `A` / `D` | Skip to previous or next item |
-| **Seek Back / Forward** | `Q` / `E` | Jump backward or forward 10 seconds |
+| **Seek Back / Forward** | `Q` / `E` | Jump backward or forward by configured step (default 15s) |
 | **Toggle Repeat / Shuffle** | `R` / `F` | Cycle repeat mode or toggle shuffle |
 | **Toggle Mute** | `M` | Mute / unmute audio |
 | **Quick Star Rating** | `1` – `5` | Rate active track 1–5 stars (press again to clear) |
