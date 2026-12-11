@@ -820,6 +820,50 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
 }
 
 /**
+ * Open the normal toolbar flyout popup in the best active normal browser window.
+ */
+async function openToolbarPopupInBestWindow() {
+  if (!chrome.action?.openPopup) {
+    console.warn('[Playkeys Background] chrome.action.openPopup is unavailable in this Chrome version.');
+    return false;
+  }
+
+  const normalWindows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+  const focusedWin = normalWindows.find((w) => w.focused && w.state !== 'minimized');
+  let targetWin = focusedWin || null;
+
+  if (!targetWin) {
+    const lastFocused = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+    if (lastFocused && lastFocused.state !== 'minimized') {
+      targetWin = lastFocused;
+    } else {
+      targetWin = normalWindows.find((w) => w.state !== 'minimized') || null;
+    }
+  }
+
+  if (!targetWin) {
+    return false;
+  }
+
+  const wasFocused = Boolean(targetWin.focused);
+  if (!wasFocused) {
+    await chrome.windows.update(targetWin.id, { focused: true });
+  }
+
+  try {
+    await chrome.action.openPopup({ windowId: targetWin.id });
+    return true;
+  } catch {
+    if (!wasFocused) {
+      await new Promise((r) => setTimeout(r, 80));
+      await chrome.action.openPopup({ windowId: targetWin.id });
+      return true;
+    }
+    return false;
+  }
+}
+
+/**
  * Toggle the normal toolbar flyout popup without un-minimizing Chrome or touching popout windows.
  */
 async function toggleToolbarPopup() {
@@ -835,41 +879,7 @@ async function toggleToolbarPopup() {
       }
     }
 
-    if (!chrome.action?.openPopup) {
-      console.warn('[Playkeys Background] chrome.action.openPopup is unavailable in this Chrome version.');
-      return;
-    }
-
-    const normalWindows = await chrome.windows.getAll({ windowTypes: ['normal'] });
-    const focusedWin = normalWindows.find((w) => w.focused && w.state !== 'minimized');
-    let targetWin = focusedWin || null;
-
-    if (!targetWin) {
-      const lastFocused = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-      if (lastFocused && lastFocused.state !== 'minimized') {
-        targetWin = lastFocused;
-      } else {
-        targetWin = normalWindows.find((w) => w.state !== 'minimized') || null;
-      }
-    }
-
-    if (!targetWin) {
-      return;
-    }
-
-    const wasFocused = Boolean(targetWin.focused);
-    if (!wasFocused) {
-      await chrome.windows.update(targetWin.id, { focused: true });
-    }
-
-    try {
-      await chrome.action.openPopup({ windowId: targetWin.id });
-    } catch {
-      if (!wasFocused) {
-        await new Promise((r) => setTimeout(r, 80));
-        await chrome.action.openPopup({ windowId: targetWin.id });
-      }
-    }
+    await openToolbarPopupInBestWindow();
   } catch (err) {
     console.warn('[Playkeys Background] Failed to toggle toolbar popup:', err);
   }
@@ -907,8 +917,8 @@ async function openOrFocusPopoutWindow({ width, height } = {}) {
   const createOpts = {
     url: popoutUrl,
     type: 'popup',
-    width: Math.max(320, Math.min(900, Math.round(requestedWidth))),
-    height: Math.max(460, Math.min(1100, Math.round(requestedHeight)))
+    width: Math.max(200, Math.min(1600, Math.round(requestedWidth))),
+    height: Math.max(140, Math.min(1200, Math.round(requestedHeight)))
   };
   if (Number.isInteger(savedBounds?.left) && Number.isInteger(savedBounds?.top)) {
     createOpts.left = savedBounds.left;
@@ -932,6 +942,45 @@ async function openOrFocusPopoutWindow({ width, height } = {}) {
   return { success: true, windowId: created?.id || null };
 }
 
+async function savePopoutWindowBounds(win) {
+  if (
+    !win ||
+    !chrome.storage?.local ||
+    !Number.isFinite(win.width) ||
+    !Number.isFinite(win.height) ||
+    win.width < 200 ||
+    win.height < 140
+  ) {
+    return;
+  }
+  await chrome.storage.local
+    .set({
+      popoutBounds: {
+        width: Math.round(win.width),
+        height: Math.round(win.height),
+        left: Number.isFinite(win.left) ? Math.round(win.left) : null,
+        top: Number.isFinite(win.top) ? Math.round(win.top) : null
+      }
+    })
+    .catch(() => {});
+}
+
+/**
+ * Close the standalone popout window and return to the toolbar flyout popup.
+ */
+async function dockPopoutToFlyout(senderWindowId = null) {
+  const existing = await findExistingPopoutWindow();
+  const targetPopoutId = existing?.id || (Number.isInteger(senderWindowId) ? senderWindowId : null);
+  if (existing) {
+    await savePopoutWindowBounds(existing);
+  }
+  if (targetPopoutId) {
+    await chrome.windows.remove(targetPopoutId).catch(() => {});
+  }
+  const reopenedFlyout = await openToolbarPopupInBestWindow().catch(() => false);
+  return { success: true, reopenedFlyout };
+}
+
 /**
  * Toggle the standalone popout window: restore if minimized, close if open, create if absent.
  */
@@ -943,24 +992,7 @@ async function togglePopoutWindow() {
         await chrome.windows.update(existing.id, { state: 'normal', focused: true });
         return;
       }
-      if (
-        chrome.storage?.local &&
-        Number.isFinite(existing.width) &&
-        Number.isFinite(existing.height) &&
-        existing.width >= 300 &&
-        existing.height >= 420
-      ) {
-        await chrome.storage.local
-          .set({
-            popoutBounds: {
-              width: Math.round(existing.width),
-              height: Math.round(existing.height),
-              left: Number.isFinite(existing.left) ? Math.round(existing.left) : null,
-              top: Number.isFinite(existing.top) ? Math.round(existing.top) : null
-            }
-          })
-          .catch(() => {});
-      }
+      await savePopoutWindowBounds(existing);
       await chrome.windows.remove(existing.id);
       return;
     }
@@ -1232,6 +1264,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse(result);
         } catch (err) {
           console.warn('[Playkeys Background] Failed to open popout window:', err);
+          sendResponse({ success: false, error: err.message });
+        }
+      })();
+      return true;
+    }
+
+    case 'DOCK_POPOUT_TO_FLYOUT': {
+      if (!isExtensionPageSender(sender)) return;
+      (async () => {
+        try {
+          const result = await dockPopoutToFlyout(sender?.tab?.windowId ?? null);
+          sendResponse(result);
+        } catch (err) {
+          console.warn('[Playkeys Background] Failed to dock popout window to flyout:', err);
           sendResponse({ success: false, error: err.message });
         }
       })();

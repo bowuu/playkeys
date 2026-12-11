@@ -357,6 +357,8 @@ function buildChromeMockScript(scenario) {
         onMessage: { addListener() {} },
         sendMessage(msg) {
           if (!msg) return Promise.resolve({});
+          window.__mockRuntimeMessages = window.__mockRuntimeMessages || [];
+          window.__mockRuntimeMessages.push(msg);
           if (msg.type === 'GET_ACTIVE_PLEX_TAB') {
             return Promise.resolve({
               tab: activeTab,
@@ -530,6 +532,17 @@ async function runScenario(cdp, baseUrl, scenario) {
             artworkHeight: art ? Math.round(art.height) : 0,
             artworkTopGap: art && header ? Math.round(art.top - header.bottom) : null,
             artworkBottomGap: art && title ? Math.round(title.top - art.bottom) : null,
+            mediaInfoFlexDirection: (() => {
+              const mib = document.querySelector('.media-info-block');
+              return mib ? getComputedStyle(mib).flexDirection : '';
+            })(),
+            artRect: art ? { top: Math.round(art.top), bottom: Math.round(art.bottom), left: Math.round(art.left), right: Math.round(art.right) } : null,
+            headerBottom: header ? Math.round(header.bottom) : null,
+            titleRect: title ? { top: Math.round(title.top), bottom: Math.round(title.bottom), left: Math.round(title.left), right: Math.round(title.right) } : null,
+            timelineVisible: (() => {
+              const tl = document.querySelector('.timeline-section');
+              return Boolean(tl && getComputedStyle(tl).display !== 'none');
+            })(),
             ratingHeight: rating && !rating.classList.contains('hidden') ? Math.round(ratingRect.height) : 0,
             starHeight: starSlot ? Math.round(starSlot.getBoundingClientRect().height) : 0,
             thumbHeight: thumbBtn ? Math.round(thumbBtn.getBoundingClientRect().height) : 0,
@@ -551,6 +564,22 @@ async function runScenario(cdp, baseUrl, scenario) {
             } : null,
             queueVisible: Boolean(queuePanel && !queuePanel.classList.contains('hidden')),
             playerVisible: Boolean(playerPanel && !playerPanel.classList.contains('hidden')),
+            btnQueueDisplayed: (() => {
+              const btn = document.getElementById('btnQueue');
+              return Boolean(btn && getComputedStyle(btn).display !== 'none');
+            })(),
+            playerPanelRect: playerPanel && !playerPanel.classList.contains('hidden') ? {
+              left: Math.round(playerPanel.getBoundingClientRect().left),
+              right: Math.round(playerPanel.getBoundingClientRect().right),
+              top: Math.round(playerPanel.getBoundingClientRect().top),
+              bottom: Math.round(playerPanel.getBoundingClientRect().bottom),
+            } : null,
+            queuePanelRect: queuePanel && !queuePanel.classList.contains('hidden') ? {
+              left: Math.round(queuePanel.getBoundingClientRect().left),
+              right: Math.round(queuePanel.getBoundingClientRect().right),
+              top: Math.round(queuePanel.getBoundingClientRect().top),
+              bottom: Math.round(queuePanel.getBoundingClientRect().bottom),
+            } : null,
             optionsBtnBottom: optionsBtn ? Math.round(optionsBtn.bottom) : 0,
             bannerVisible: Boolean(banner && !banner.classList.contains('hidden')),
             qualityVideoFields: Array.from(document.querySelectorAll('#qualityPillVideo .quality-field')).map((el) => el.textContent),
@@ -574,6 +603,13 @@ async function runScenario(cdp, baseUrl, scenario) {
             queueMetaText: document.getElementById('queueMeta')?.textContent || '',
             pinVisible: Boolean(document.getElementById('pinnedBadgeIcon') && !document.getElementById('pinnedBadgeIcon').classList.contains('hidden')),
             popoutBtnVisible: Boolean(document.getElementById('popoutBtn') && !document.getElementById('popoutBtn').classList.contains('hidden')),
+            unpopoutBtnVisible: Boolean(document.getElementById('unpopoutBtn') && !document.getElementById('unpopoutBtn').classList.contains('hidden')),
+            unpopoutRect: (() => {
+              const btn = document.getElementById('unpopoutBtn');
+              if (!btn || btn.classList.contains('hidden')) return null;
+              const r = btn.getBoundingClientRect();
+              return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+            })(),
             resetPopoutSizeBtnVisible: Boolean(document.getElementById('resetPopoutSizeBtn') && !document.getElementById('resetPopoutSizeBtn').classList.contains('hidden')),
             resetPopoutSizeRect: (() => {
               const btn = document.getElementById('resetPopoutSizeBtn');
@@ -734,6 +770,7 @@ async function main() {
     assert.ok(baseline.metrics.shuffleRight < baseline.metrics.transportLeft, 'Shuffle overlaps transport pill');
     assert.ok(baseline.metrics.transportRight < baseline.metrics.queueLeft, 'Transport pill overlaps queue button');
     assert.equal(baseline.metrics.popoutBtnVisible, true, 'Popout button should be visible in normal flyout');
+    assert.equal(baseline.metrics.unpopoutBtnVisible, false, 'Un-popout button should be hidden in normal flyout');
     assert.equal(baseline.metrics.resetPopoutSizeBtnVisible, false, 'Reset size button should be hidden in normal flyout');
     captures.push({
       title: 'Dark + Blur (Stars)',
@@ -863,7 +900,7 @@ async function main() {
       screenshotBase64: bannerView.screenshotBase64,
     });
 
-    // 9. Popout Default Size (370 x baseline height)
+    // 9. Popout Default Size (370 x baseline height) + Un-popout button
     const popoutDefault = await runScenario(cdp, baseUrl, {
       popout: true,
       viewport: { width: 370, height: baseline.metrics.bodyHeight },
@@ -872,11 +909,22 @@ async function main() {
       ratingMode: 'half_stars',
       userRating: 7,
       capture: true,
+      customScript: `(async () => {
+        document.getElementById('unpopoutBtn')?.click();
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          messages: window.__mockRuntimeMessages || [],
+          handoffRaw: localStorage.getItem('playkeys_popout_handoff'),
+        };
+      })()`,
     });
     assert.equal(popoutDefault.errors.length, 0);
     assert.equal(popoutDefault.metrics.popoutBtnVisible, false, 'Popout button should be hidden in popout window');
-    assert.equal(popoutDefault.metrics.resetPopoutSizeBtnVisible, true, 'Reset size button should be visible in popout window');
-    assert.ok(popoutDefault.metrics.resetPopoutSizeRect && popoutDefault.metrics.headerOptionsRect && popoutDefault.metrics.resetPopoutSizeRect.right <= popoutDefault.metrics.headerOptionsRect.left, 'Reset size button should sit left of settings button');
+    assert.equal(popoutDefault.metrics.unpopoutBtnVisible, true, 'Un-popout button should be visible in popout window');
+    assert.equal(popoutDefault.metrics.resetPopoutSizeBtnVisible, false, 'Reset size button should be hidden at default popout size');
+    assert.ok(popoutDefault.metrics.unpopoutRect && popoutDefault.metrics.headerOptionsRect && popoutDefault.metrics.unpopoutRect.right <= popoutDefault.metrics.headerOptionsRect.left, 'Un-popout button should sit left of settings button');
+    assert.ok(popoutDefault.customResult?.messages?.some((m) => m.type === 'DOCK_POPOUT_TO_FLYOUT'), 'Expected unpopoutBtn click to send DOCK_POPOUT_TO_FLYOUT');
+    assert.ok(popoutDefault.customResult?.handoffRaw, 'Expected unpopoutBtn click to write handoff snapshot');
     assert.ok(popoutDefault.metrics.scrollHeight <= popoutDefault.metrics.clientHeight, 'Popout default overflowed vertically');
     assert.ok(Math.abs(popoutDefault.metrics.artworkWidth - baseline.metrics.artworkWidth) <= 4, `Popout default art ${popoutDefault.metrics.artworkWidth} != popup ${baseline.metrics.artworkWidth}`);
     captures.push({
@@ -896,6 +944,10 @@ async function main() {
       capture: true,
     });
     assert.equal(popoutSmall.errors.length, 0);
+    assert.equal(popoutSmall.metrics.popoutBtnVisible, false);
+    assert.equal(popoutSmall.metrics.unpopoutBtnVisible, true);
+    assert.equal(popoutSmall.metrics.resetPopoutSizeBtnVisible, true, 'Reset size button should appear when popout is resized smaller than default');
+    assert.ok(popoutSmall.metrics.resetPopoutSizeRect && popoutSmall.metrics.unpopoutRect && popoutSmall.metrics.resetPopoutSizeRect.right <= popoutSmall.metrics.unpopoutRect.left, 'Reset size button should sit left of un-popout button');
     assert.ok(popoutSmall.metrics.scrollHeight <= popoutSmall.metrics.clientHeight, 'Popout small overflowed vertically');
     assert.ok(popoutSmall.metrics.playBtnBottom <= 460, 'Popout small clipped play button');
     assert.ok(popoutSmall.metrics.shuffleRight <= popoutSmall.metrics.transportLeft, 'Popout compact shuffle overlaps transport pill');
@@ -928,7 +980,9 @@ async function main() {
     });
     assert.equal(popoutLarge.errors.length, 0);
     assert.equal(popoutLarge.metrics.popoutBtnVisible, false);
+    assert.equal(popoutLarge.metrics.unpopoutBtnVisible, true);
     assert.equal(popoutLarge.metrics.resetPopoutSizeBtnVisible, true);
+    assert.ok(popoutLarge.metrics.resetPopoutSizeRect && popoutLarge.metrics.unpopoutRect && popoutLarge.metrics.resetPopoutSizeRect.right <= popoutLarge.metrics.unpopoutRect.left, 'Reset size button should sit left of un-popout button');
     assert.ok(popoutLarge.customResult?.updates?.length >= 1, 'Expected resetPopoutSizeBtn click to call chrome.windows.update');
     const lastWinUpdate = popoutLarge.customResult.updates[popoutLarge.customResult.updates.length - 1];
     const expectedFrameW = popoutLarge.customResult.frameW >= 0 && popoutLarge.customResult.frameW <= 48 ? popoutLarge.customResult.frameW : 16;
@@ -946,6 +1000,183 @@ async function main() {
       title: 'Popout (520x760)',
       meta: `art ${popoutLarge.metrics.artworkWidth}x${popoutLarge.metrics.artworkHeight}`,
       screenshotBase64: popoutLarge.screenshotBase64,
+    });
+
+    // 11b. Popout Tiny Square (260 x 260) - Inline horizontal mode prevents artwork/header overlap
+    const popoutTinySquare = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 260, height: 260 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(popoutTinySquare.errors.length, 0);
+    assert.equal(popoutTinySquare.metrics.mediaInfoFlexDirection, 'row', 'Tiny square popout should use inline horizontal layout');
+    assert.equal(popoutTinySquare.metrics.timelineVisible, true, 'Tiny square (260px height) should retain timeline');
+    assert.ok(popoutTinySquare.metrics.artRect.top >= popoutTinySquare.metrics.headerBottom, 'Tiny square artwork overlaps header');
+    assert.ok(popoutTinySquare.metrics.artRect.right <= popoutTinySquare.metrics.titleRect.left, 'Tiny square artwork overlaps title text');
+    assert.ok(popoutTinySquare.metrics.scrollHeight <= popoutTinySquare.metrics.clientHeight, 'Tiny square popout overflowed vertically');
+    assert.ok(popoutTinySquare.metrics.scrollWidth <= popoutTinySquare.metrics.clientWidth, 'Tiny square popout overflowed horizontally');
+    assert.ok(popoutTinySquare.metrics.playBtnBottom <= 260, 'Tiny square popout clipped play button');
+    captures.push({
+      title: 'Popout Tiny Square (260x260)',
+      meta: `art ${popoutTinySquare.metrics.artworkWidth}x${popoutTinySquare.metrics.artworkHeight}`,
+      screenshotBase64: popoutTinySquare.screenshotBase64,
+    });
+
+    // 11c. Popout Horizontal Mini (360 x 220) - Inline layout with timeline
+    const popoutHorizontalMini = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 360, height: 220 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(popoutHorizontalMini.errors.length, 0);
+    assert.equal(popoutHorizontalMini.metrics.mediaInfoFlexDirection, 'row', 'Horizontal mini popout should use inline horizontal layout');
+    assert.equal(popoutHorizontalMini.metrics.timelineVisible, true, 'Horizontal mini (220px height) should retain timeline');
+    assert.ok(popoutHorizontalMini.metrics.artRect.top >= popoutHorizontalMini.metrics.headerBottom, 'Horizontal mini artwork overlaps header');
+    assert.ok(popoutHorizontalMini.metrics.artRect.right <= popoutHorizontalMini.metrics.titleRect.left, 'Horizontal mini artwork overlaps title text');
+    assert.ok(popoutHorizontalMini.metrics.scrollHeight <= popoutHorizontalMini.metrics.clientHeight, 'Horizontal mini popout overflowed vertically');
+    assert.ok(popoutHorizontalMini.metrics.playBtnBottom <= 220, 'Horizontal mini popout clipped play button');
+    captures.push({
+      title: 'Popout Horizontal (360x220)',
+      meta: `art ${popoutHorizontalMini.metrics.artworkWidth}x${popoutHorizontalMini.metrics.artworkHeight}`,
+      screenshotBase64: popoutHorizontalMini.screenshotBase64,
+    });
+
+    // 11d. Popout Ultra-Compact Strip (320 x 150) - Timeline hidden, inline art + controls
+    const popoutStrip = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 320, height: 150 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(popoutStrip.errors.length, 0);
+    assert.equal(popoutStrip.metrics.mediaInfoFlexDirection, 'row', 'Ultra-compact strip should use inline horizontal layout');
+    assert.equal(popoutStrip.metrics.timelineVisible, false, 'Ultra-compact strip (150px height) should hide timeline');
+    assert.ok(popoutStrip.metrics.artRect.top >= popoutStrip.metrics.headerBottom, 'Strip artwork overlaps header');
+    assert.ok(popoutStrip.metrics.artRect.right <= popoutStrip.metrics.titleRect.left, 'Strip artwork overlaps title text');
+    assert.ok(popoutStrip.metrics.scrollHeight <= popoutStrip.metrics.clientHeight, 'Strip popout overflowed vertically');
+    assert.ok(popoutStrip.metrics.playBtnBottom <= 150, 'Strip popout clipped play button');
+    captures.push({
+      title: 'Popout Strip (320x150)',
+      meta: `art ${popoutStrip.metrics.artworkWidth}x${popoutStrip.metrics.artworkHeight}`,
+      screenshotBase64: popoutStrip.screenshotBase64,
+    });
+
+    // 11e. Popout Tiny Empty State (260 x 220)
+    const popoutTinyEmpty = await runScenario(cdp, baseUrl, {
+      popout: true,
+      hasTab: false,
+      viewport: { width: 260, height: 220 },
+      theme: 'dark',
+      background: 'blur',
+      capture: true,
+    });
+    assert.equal(popoutTinyEmpty.errors.length, 0);
+    assert.ok(popoutTinyEmpty.metrics.scrollHeight <= popoutTinyEmpty.metrics.clientHeight, 'Tiny empty popout overflowed vertically');
+    assert.ok(popoutTinyEmpty.metrics.optionsBtnBottom > 0 && popoutTinyEmpty.metrics.optionsBtnBottom <= 220, 'Tiny empty popout clipped Server Settings button');
+    captures.push({
+      title: 'Popout Empty (260x220)',
+      meta: `btn bottom ${popoutTinyEmpty.metrics.optionsBtnBottom}`,
+      screenshotBase64: popoutTinyEmpty.screenshotBase64,
+    });
+
+    // 11f. Popout Single-Row Micro-Strip (320 x 70) - Matches minimum Windows drag height without overlap or scrollbar
+    const popoutMicroStrip = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 320, height: 70 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(popoutMicroStrip.errors.length, 0);
+    assert.equal(popoutMicroStrip.metrics.mediaInfoFlexDirection, 'row', 'Micro-strip should keep inline horizontal art + text');
+    assert.equal(popoutMicroStrip.metrics.timelineVisible, false, 'Micro-strip (70px height) should hide timeline');
+    assert.equal(popoutMicroStrip.metrics.resetPopoutSizeBtnVisible, true, 'Micro-strip should expose Reset Window Size button');
+    assert.ok(popoutMicroStrip.metrics.artworkWidth >= 30, 'Micro-strip artwork shrank too small');
+    assert.ok(popoutMicroStrip.metrics.artRect.right <= popoutMicroStrip.metrics.titleRect.left, 'Micro-strip artwork overlaps title text');
+    assert.ok(popoutMicroStrip.metrics.titleRect.right <= popoutMicroStrip.metrics.transportLeft, 'Micro-strip title overlaps transport pill');
+    assert.ok(popoutMicroStrip.metrics.transportRight <= popoutMicroStrip.metrics.resetPopoutSizeRect.left, 'Micro-strip transport pill overlaps Reset Size button');
+    assert.ok(popoutMicroStrip.metrics.resetPopoutSizeRect.right <= 320, 'Micro-strip Reset Size button clipped horizontally');
+    assert.ok(popoutMicroStrip.metrics.playBtnBottom <= 70, 'Micro-strip clipped play button vertically');
+    assert.ok(popoutMicroStrip.metrics.scrollHeight <= popoutMicroStrip.metrics.clientHeight, 'Micro-strip overflowed vertically');
+    assert.ok(popoutMicroStrip.metrics.scrollWidth <= popoutMicroStrip.metrics.clientWidth, 'Micro-strip overflowed horizontally');
+    captures.push({
+      title: 'Popout Micro (320x70)',
+      meta: `art ${popoutMicroStrip.metrics.artworkWidth}x${popoutMicroStrip.metrics.artworkHeight}`,
+      screenshotBase64: popoutMicroStrip.screenshotBase64,
+    });
+
+    // 11g. Popout Single-Row Empty Micro-Strip (320 x 70)
+    const popoutMicroEmpty = await runScenario(cdp, baseUrl, {
+      popout: true,
+      hasTab: false,
+      viewport: { width: 320, height: 70 },
+      theme: 'dark',
+      background: 'blur',
+      capture: true,
+    });
+    assert.equal(popoutMicroEmpty.errors.length, 0);
+    assert.ok(popoutMicroEmpty.metrics.scrollHeight <= popoutMicroEmpty.metrics.clientHeight, 'Micro empty popout overflowed vertically');
+    assert.ok(popoutMicroEmpty.metrics.scrollWidth <= popoutMicroEmpty.metrics.clientWidth, 'Micro empty popout overflowed horizontally');
+    assert.ok(popoutMicroEmpty.metrics.optionsBtnBottom > 0 && popoutMicroEmpty.metrics.optionsBtnBottom <= 70, 'Micro empty popout clipped Server Settings button');
+    captures.push({
+      title: 'Popout Micro Empty (320x70)',
+      meta: `btn bottom ${popoutMicroEmpty.metrics.optionsBtnBottom}`,
+      screenshotBase64: popoutMicroEmpty.screenshotBase64,
+    });
+
+    // 11h. Popout Tall Single-Column (640 x 1050) - Art stays tightly paired above title
+    const popoutTall = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 640, height: 1050 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: false,
+    });
+    assert.equal(popoutTall.errors.length, 0);
+    assert.equal(popoutTall.metrics.queueVisible, false, 'Tall narrow popout (< 820px wide) should keep single-column view');
+    assert.ok(popoutTall.metrics.artworkWidth >= 400, 'Tall popout artwork did not scale up');
+    assert.ok(popoutTall.metrics.artworkBottomGap <= 32, `Tall popout artwork drifted from title (${popoutTall.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutTall.metrics.scrollHeight <= popoutTall.metrics.clientHeight, 'Tall popout overflowed vertically');
+
+    // 11i. Popout Desktop Split View (1100 x 780) - Side-by-side Player + Queue
+    const popoutSplit = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 1100, height: 780 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+    });
+    assert.equal(popoutSplit.errors.length, 0);
+    assert.equal(popoutSplit.metrics.playerVisible, true, 'Split view should show player panel');
+    assert.equal(popoutSplit.metrics.queueVisible, true, 'Split view should pin queue panel visible');
+    assert.equal(popoutSplit.metrics.btnQueueDisplayed, false, 'Split view should hide redundant queue toggle button');
+    assert.ok(popoutSplit.metrics.playerPanelRect && popoutSplit.metrics.queuePanelRect, 'Expected both split panel rects');
+    assert.ok(popoutSplit.metrics.queuePanelRect.left >= popoutSplit.metrics.playerPanelRect.right, 'Queue panel should sit strictly right of player panel');
+    assert.ok(popoutSplit.metrics.artworkWidth >= 320, `Split view artwork too small (${popoutSplit.metrics.artworkWidth})`);
+    assert.ok(popoutSplit.metrics.artworkBottomGap <= 32, `Split view artwork drifted from title (${popoutSplit.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutSplit.metrics.scrollHeight <= popoutSplit.metrics.clientHeight, 'Split view popout overflowed vertically');
+    assert.ok(popoutSplit.metrics.scrollWidth <= popoutSplit.metrics.clientWidth, 'Split view popout overflowed horizontally');
+    captures.push({
+      title: 'Popout Split (1100x780)',
+      meta: `art ${popoutSplit.metrics.artworkWidth}x${popoutSplit.metrics.artworkHeight} | dual pane`,
+      screenshotBase64: popoutSplit.screenshotBase64,
     });
 
     // 12. Options Page full 4-tab walkthrough, live preview updates, legacy server backfill & About links
@@ -1170,9 +1401,9 @@ async function main() {
     assert.equal(interactiveRes.customResult.matchedTitle, 'Jazz Track');
     assert.equal(interactiveRes.customResult.emptyNoticeVisible, true);
 
-    console.log('ALL 15 UI CHECKS PASSED');
+    console.log('ALL 19 UI CHECKS PASSED');
     console.log(`- Baseline Popup: ${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} (art ${baseline.metrics.artworkWidth}x${baseline.metrics.artworkHeight})`);
-    console.log(`- Popout Default: art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}, Compact: art ${popoutSmall.metrics.artworkWidth}, Large: art ${popoutLarge.metrics.artworkWidth}`);
+    console.log(`- Popout Default: art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}, Compact: art ${popoutSmall.metrics.artworkWidth}, Large: art ${popoutLarge.metrics.artworkWidth}, Tiny: ${popoutTinySquare.metrics.artworkWidth}, Horiz: ${popoutHorizontalMini.metrics.artworkWidth}, Strip: ${popoutStrip.metrics.artworkWidth}`);
     console.log(`- Queue Height: ${queueView.metrics.bodyHeight}px | Empty Height: ${emptyView.metrics.bodyHeight}px | Banner Height: ${bannerView.metrics.bodyHeight}px`);
 
     if (!SKIP_SHEET && captures.length > 0) {
