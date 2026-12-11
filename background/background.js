@@ -820,6 +820,157 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
 }
 
 /**
+ * Toggle the normal toolbar flyout popup without un-minimizing Chrome or touching popout windows.
+ */
+async function toggleToolbarPopup() {
+  try {
+    if (chrome.runtime?.getContexts) {
+      const contexts = await chrome.runtime.getContexts({ contextTypes: ['POPUP'] });
+      const toolbarPopupContexts = contexts.filter(
+        (ctx) => !ctx.documentUrl || !ctx.documentUrl.includes('popout=1')
+      );
+      if (toolbarPopupContexts.length > 0) {
+        await chrome.runtime.sendMessage({ type: 'CLOSE_TOOLBAR_POPUP' }).catch(() => {});
+        return;
+      }
+    }
+
+    if (!chrome.action?.openPopup) {
+      console.warn('[Playkeys Background] chrome.action.openPopup is unavailable in this Chrome version.');
+      return;
+    }
+
+    const normalWindows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+    const focusedWin = normalWindows.find((w) => w.focused && w.state !== 'minimized');
+    let targetWin = focusedWin || null;
+
+    if (!targetWin) {
+      const lastFocused = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+      if (lastFocused && lastFocused.state !== 'minimized') {
+        targetWin = lastFocused;
+      } else {
+        targetWin = normalWindows.find((w) => w.state !== 'minimized') || null;
+      }
+    }
+
+    if (!targetWin) {
+      return;
+    }
+
+    const wasFocused = Boolean(targetWin.focused);
+    if (!wasFocused) {
+      await chrome.windows.update(targetWin.id, { focused: true });
+    }
+
+    try {
+      await chrome.action.openPopup({ windowId: targetWin.id });
+    } catch {
+      if (!wasFocused) {
+        await new Promise((r) => setTimeout(r, 80));
+        await chrome.action.openPopup({ windowId: targetWin.id });
+      }
+    }
+  } catch (err) {
+    console.warn('[Playkeys Background] Failed to toggle toolbar popup:', err);
+  }
+}
+
+async function findExistingPopoutWindow() {
+  const popoutUrl = chrome.runtime.getURL('popup/popup.html?popout=1');
+  const popups = await chrome.windows.getAll({ populate: true, windowTypes: ['popup'] });
+  return popups.find((w) => w.tabs && w.tabs.some((t) => t.url === popoutUrl)) || null;
+}
+
+async function openOrFocusPopoutWindow({ width, height } = {}) {
+  const popoutUrl = chrome.runtime.getURL('popup/popup.html?popout=1');
+  const existing = await findExistingPopoutWindow();
+  if (existing) {
+    const updateOpts = existing.state === 'minimized'
+      ? { state: 'normal', focused: true }
+      : { focused: true };
+    await chrome.windows.update(existing.id, updateOpts);
+    return { success: true, reused: true, windowId: existing.id };
+  }
+
+  let savedBounds = null;
+  try {
+    if (chrome.storage.local) {
+      const stored = await chrome.storage.local.get({ popoutBounds: null });
+      savedBounds = stored.popoutBounds || null;
+    }
+  } catch {
+    // Ignore local storage errors
+  }
+
+  const requestedWidth = Number(savedBounds?.width) || Number(width) || 386;
+  const requestedHeight = Number(savedBounds?.height) || Number(height) || 619;
+  const createOpts = {
+    url: popoutUrl,
+    type: 'popup',
+    width: Math.max(320, Math.min(900, Math.round(requestedWidth))),
+    height: Math.max(460, Math.min(1100, Math.round(requestedHeight)))
+  };
+  if (Number.isInteger(savedBounds?.left) && Number.isInteger(savedBounds?.top)) {
+    createOpts.left = savedBounds.left;
+    createOpts.top = savedBounds.top;
+  }
+
+  let created;
+  try {
+    created = await chrome.windows.create(createOpts);
+  } catch {
+    // Fallback without saved coordinates if monitor setup changed
+    delete createOpts.left;
+    delete createOpts.top;
+    created = await chrome.windows.create(createOpts);
+  }
+  if (created?.id) {
+    setTimeout(() => {
+      chrome.windows.update(created.id, { focused: true }).catch(() => {});
+    }, 200);
+  }
+  return { success: true, windowId: created?.id || null };
+}
+
+/**
+ * Toggle the standalone popout window: restore if minimized, close if open, create if absent.
+ */
+async function togglePopoutWindow() {
+  try {
+    const existing = await findExistingPopoutWindow();
+    if (existing) {
+      if (existing.state === 'minimized') {
+        await chrome.windows.update(existing.id, { state: 'normal', focused: true });
+        return;
+      }
+      if (
+        chrome.storage?.local &&
+        Number.isFinite(existing.width) &&
+        Number.isFinite(existing.height) &&
+        existing.width >= 300 &&
+        existing.height >= 420
+      ) {
+        await chrome.storage.local
+          .set({
+            popoutBounds: {
+              width: Math.round(existing.width),
+              height: Math.round(existing.height),
+              left: Number.isFinite(existing.left) ? Math.round(existing.left) : null,
+              top: Number.isFinite(existing.top) ? Math.round(existing.top) : null
+            }
+          })
+          .catch(() => {});
+      }
+      await chrome.windows.remove(existing.id);
+      return;
+    }
+    await openOrFocusPopoutWindow();
+  } catch (err) {
+    console.warn('[Playkeys Background] Failed to toggle popout window:', err);
+  }
+}
+
+/**
  * Global Keyboard Shortcuts Router (chrome.commands)
  */
 chrome.commands.onCommand.addListener(async (command) => {
@@ -861,6 +1012,12 @@ chrome.commands.onCommand.addListener(async (command) => {
       await dispatchPlayerAction('seekBy', -seekStepSeconds);
       break;
     }
+    case 'toggle_popup':
+      await toggleToolbarPopup();
+      break;
+    case 'toggle_popout':
+      await togglePopoutWindow();
+      break;
     default:
       console.warn('[Playkeys Background] Unknown command:', command);
   }
@@ -1067,54 +1224,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'OPEN_POPOUT_WINDOW': {
       if (!isExtensionPageSender(sender)) return;
       (async () => {
-        const popoutUrl = chrome.runtime.getURL('popup/popup.html?popout=1');
         try {
-          const popups = await chrome.windows.getAll({ populate: true, windowTypes: ['popup'] });
-          const existing = popups.find((w) => w.tabs && w.tabs.some((t) => t.url === popoutUrl));
-          if (existing) {
-            await chrome.windows.update(existing.id, { focused: true });
-            sendResponse({ success: true, reused: true });
-            return;
-          }
-
-          let savedBounds = null;
-          try {
-            if (chrome.storage.local) {
-              const stored = await chrome.storage.local.get({ popoutBounds: null });
-              savedBounds = stored.popoutBounds || null;
-            }
-          } catch {
-            // Ignore local storage errors
-          }
-
-          const requestedWidth = Number(savedBounds?.width) || Number(message.width) || 386;
-          const requestedHeight = Number(savedBounds?.height) || Number(message.height) || 619;
-          const createOpts = {
-            url: popoutUrl,
-            type: 'popup',
-            width: Math.max(320, Math.min(900, Math.round(requestedWidth))),
-            height: Math.max(460, Math.min(1100, Math.round(requestedHeight)))
-          };
-          if (Number.isInteger(savedBounds?.left) && Number.isInteger(savedBounds?.top)) {
-            createOpts.left = savedBounds.left;
-            createOpts.top = savedBounds.top;
-          }
-
-          let created;
-          try {
-            created = await chrome.windows.create(createOpts);
-          } catch {
-            // Fallback without saved coordinates if monitor setup changed
-            delete createOpts.left;
-            delete createOpts.top;
-            created = await chrome.windows.create(createOpts);
-          }
-          if (created?.id) {
-            setTimeout(() => {
-              chrome.windows.update(created.id, { focused: true }).catch(() => {});
-            }, 200);
-          }
-          sendResponse({ success: true, windowId: created?.id || null });
+          const result = await openOrFocusPopoutWindow({
+            width: message.width,
+            height: message.height
+          });
+          sendResponse(result);
         } catch (err) {
           console.warn('[Playkeys Background] Failed to open popout window:', err);
           sendResponse({ success: false, error: err.message });

@@ -57,17 +57,21 @@ document.addEventListener('DOMContentLoaded', () => {
   const pinnedBadgeIcon = document.getElementById('pinnedBadgeIcon');
   const btnTabSwitcher = document.getElementById('btnTabSwitcher');
   const tabSwitcherPopover = document.getElementById('tabSwitcherPopover');
+  const FLYOUT_DEFAULT_WIDTH = 370;
+  const FLYOUT_DEFAULT_HEIGHT = 550;
   const popoutBtn = document.getElementById('popoutBtn');
+  const resetPopoutSizeBtn = document.getElementById('resetPopoutSizeBtn');
   const isPopoutWindow = new URLSearchParams(window.location.search).get('popout') === '1';
   if (isPopoutWindow) {
     document.body.classList.add('popout-window');
     if (popoutBtn) popoutBtn.classList.add('hidden');
+    if (resetPopoutSizeBtn) resetPopoutSizeBtn.classList.remove('hidden');
 
-    const savePopoutBounds = () => {
+    const savePopoutBounds = (overrideBounds = null) => {
       try {
         if (!chrome.storage?.local) return;
-        const width = window.outerWidth;
-        const height = window.outerHeight;
+        const width = Number.isFinite(overrideBounds?.width) ? Math.round(overrideBounds.width) : window.outerWidth;
+        const height = Number.isFinite(overrideBounds?.height) ? Math.round(overrideBounds.height) : window.outerHeight;
         if (width < 300 || height < 420) return;
         chrome.storage.local
           .set({
@@ -87,11 +91,51 @@ document.addEventListener('DOMContentLoaded', () => {
     let popoutSaveTimer = null;
     const scheduleSavePopoutBounds = () => {
       clearTimeout(popoutSaveTimer);
-      popoutSaveTimer = setTimeout(savePopoutBounds, 250);
+      popoutSaveTimer = setTimeout(() => savePopoutBounds(), 250);
     };
     window.addEventListener('resize', scheduleSavePopoutBounds);
-    window.addEventListener('blur', savePopoutBounds);
-    window.addEventListener('pagehide', savePopoutBounds);
+    window.addEventListener('blur', () => savePopoutBounds());
+    window.addEventListener('pagehide', () => savePopoutBounds());
+
+    const getPopoutFrameDelta = () => {
+      const rawW =
+        Number.isFinite(window.outerWidth) && Number.isFinite(window.innerWidth)
+          ? window.outerWidth - window.innerWidth
+          : NaN;
+      const rawH =
+        Number.isFinite(window.outerHeight) && Number.isFinite(window.innerHeight)
+          ? window.outerHeight - window.innerHeight
+          : NaN;
+      const frameW = Number.isFinite(rawW) && rawW >= 0 && rawW <= 48 ? rawW : 16;
+      const frameH = Number.isFinite(rawH) && rawH >= 16 && rawH <= 96 ? rawH : 38;
+      return { frameW, frameH };
+    };
+
+    if (resetPopoutSizeBtn) {
+      resetPopoutSizeBtn.addEventListener('click', async () => {
+        if (!chrome.windows?.getCurrent || !chrome.windows?.update) return;
+        try {
+          const win = await chrome.windows.getCurrent();
+          if (!win?.id) return;
+          if (win.state && win.state !== 'normal') {
+            await chrome.windows.update(win.id, { state: 'normal' });
+            await new Promise((resolve) => setTimeout(resolve, 60));
+          }
+          const { frameW, frameH } = getPopoutFrameDelta();
+          const targetWidth = Math.round(FLYOUT_DEFAULT_WIDTH + frameW);
+          const targetHeight = Math.round(FLYOUT_DEFAULT_HEIGHT + frameH);
+          await chrome.windows.update(win.id, {
+            state: 'normal',
+            width: targetWidth,
+            height: targetHeight
+          });
+          clearTimeout(popoutSaveTimer);
+          savePopoutBounds({ width: targetWidth, height: targetHeight });
+        } catch (err) {
+          console.warn('[Playkeys Popup] Failed to reset popout window size:', err);
+        }
+      });
+    }
 
     // Re-commit popout favicons after initial window creation so Windows taskbar binds ICON_BIG on cold starts
     window.addEventListener(
@@ -1613,8 +1657,8 @@ document.addEventListener('DOMContentLoaded', () => {
           // Ignore storage errors
         }
         const rect = document.body.getBoundingClientRect();
-        const contentWidth = Math.ceil(rect.width) || 370;
-        const contentHeight = Math.ceil(rect.height) || 550;
+        const contentWidth = Math.ceil(rect.width) || FLYOUT_DEFAULT_WIDTH;
+        const contentHeight = Math.ceil(rect.height) || FLYOUT_DEFAULT_HEIGHT;
         const res = await chrome.runtime.sendMessage({
           type: 'OPEN_POPOUT_WINDOW',
           width: contentWidth + 16,
@@ -2296,6 +2340,13 @@ document.addEventListener('DOMContentLoaded', () => {
   // Real-time state & queue listeners from content scripts
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (!message) return;
+
+    if (message.type === 'CLOSE_TOOLBAR_POPUP') {
+      if (!isPopoutWindow && (!sender?.id || sender.id === chrome.runtime.id)) {
+        window.close();
+      }
+      return;
+    }
 
     if (message.type === 'PLEX_QUEUE_UPDATE') {
       if (sender.tab && activeTab && sender.tab.id === activeTab.id) {

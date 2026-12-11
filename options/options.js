@@ -30,7 +30,9 @@ import {
   resolvePopupShortcuts,
   resolveStepOption,
   serializeKeyEvent,
-  formatShortcutLabel
+  formatShortcutLabel,
+  formatSeekStepLabel,
+  formatSeekStepPhrase
 } from '../shared/shortcuts.js';
 import {
   DEFAULT_INDICATOR_STYLE,
@@ -1191,10 +1193,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function getSeekStepDesc(direction, verb = 'Jump') {
-    return `${verb} ${direction === 'forward' ? 'forward' : 'back'} ${currentSeekStep} seconds`;
+    return `${verb} ${direction === 'forward' ? 'forward' : 'back'} ${formatSeekStepPhrase(currentSeekStep)}`;
   }
 
   function getActionDisplayInfo(action) {
+    const seekLabel = formatSeekStepLabel(currentSeekStep);
+    const seekPhrase = formatSeekStepPhrase(currentSeekStep);
     switch (action.id) {
       case 'volumeUp':
         return { label: action.label, description: getVolumeStepDesc('up') };
@@ -1202,13 +1206,13 @@ document.addEventListener('DOMContentLoaded', () => {
         return { label: action.label, description: getVolumeStepDesc('down') };
       case 'seekBack':
         return {
-          label: `Seek Back ${currentSeekStep}s`,
-          description: `Rewind playback by ${currentSeekStep} seconds`
+          label: `Seek Back ${seekLabel}`,
+          description: `Rewind playback by ${seekPhrase}`
         };
       case 'seekForward':
         return {
-          label: `Seek Forward ${currentSeekStep}s`,
-          description: `Advance playback by ${currentSeekStep} seconds`
+          label: `Seek Forward ${seekLabel}`,
+          description: `Advance playback by ${seekPhrase}`
         };
       default:
         return { label: action.label, description: action.description };
@@ -1237,7 +1241,7 @@ document.addEventListener('DOMContentLoaded', () => {
       renderPopupShortcutsTable();
       try {
         await chrome.storage.sync.set({ seekStepSeconds: currentSeekStep });
-        showShortcutsToast(`Seek step set to ${currentSeekStep}s.`);
+        showShortcutsToast(`Seek step set to ${formatSeekStepLabel(currentSeekStep)}.`);
       } catch (err) {
         console.warn('[Playkeys Options] seekStepSeconds save error:', err);
       }

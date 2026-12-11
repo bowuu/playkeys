@@ -4,14 +4,31 @@
  * between the popup controller and the options page.
  */
 
-export const SEEK_STEP_OPTIONS = [5, 10, 15, 30];
+export const SEEK_STEP_OPTIONS = [5, 10, 15, 30, 60, 120, 180];
 export const DEFAULT_SEEK_STEP = 15;
-export const VOLUME_STEP_OPTIONS = [2, 5, 10];
+export const VOLUME_STEP_OPTIONS = [1, 2, 5, 10, 15, 20, 25];
 export const DEFAULT_VOLUME_STEP = 5;
 
 export function resolveStepOption(value, validOptions, fallback) {
   const num = Number(value);
   return validOptions.includes(num) ? num : fallback;
+}
+
+export function formatSeekStepLabel(seconds) {
+  const num = Number(seconds);
+  if (num >= 60 && num % 60 === 0) {
+    return `${num / 60}m`;
+  }
+  return `${num}s`;
+}
+
+export function formatSeekStepPhrase(seconds) {
+  const num = Number(seconds);
+  if (num >= 60 && num % 60 === 0) {
+    const mins = num / 60;
+    return `${mins} ${mins === 1 ? 'minute' : 'minutes'}`;
+  }
+  return `${num} ${num === 1 ? 'second' : 'seconds'}`;
 }
 
 export const POPUP_SHORTCUT_ACTIONS = [
