@@ -59,20 +59,32 @@ document.addEventListener('DOMContentLoaded', () => {
   const tabSwitcherPopover = document.getElementById('tabSwitcherPopover');
   const FLYOUT_DEFAULT_WIDTH = 370;
   const FLYOUT_DEFAULT_HEIGHT = 550;
+  const POPOUT_DEFAULT_SIZE_TOLERANCE = 6;
   const popoutBtn = document.getElementById('popoutBtn');
+  const unpopoutBtn = document.getElementById('unpopoutBtn');
   const resetPopoutSizeBtn = document.getElementById('resetPopoutSizeBtn');
   const isPopoutWindow = new URLSearchParams(window.location.search).get('popout') === '1';
   if (isPopoutWindow) {
     document.body.classList.add('popout-window');
     if (popoutBtn) popoutBtn.classList.add('hidden');
-    if (resetPopoutSizeBtn) resetPopoutSizeBtn.classList.remove('hidden');
+    if (unpopoutBtn) unpopoutBtn.classList.remove('hidden');
+
+    const isPopoutAtDefaultSize = () =>
+      Math.abs(window.innerWidth - FLYOUT_DEFAULT_WIDTH) <= POPOUT_DEFAULT_SIZE_TOLERANCE &&
+      Math.abs(window.innerHeight - FLYOUT_DEFAULT_HEIGHT) <= POPOUT_DEFAULT_SIZE_TOLERANCE;
+
+    const updateResetPopoutSizeVisibility = () => {
+      if (!resetPopoutSizeBtn) return;
+      resetPopoutSizeBtn.classList.toggle('hidden', isPopoutAtDefaultSize());
+    };
+    updateResetPopoutSizeVisibility();
 
     const savePopoutBounds = (overrideBounds = null) => {
       try {
         if (!chrome.storage?.local) return;
         const width = Number.isFinite(overrideBounds?.width) ? Math.round(overrideBounds.width) : window.outerWidth;
         const height = Number.isFinite(overrideBounds?.height) ? Math.round(overrideBounds.height) : window.outerHeight;
-        if (width < 300 || height < 420) return;
+        if (width < 200 || height < 140) return;
         chrome.storage.local
           .set({
             popoutBounds: {
@@ -89,7 +101,14 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     let popoutSaveTimer = null;
+    let popoutBounceRaf = null;
     const scheduleSavePopoutBounds = () => {
+      updateResetPopoutSizeVisibility();
+      if (popoutBounceRaf !== null) cancelAnimationFrame(popoutBounceRaf);
+      popoutBounceRaf = requestAnimationFrame(() => {
+        popoutBounceRaf = null;
+        refreshAllMetaBounces();
+      });
       clearTimeout(popoutSaveTimer);
       popoutSaveTimer = setTimeout(() => savePopoutBounds(), 250);
     };
@@ -131,6 +150,7 @@ document.addEventListener('DOMContentLoaded', () => {
           });
           clearTimeout(popoutSaveTimer);
           savePopoutBounds({ width: targetWidth, height: targetHeight });
+          updateResetPopoutSizeVisibility();
         } catch (err) {
           console.warn('[Playkeys Popup] Failed to reset popout window size:', err);
         }
@@ -1636,26 +1656,38 @@ document.addEventListener('DOMContentLoaded', () => {
   const POPOUT_HANDOFF_KEY = 'playkeys_popout_handoff';
   const POPOUT_HANDOFF_TTL_MS = 5000;
 
+  function writePopoutHandoffSnapshot() {
+    try {
+      localStorage.setItem(
+        POPOUT_HANDOFF_KEY,
+        JSON.stringify({
+          tab: activeTab,
+          state: currentState,
+          detectedTab,
+          plexTabs: availablePlexTabs,
+          pinnedTabId,
+          ratingMode,
+          progressBarStyle,
+          timestamp: Date.now()
+        })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function clearPopoutHandoffSnapshot() {
+    try {
+      localStorage.removeItem(POPOUT_HANDOFF_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   if (popoutBtn) {
     popoutBtn.addEventListener('click', async () => {
       try {
-        try {
-          localStorage.setItem(
-            POPOUT_HANDOFF_KEY,
-            JSON.stringify({
-              tab: activeTab,
-              state: currentState,
-              detectedTab,
-              plexTabs: availablePlexTabs,
-              pinnedTabId,
-              ratingMode,
-              progressBarStyle,
-              timestamp: Date.now()
-            })
-          );
-        } catch {
-          // Ignore storage errors
-        }
+        writePopoutHandoffSnapshot();
         const rect = document.body.getBoundingClientRect();
         const contentWidth = Math.ceil(rect.width) || FLYOUT_DEFAULT_WIDTH;
         const contentHeight = Math.ceil(rect.height) || FLYOUT_DEFAULT_HEIGHT;
@@ -1665,17 +1697,30 @@ document.addEventListener('DOMContentLoaded', () => {
           height: contentHeight + 38
         });
         if (!res?.success || res?.reused) {
-          try {
-            localStorage.removeItem(POPOUT_HANDOFF_KEY);
-          } catch {
-            // Ignore storage errors
-          }
+          clearPopoutHandoffSnapshot();
         }
         if (res?.success) {
           window.close();
         }
       } catch (err) {
         console.warn('[Playkeys Popup] Failed to open popout window:', err);
+      }
+    });
+  }
+
+  if (unpopoutBtn) {
+    unpopoutBtn.addEventListener('click', async () => {
+      try {
+        writePopoutHandoffSnapshot();
+        const res = await chrome.runtime.sendMessage({ type: 'DOCK_POPOUT_TO_FLYOUT' });
+        if (!res?.success) {
+          clearPopoutHandoffSnapshot();
+          window.close();
+        }
+      } catch (err) {
+        clearPopoutHandoffSnapshot();
+        console.warn('[Playkeys Popup] Failed to return to toolbar popup:', err);
+        window.close();
       }
     });
   }
@@ -1823,6 +1868,42 @@ document.addEventListener('DOMContentLoaded', () => {
     return svg;
   }
 
+  const POPOUT_SPLIT_MIN_WIDTH = 820;
+  const POPOUT_SPLIT_MIN_HEIGHT = 480;
+  const isPopoutSplitMode = () =>
+    isPopoutWindow &&
+    window.innerWidth >= POPOUT_SPLIT_MIN_WIDTH &&
+    window.innerHeight >= POPOUT_SPLIT_MIN_HEIGHT;
+
+  /**
+   * Synchronize dual-pane player + queue visibility for wide desktop popout sizes
+   */
+  function syncPopoutSplitView() {
+    const split = isPopoutSplitMode();
+    document.body.classList.toggle('popout-split-view', split);
+    if (split) {
+      tabPlayerPanel.classList.remove('hidden');
+      tabQueuePanel.classList.remove('hidden');
+      if (btnQueue) {
+        btnQueue.classList.remove('active');
+        btnQueue.setAttribute('aria-pressed', 'false');
+        btnQueue.title = 'Play Queue';
+      }
+      if (activeTab && !currentQueue) {
+        loadQueue(false);
+      }
+    } else {
+      const isQueue = activeViewTab === 'queue';
+      tabPlayerPanel.classList.toggle('hidden', isQueue);
+      tabQueuePanel.classList.toggle('hidden', !isQueue);
+      if (btnQueue) {
+        btnQueue.classList.toggle('active', isQueue);
+        btnQueue.setAttribute('aria-pressed', String(isQueue));
+        btnQueue.title = isQueue ? 'Back to Player' : 'Play Queue';
+      }
+    }
+  }
+
   /**
    * Switch between Player and Queue views
    */
@@ -1837,20 +1918,18 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    if (btnQueue) {
-      btnQueue.classList.toggle('active', isQueue);
-      btnQueue.setAttribute('aria-pressed', String(isQueue));
-      btnQueue.title = isQueue ? 'Back to Player' : 'Play Queue';
-    }
-
-    tabPlayerPanel.classList.toggle('hidden', isQueue);
-    tabQueuePanel.classList.toggle('hidden', !isQueue);
+    syncPopoutSplitView();
 
     if (isQueue && activeTab) {
       loadQueue(false);
     } else if (!isQueue) {
       refreshAllMetaBounces();
     }
+  }
+
+  if (isPopoutWindow) {
+    syncPopoutSplitView();
+    window.addEventListener('resize', syncPopoutSplitView);
   }
 
   function formatDurationSummary(totalSeconds) {
@@ -2461,31 +2540,29 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Initialization
   initStarSlots();
-  if (isPopoutWindow) {
-    try {
-      const rawHandoff = localStorage.getItem(POPOUT_HANDOFF_KEY);
-      if (rawHandoff) {
-        localStorage.removeItem(POPOUT_HANDOFF_KEY);
-        const snap = JSON.parse(rawHandoff);
-        if (snap && typeof snap === 'object' && Date.now() - (snap.timestamp || 0) <= POPOUT_HANDOFF_TTL_MS) {
-          if (snap.ratingMode) {
-            ratingMode = normalizeRatingMode(snap.ratingMode);
-          }
-          if (snap.progressBarStyle) {
-            applyProgressBarStyle(snap.progressBarStyle);
-          }
-          renderState(
-            snap.tab || null,
-            snap.state || null,
-            snap.detectedTab || null,
-            Array.isArray(snap.plexTabs) ? snap.plexTabs : null,
-            snap.pinnedTabId
-          );
+  try {
+    const rawHandoff = localStorage.getItem(POPOUT_HANDOFF_KEY);
+    if (rawHandoff) {
+      localStorage.removeItem(POPOUT_HANDOFF_KEY);
+      const snap = JSON.parse(rawHandoff);
+      if (snap && typeof snap === 'object' && Date.now() - (snap.timestamp || 0) <= POPOUT_HANDOFF_TTL_MS) {
+        if (snap.ratingMode) {
+          ratingMode = normalizeRatingMode(snap.ratingMode);
         }
+        if (snap.progressBarStyle) {
+          applyProgressBarStyle(snap.progressBarStyle);
+        }
+        renderState(
+          snap.tab || null,
+          snap.state || null,
+          snap.detectedTab || null,
+          Array.isArray(snap.plexTabs) ? snap.plexTabs : null,
+          snap.pinnedTabId
+        );
       }
-    } catch {
-      // Ignore handoff parse errors
     }
+  } catch {
+    // Ignore handoff parse errors
   }
   chrome.storage.sync
     .get(EXPORT_PREF_DEFAULTS)

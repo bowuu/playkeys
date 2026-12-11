@@ -430,6 +430,7 @@ describe('background/background.js sender gating & toggle_popup', () => {
         'EXECUTE_PLAYER_ACTION',
         'FOCUS_PLEX_TAB',
         'OPEN_POPOUT_WINDOW',
+        'DOCK_POPOUT_TO_FLYOUT',
         'SYNC_CUSTOM_ORIGINS'
       ];
 
@@ -526,6 +527,33 @@ describe('background/background.js sender gating & toggle_popup', () => {
         { popoutBounds: { width: 390, height: 620, left: 120, top: 80 } }
       ]);
       assert.deepEqual(windowRemoves, [77]);
+
+      // DOCK_POPOUT_TO_FLYOUT: saves bounds, closes popout window, and opens toolbar flyout
+      localStorageWrites.length = 0;
+      windowRemoves.length = 0;
+      windowUpdates.length = 0;
+      openPopupCalls.length = 0;
+      mockNormalWindows = [{ id: 15, focused: false, state: 'normal' }];
+      mockLastFocused = mockNormalWindows[0];
+      mockPopupWindows = [
+        {
+          id: 88,
+          state: 'normal',
+          width: 410,
+          height: 640,
+          left: 100,
+          top: 60,
+          tabs: [{ url: `chrome-extension://${extId}/popup/popup.html?popout=1` }]
+        }
+      ];
+      const dockRes = await sendToListener({ type: 'DOCK_POPOUT_TO_FLYOUT' }, popoutSender);
+      assert.equal(dockRes.asyncHandled, true);
+      assert.deepEqual(localStorageWrites, [
+        { popoutBounds: { width: 410, height: 640, left: 100, top: 60 } }
+      ]);
+      assert.deepEqual(windowRemoves, [88]);
+      assert.deepEqual(windowUpdates, [{ id: 15, opts: { focused: true } }]);
+      assert.deepEqual(openPopupCalls, [{ windowId: 15 }]);
     } finally {
       globalThis.chrome = prevChrome;
     }

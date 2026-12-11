@@ -185,11 +185,11 @@ body.popout-window .artwork-slot {
 }
 
 body.popout-window .artwork-wrapper {
-  width: clamp(92px, min(66vw, 100cqw, 100cqh), 500px);
+  width: min(66vw, 100cqw, 100cqh, 500px);
   height: auto;
   aspect-ratio: 1 / 1;
   flex-shrink: 0;
-  border-radius: clamp(10px, 2vmin, 18px);
+  border-radius: clamp(8px, 2vmin, 18px);
 }
 
 body.popout-window .artwork-placeholder {
@@ -320,6 +320,551 @@ body.popout-window .queue-panel {
 body.popout-window .empty-state {
   flex: 1;
   justify-content: center;
+}
+
+@media (max-height: 419px) {
+  body.popout-window .app-container {
+    padding: 10px 14px 12px;
+  }
+
+  body.popout-window .header {
+    margin-bottom: 8px;
+  }
+
+  body.popout-window .player-card {
+    gap: 10px;
+  }
+
+  body.popout-window #tabPlayerPanel {
+    gap: 8px;
+  }
+
+  body.popout-window .media-info-block {
+    gap: 10px;
+  }
+
+  body.popout-window .quality-pill-row {
+    display: none;
+  }
+
+  body.popout-window .timeline-section {
+    margin-top: 0;
+    margin-bottom: 2px;
+  }
+}
+
+@media (max-height: 369px) {
+  body.popout-window .rating-section,
+  body.popout-window .track-album {
+    display: none;
+  }
+}
+
+@media (max-height: 319px), (max-height: 360px) and (min-aspect-ratio: 4/3) {
+  body.popout-window .app-container {
+    padding: 8px 12px 10px;
+  }
+
+  body.popout-window .header {
+    margin-bottom: 6px;
+  }
+
+  body.popout-window .player-card {
+    gap: 6px;
+  }
+
+  body.popout-window #tabPlayerPanel {
+    gap: 6px;
+  }
+
+  body.popout-window .media-info-block {
+    flex-direction: row;
+    align-items: center;
+    text-align: left;
+    gap: 12px;
+  }
+
+  body.popout-window .artwork-slot {
+    flex: 0 0 auto;
+    width: auto;
+    height: auto;
+    container-type: normal;
+  }
+
+  body.popout-window .artwork-wrapper {
+    width: clamp(48px, min(28vh, 26vw), 112px);
+    height: auto;
+    aspect-ratio: 1 / 1;
+    border-radius: 8px;
+  }
+
+  body.popout-window .artwork-placeholder svg {
+    width: 44%;
+    height: 44%;
+    min-width: 22px;
+    min-height: 22px;
+  }
+
+  body.popout-window .meta-details {
+    flex: 1;
+    min-width: 0;
+    align-items: flex-start;
+    justify-content: center;
+  }
+
+  body.popout-window .track-title {
+    font-size: clamp(14px, 4.2vmin, 18px);
+  }
+
+  body.popout-window .track-artist {
+    font-size: clamp(12px, 3.3vmin, 14.5px);
+    margin-top: 2px;
+  }
+
+  body.popout-window .rating-section,
+  body.popout-window .quality-pill-row,
+  body.popout-window .track-album {
+    display: none;
+  }
+
+  body.popout-window .timeline-section {
+    margin-top: 0;
+    margin-bottom: 0;
+  }
+
+  body.popout-window .transport-pill {
+    height: 34px;
+    gap: 6px;
+    padding: 0 6px;
+  }
+
+  body.popout-window .play-pause-hero {
+    width: 40px;
+    height: 40px;
+  }
+
+  body.popout-window .play-pause-hero svg {
+    width: 22px;
+    height: 22px;
+  }
+
+  body.popout-window .transport-pill .control-btn:not(.play-pause-hero) svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  body.popout-window .controls-side .control-btn svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  body.popout-window .empty-state {
+    padding: 12px 14px;
+  }
+
+  body.popout-window .empty-icon-wrap {
+    display: none;
+  }
+}
+
+@media (max-height: 259px) {
+  body.popout-window .queue-header {
+    padding: 0 2px 4px;
+  }
+
+  body.popout-window .queue-meta {
+    display: none;
+  }
+
+  body.popout-window .queue-item {
+    padding: 4px 6px;
+    gap: 7px;
+  }
+
+  body.popout-window .queue-thumb {
+    width: 26px;
+    height: 26px;
+  }
+
+  body.popout-window .volume-slider-wrapper,
+  body.popout-window .volume-slider {
+    height: 64px;
+  }
+
+  body.popout-window .empty-subtitle {
+    display: none;
+  }
+
+  body.popout-window .empty-title {
+    font-size: 13.5px;
+    margin-bottom: 10px;
+  }
+
+  body.popout-window .empty-actions {
+    gap: 6px;
+  }
+
+  body.popout-window .empty-actions .btn-primary,
+  body.popout-window .empty-actions .btn-secondary {
+    padding: 6px 10px;
+  }
+}
+
+@media (max-height: 194px) {
+  body.popout-window .app-container {
+    padding: 6px 10px 8px;
+  }
+
+  body.popout-window .header {
+    margin-bottom: 4px;
+  }
+
+  body.popout-window .brand-logo {
+    width: 18px;
+    height: 18px;
+  }
+
+  body.popout-window .brand-name,
+  body.popout-window .status-label {
+    display: none;
+  }
+
+  body.popout-window .header .icon-btn {
+    padding: 4px;
+  }
+
+  body.popout-window .timeline-section {
+    display: none;
+  }
+
+  body.popout-window .artwork-wrapper {
+    width: clamp(40px, min(32vh, 22vw), 72px);
+    border-radius: 6px;
+  }
+
+  body.popout-window .transport-pill {
+    height: 30px;
+    gap: 4px;
+    padding: 0 4px;
+  }
+
+  body.popout-window .play-pause-hero {
+    width: 34px;
+    height: 34px;
+  }
+
+  body.popout-window .play-pause-hero svg {
+    width: 19px;
+    height: 19px;
+  }
+
+  body.popout-window .transport-pill .control-btn:not(.play-pause-hero) svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  body.popout-window .controls-side .control-btn {
+    padding: 4px;
+  }
+
+  body.popout-window .controls-side .control-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+}
+
+@media (max-width: 299px) {
+  body.popout-window .brand-name,
+  body.popout-window .status-label {
+    display: none;
+  }
+
+  body.popout-window .single-row-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  body.popout-window .controls-side-left {
+    display: none;
+  }
+
+  body.popout-window .controls-side-right {
+    margin-right: 0;
+  }
+
+  body.popout-window .time-label,
+  body.popout-window #totalDuration {
+    width: 34px;
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 244px) {
+  body.popout-window:not(:has(#tabQueuePanel:not(.hidden))) #btnQueue {
+    display: none;
+  }
+}
+
+@media (max-width: 214px) {
+  body.popout-window #volumeControl {
+    display: none;
+  }
+
+  body.popout-window:not(:has(#tabQueuePanel:not(.hidden))) .controls-side-right {
+    display: none;
+  }
+
+  body.popout-window:not(:has(#tabQueuePanel:not(.hidden))) .single-row-controls {
+    justify-content: center;
+  }
+
+  body.popout-window .time-label,
+  body.popout-window #totalDuration {
+    display: none;
+  }
+}
+
+@media (max-height: 129px) {
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .app-container {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    overflow: hidden;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .detected-banner {
+    display: none;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .header,
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .header-actions,
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .player-card,
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) #tabPlayerPanel {
+    display: contents;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .brand,
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) #headerConnectionControl,
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) #unpopoutBtn,
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) #optionsBtn {
+    display: none;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) #resetPopoutSizeBtn {
+    order: 3;
+    flex: 0 0 auto;
+    padding: 4px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .media-info-block {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 8px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .artwork-wrapper {
+    width: clamp(28px, 54vh, 42px);
+    border-radius: 6px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .artwork-placeholder svg {
+    min-width: 16px;
+    min-height: 16px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .track-title {
+    font-size: 13px;
+    line-height: 1.25;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .track-artist {
+    font-size: 11.5px;
+    line-height: 1.25;
+    margin-top: 1px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .single-row-controls {
+    order: 2;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex: 0 0 auto;
+    width: auto;
+    margin: 0;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .controls-side-left,
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .controls-side-right {
+    display: none;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .transport-pill {
+    height: 28px;
+    gap: 2px;
+    padding: 0 3px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .play-pause-hero {
+    width: 32px;
+    height: 32px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .play-pause-hero svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .transport-pill .control-btn:not(.play-pause-hero) {
+    padding: 3px;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .transport-pill .control-btn:not(.play-pause-hero) svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  body.popout-window:has(#tabQueuePanel:not(.hidden)) .app-container {
+    overflow-y: auto;
+  }
+
+  body.popout-window:has(#emptyState:not(.hidden)) .app-container {
+    padding: 4px 10px;
+    overflow-y: auto;
+  }
+
+  body.popout-window:has(#emptyState:not(.hidden)) .header {
+    margin-bottom: 2px;
+  }
+
+  body.popout-window .empty-state {
+    padding: 2px 0;
+  }
+
+  body.popout-window .empty-title {
+    display: none;
+  }
+
+  body.popout-window .empty-actions {
+    flex-direction: row;
+    max-width: none;
+    gap: 6px;
+  }
+
+  body.popout-window .empty-actions .split-btn-group,
+  body.popout-window .empty-actions .btn-secondary {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+  }
+
+  body.popout-window .empty-actions .btn-primary,
+  body.popout-window .empty-actions .btn-secondary {
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+}
+
+@media (max-height: 129px) and (max-width: 259px) {
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .artwork-slot {
+    display: none;
+  }
+}
+
+@media (max-height: 129px) and (max-width: 199px) {
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .transport-pill .control-btn:not(.play-pause-hero) {
+    display: none;
+  }
+
+  body.popout-window:has(#playerCard:not(.hidden)):has(#tabQueuePanel.hidden) .transport-pill {
+    padding: 0;
+    background: transparent;
+    border-color: transparent;
+  }
+}
+
+@media (max-width: 174px), (max-height: 54px) {
+  body.popout-window .app-container {
+    overflow-y: auto;
+  }
+}
+
+@media (min-height: 780px) {
+  body.popout-window .media-info-block {
+    justify-content: center;
+  }
+
+  body.popout-window .artwork-slot {
+    max-height: min(66vw, 500px);
+    align-items: flex-end;
+  }
+}
+
+@media (min-width: 820px) and (min-height: 480px) {
+  body.popout-window .app-container {
+    max-width: 1140px;
+    padding: 20px 28px 26px;
+  }
+
+  body.popout-window.popout-split-view .player-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1.08fr) minmax(300px, 0.92fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+    column-gap: clamp(24px, 3vw, 44px);
+    row-gap: 16px;
+    align-items: stretch;
+  }
+
+  body.popout-window.popout-split-view #tabPlayerPanel {
+    grid-column: 1;
+    grid-row: 1;
+    min-height: 0;
+  }
+
+  body.popout-window.popout-split-view .media-info-block {
+    justify-content: center;
+  }
+
+  body.popout-window.popout-split-view .artwork-slot {
+    max-height: min(38vw, 52vh, 440px);
+    align-items: flex-end;
+  }
+
+  body.popout-window.popout-split-view .artwork-wrapper {
+    width: min(74cqw, 100cqh, 440px);
+  }
+
+  body.popout-window.popout-split-view .single-row-controls {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  body.popout-window.popout-split-view #btnQueue {
+    display: none;
+  }
+
+  body.popout-window.popout-split-view #tabQueuePanel {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    min-height: 0;
+    padding: 14px;
+    background: color-mix(in srgb, var(--bg-secondary) 56%, transparent);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+  }
+
+  :root[data-background="blur"] body.popout-window.popout-split-view #tabQueuePanel,
+  :root[data-background="spotlight"] body.popout-window.popout-split-view #tabQueuePanel {
+    background: var(--surface-glass);
+    backdrop-filter: blur(10px);
+  }
+
+  body.popout-window.popout-split-view #tabQueuePanel .queue-header {
+    padding: 0 2px 8px;
+  }
 }
 
 :root[data-background="gradient"] body {
