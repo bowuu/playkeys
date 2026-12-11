@@ -23,7 +23,7 @@
           </svg>
           <div class="brand-text">
             <h2>Playkeys</h2>
-            <span class="version-tag">for Plex Web &bull; v1.6.0</span>
+            <span class="version-tag">for Plex Web &bull; v1.6.1</span>
           </div>
         </div>
       </div>
@@ -654,6 +654,18 @@
                 <td><span class="scope-pill in-chrome">Chrome</span></td>
                 <td class="cmd-desc-cell">Jump back 15 seconds</td>
               </tr>
+              <tr data-command="toggle_popup">
+                <td class="action-cell">Toggle Flyout</td>
+                <td class="shortcut-cell"><span class="unassigned-key">Unassigned</span></td>
+                <td><span class="scope-pill in-chrome">Chrome</span></td>
+                <td>Show or hide the toolbar flyout when Chrome is visible</td>
+              </tr>
+              <tr data-command="toggle_popout">
+                <td class="action-cell">Toggle Popout</td>
+                <td class="shortcut-cell"><span class="unassigned-key">Unassigned</span></td>
+                <td><span class="scope-pill in-chrome">Chrome</span></td>
+                <td>Open or close the standalone Playkeys popout window</td>
+              </tr>
             </tbody>
           </table>
 
@@ -710,6 +722,18 @@
                   <input type="radio" name="seekStepSeconds" value="30" />
                   <span>30s</span>
                 </label>
+                <label class="step-pill" data-step="60">
+                  <input type="radio" name="seekStepSeconds" value="60" />
+                  <span>1m</span>
+                </label>
+                <label class="step-pill" data-step="120">
+                  <input type="radio" name="seekStepSeconds" value="120" />
+                  <span>2m</span>
+                </label>
+                <label class="step-pill" data-step="180">
+                  <input type="radio" name="seekStepSeconds" value="180" />
+                  <span>3m</span>
+                </label>
               </div>
             </div>
 
@@ -719,6 +743,10 @@
                 <p class="card-caption mb-0">Adjustment amount for volume up and down shortcuts.</p>
               </div>
               <div id="volumeStepGrid" class="step-pill-row" role="radiogroup" aria-label="Volume step size">
+                <label class="step-pill" data-step="1">
+                  <input type="radio" name="volumeStepPercent" value="1" />
+                  <span>1%</span>
+                </label>
                 <label class="step-pill" data-step="2">
                   <input type="radio" name="volumeStepPercent" value="2" />
                   <span>2%</span>
@@ -730,6 +758,18 @@
                 <label class="step-pill" data-step="10">
                   <input type="radio" name="volumeStepPercent" value="10" />
                   <span>10%</span>
+                </label>
+                <label class="step-pill" data-step="15">
+                  <input type="radio" name="volumeStepPercent" value="15" />
+                  <span>15%</span>
+                </label>
+                <label class="step-pill" data-step="20">
+                  <input type="radio" name="volumeStepPercent" value="20" />
+                  <span>20%</span>
+                </label>
+                <label class="step-pill" data-step="25">
+                  <input type="radio" name="volumeStepPercent" value="25" />
+                  <span>25%</span>
                 </label>
               </div>
             </div>

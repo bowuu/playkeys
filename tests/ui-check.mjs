@@ -201,8 +201,8 @@ function buildChromeMockScript(scenario) {
       accentColor: scenario.accentColor || 'ember',
       customAccentHex: '#f43f5e',
       toolbarIndicatorStyle: 'icon',
-      customServers: [],
-      customOrigins: [],
+      customServers: scenario.customServers || [],
+      customOrigins: scenario.customOrigins || [],
       builtinServerEnabled: true,
       defaultLaunchServerId: 'builtin',
       popupShortcuts: {},
@@ -271,7 +271,21 @@ function buildChromeMockScript(scenario) {
       videoCodec: CFG.videoCodec,
     };
 
+    window.__mockLocalStorageWrites = [];
+    window.__mockWindowsUpdates = [];
+    let mockWinState = CFG.windowState || 'normal';
+
     window.chrome = {
+      windows: {
+        getCurrent() {
+          return Promise.resolve({ id: 777, state: mockWinState, type: 'popup' });
+        },
+        update(windowId, updateInfo) {
+          window.__mockWindowsUpdates.push({ windowId, ...updateInfo });
+          if (updateInfo?.state) mockWinState = updateInfo.state;
+          return Promise.resolve({ id: windowId, state: mockWinState, ...updateInfo });
+        },
+      },
       storage: {
         local: {
           get(defaults, cb) {
@@ -279,7 +293,8 @@ function buildChromeMockScript(scenario) {
             if (cb) cb(out);
             return Promise.resolve(out);
           },
-          set(_patch, cb) {
+          set(patch, cb) {
+            window.__mockLocalStorageWrites.push(patch);
             if (cb) cb();
             return Promise.resolve();
           },
@@ -460,6 +475,24 @@ async function runScenario(cdp, baseUrl, scenario) {
       await new Promise((r) => setTimeout(r, 150));
     }
 
+    let customResult = null;
+    if (scenario.customScript) {
+      const customEval = await cdp.send(
+        'Runtime.evaluate',
+        {
+          returnByValue: true,
+          awaitPromise: true,
+          expression: scenario.customScript,
+        },
+        sessionId
+      );
+      if (customEval.exceptionDetails) {
+        errors.push(customEval.exceptionDetails.text || 'Custom script exception');
+      } else {
+        customResult = customEval.result?.value ?? null;
+      }
+    }
+
     const metricsRes = await cdp.send(
       'Runtime.evaluate',
       {
@@ -540,6 +573,20 @@ async function runScenario(cdp, baseUrl, scenario) {
             })(),
             queueMetaText: document.getElementById('queueMeta')?.textContent || '',
             pinVisible: Boolean(document.getElementById('pinnedBadgeIcon') && !document.getElementById('pinnedBadgeIcon').classList.contains('hidden')),
+            popoutBtnVisible: Boolean(document.getElementById('popoutBtn') && !document.getElementById('popoutBtn').classList.contains('hidden')),
+            resetPopoutSizeBtnVisible: Boolean(document.getElementById('resetPopoutSizeBtn') && !document.getElementById('resetPopoutSizeBtn').classList.contains('hidden')),
+            resetPopoutSizeRect: (() => {
+              const btn = document.getElementById('resetPopoutSizeBtn');
+              if (!btn || btn.classList.contains('hidden')) return null;
+              const r = btn.getBoundingClientRect();
+              return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+            })(),
+            headerOptionsRect: (() => {
+              const btn = document.getElementById('optionsBtn');
+              if (!btn) return null;
+              const r = btn.getBoundingClientRect();
+              return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) };
+            })(),
             qualityTextTransform: document.getElementById('qualityPillAudio') ? getComputedStyle(document.getElementById('qualityPillAudio')).textTransform : '',
             previewVisible: Boolean(document.getElementById('livePreviewPhone')),
             sidebarPreviewHidden: Boolean(document.getElementById('sidebarLivePreview')?.classList.contains('hidden')),
@@ -571,7 +618,7 @@ async function runScenario(cdp, baseUrl, scenario) {
     }
 
     await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier }, sessionId);
-    return { metrics: m, errors, screenshotBase64 };
+    return { metrics: m, customResult, errors, screenshotBase64 };
   } finally {
     if (onException) cdp.off('Runtime.exceptionThrown', onException);
     if (onConsole) cdp.off('Runtime.consoleAPICalled', onConsole);
@@ -686,6 +733,8 @@ async function main() {
     assert.ok(baseline.metrics.playBtnBottom <= baseline.metrics.bodyHeight, 'Play button clipped');
     assert.ok(baseline.metrics.shuffleRight < baseline.metrics.transportLeft, 'Shuffle overlaps transport pill');
     assert.ok(baseline.metrics.transportRight < baseline.metrics.queueLeft, 'Transport pill overlaps queue button');
+    assert.equal(baseline.metrics.popoutBtnVisible, true, 'Popout button should be visible in normal flyout');
+    assert.equal(baseline.metrics.resetPopoutSizeBtnVisible, false, 'Reset size button should be hidden in normal flyout');
     captures.push({
       title: 'Dark + Blur (Stars)',
       meta: `${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} | art ${baseline.metrics.artworkWidth}`,
@@ -825,6 +874,9 @@ async function main() {
       capture: true,
     });
     assert.equal(popoutDefault.errors.length, 0);
+    assert.equal(popoutDefault.metrics.popoutBtnVisible, false, 'Popout button should be hidden in popout window');
+    assert.equal(popoutDefault.metrics.resetPopoutSizeBtnVisible, true, 'Reset size button should be visible in popout window');
+    assert.ok(popoutDefault.metrics.resetPopoutSizeRect && popoutDefault.metrics.headerOptionsRect && popoutDefault.metrics.resetPopoutSizeRect.right <= popoutDefault.metrics.headerOptionsRect.left, 'Reset size button should sit left of settings button');
     assert.ok(popoutDefault.metrics.scrollHeight <= popoutDefault.metrics.clientHeight, 'Popout default overflowed vertically');
     assert.ok(Math.abs(popoutDefault.metrics.artworkWidth - baseline.metrics.artworkWidth) <= 4, `Popout default art ${popoutDefault.metrics.artworkWidth} != popup ${baseline.metrics.artworkWidth}`);
     captures.push({
@@ -854,7 +906,7 @@ async function main() {
       screenshotBase64: popoutSmall.screenshotBase64,
     });
 
-    // 11. Popout Large (520 x 760)
+    // 11. Popout Large (520 x 760) + Reset Window Size button action
     const popoutLarge = await runScenario(cdp, baseUrl, {
       popout: true,
       viewport: { width: 520, height: 760 },
@@ -863,8 +915,31 @@ async function main() {
       ratingMode: 'half_stars',
       userRating: 7,
       capture: true,
+      customScript: `(async () => {
+        document.getElementById('resetPopoutSizeBtn')?.click();
+        await new Promise((r) => setTimeout(r, 80));
+        return {
+          updates: window.__mockWindowsUpdates,
+          storageWrites: window.__mockLocalStorageWrites,
+          frameW: window.outerWidth - window.innerWidth,
+          frameH: window.outerHeight - window.innerHeight,
+        };
+      })()`,
     });
     assert.equal(popoutLarge.errors.length, 0);
+    assert.equal(popoutLarge.metrics.popoutBtnVisible, false);
+    assert.equal(popoutLarge.metrics.resetPopoutSizeBtnVisible, true);
+    assert.ok(popoutLarge.customResult?.updates?.length >= 1, 'Expected resetPopoutSizeBtn click to call chrome.windows.update');
+    const lastWinUpdate = popoutLarge.customResult.updates[popoutLarge.customResult.updates.length - 1];
+    const expectedFrameW = popoutLarge.customResult.frameW >= 0 && popoutLarge.customResult.frameW <= 48 ? popoutLarge.customResult.frameW : 16;
+    const expectedFrameH = popoutLarge.customResult.frameH >= 16 && popoutLarge.customResult.frameH <= 96 ? popoutLarge.customResult.frameH : 38;
+    assert.equal(lastWinUpdate.state, 'normal');
+    assert.equal(lastWinUpdate.width, 370 + expectedFrameW);
+    assert.equal(lastWinUpdate.height, 550 + expectedFrameH);
+    const lastBoundsWrite = popoutLarge.customResult.storageWrites.findLast((w) => w && w.popoutBounds);
+    assert.ok(lastBoundsWrite, 'Expected resetPopoutSizeBtn to persist popoutBounds');
+    assert.equal(lastBoundsWrite.popoutBounds.width, 370 + expectedFrameW);
+    assert.equal(lastBoundsWrite.popoutBounds.height, 550 + expectedFrameH);
     assert.ok(popoutLarge.metrics.scrollHeight <= popoutLarge.metrics.clientHeight, 'Popout large overflowed vertically');
     assert.ok(popoutLarge.metrics.artworkWidth >= 340, 'Popout large artwork did not scale up');
     captures.push({
@@ -873,19 +948,79 @@ async function main() {
       screenshotBase64: popoutLarge.screenshotBase64,
     });
 
-    // 12. Options Page version, preview, About links & tab check
+    // 12. Options Page full 4-tab walkthrough, live preview updates, legacy server backfill & About links
     const optionsView = await runScenario(cdp, baseUrl, {
       page: '/options/options.html',
       viewport: { width: 1200, height: 820 },
-      optionsTab: 'shortcuts',
+      customOrigins: ['http://192.168.1.50/*'],
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const waitFor = async (pred, timeoutMs = 1000) => {
+          const start = Date.now();
+          while (Date.now() - start < timeoutMs) {
+            if (pred()) return true;
+            await sleep(25);
+          }
+          return false;
+        };
+
+        const preview = document.getElementById('livePreviewPhone');
+        document.querySelector('#accentColorGrid .accent-pill[data-accent="cyan"]')?.click();
+        document.querySelector('#popupThemeGrid .mode-card[data-theme="light"]')?.click();
+        document.querySelector('#popupBackgroundGrid .mode-card[data-background="spotlight"]')?.click();
+        document.querySelector('#ratingModeGrid .mode-card[data-mode="thumbs"]')?.click();
+        document.querySelector('#progressBarStyleGrid .mode-card[data-style="minimal"]')?.click();
+        await sleep(80);
+        const previewState = {
+          theme: preview?.dataset.previewTheme,
+          background: preview?.dataset.previewBackground,
+          thumbsVisible: !document.getElementById('previewThumbs')?.classList.contains('hidden'),
+          timelineStyle: document.getElementById('previewTimeline')?.dataset.style,
+          metaLabel: document.getElementById('previewMetaLabel')?.textContent || '',
+        };
+
+        document.querySelector('.nav-item[data-tab="shortcuts"]')?.click();
+        await sleep(60);
+        const shortcutRows = document.querySelectorAll('#popupShortcutsBody tr').length;
+        const shortcutsSidebarHidden = Boolean(document.getElementById('sidebarLivePreview')?.classList.contains('hidden'));
+
+        document.querySelector('.nav-item[data-tab="servers"]')?.click();
+        await waitFor(() => document.querySelectorAll('#customServerList .server-item').length === 1);
+        const serverCountText = document.getElementById('serverCountBadge')?.textContent || '';
+        const customServerRows = document.querySelectorAll('#customServerList .server-item').length;
+        const firstServerPattern = document.querySelector('#customServerList .server-pattern')?.textContent || '';
+
+        document.querySelector('.nav-item[data-tab="about"]')?.click();
+        await sleep(60);
+        const aboutVisible = !document.getElementById('section-about')?.classList.contains('hidden');
+
+        return {
+          previewState,
+          shortcutRows,
+          shortcutsSidebarHidden,
+          serverCountText,
+          customServerRows,
+          firstServerPattern,
+          aboutVisible,
+        };
+      })()`,
     });
-    assert.equal(optionsView.errors.length, 0);
+    assert.equal(optionsView.errors.length, 0, `Options errors: ${optionsView.errors.join('; ')}`);
     assert.ok(optionsView.metrics.optionsVersion.includes(`v${manifest.version}`), `Options version mismatch: ${optionsView.metrics.optionsVersion}`);
     assert.equal(optionsView.metrics.previewVisible, true, 'Options should render live preview phone');
-    assert.equal(optionsView.metrics.sidebarPreviewHidden, true, 'Sidebar live preview should hide on Shortcuts tab');
     assert.equal(optionsView.metrics.aboutLinkCount, 2, 'Options About page should include CWS and GitHub links');
-    assert.equal(optionsView.metrics.seekStepCount, 4, 'Options should render 4 seek step pills');
-    assert.equal(optionsView.metrics.volumeStepCount, 3, 'Options should render 3 volume step pills');
+    assert.equal(optionsView.metrics.seekStepCount, 7, 'Options should render 7 seek step pills');
+    assert.equal(optionsView.metrics.volumeStepCount, 7, 'Options should render 7 volume step pills');
+    assert.equal(optionsView.customResult.previewState.theme, 'light', 'Live preview theme should switch to light');
+    assert.equal(optionsView.customResult.previewState.background, 'spotlight', 'Live preview background should switch to spotlight');
+    assert.equal(optionsView.customResult.previewState.thumbsVisible, true, 'Live preview should switch to thumbs rating');
+    assert.equal(optionsView.customResult.previewState.timelineStyle, 'minimal', 'Live preview timeline should switch to minimal');
+    assert.ok(optionsView.customResult.shortcutRows >= 8, `Expected >= 8 popup shortcut rows, got ${optionsView.customResult.shortcutRows}`);
+    assert.equal(optionsView.customResult.shortcutsSidebarHidden, true, 'Sidebar live preview should hide on Shortcuts tab');
+    assert.equal(optionsView.customResult.customServerRows, 1, 'Legacy customOrigins should backfill 1 server row');
+    assert.equal(optionsView.customResult.serverCountText, '2 Servers', `Unexpected server count: ${optionsView.customResult.serverCountText}`);
+    assert.ok(optionsView.customResult.firstServerPattern.includes('http://192.168.1.50/*'), 'Backfilled server pattern missing');
+    assert.equal(optionsView.customResult.aboutVisible, true, 'About tab should become visible when clicked');
 
     // Lossy Audio-only Quality Pill check (codec + bitrate only, kbps casing)
     const lossyAudioRes = await runScenario(cdp, baseUrl, {
@@ -987,7 +1122,55 @@ async function main() {
     assert.ok(volOpen.metrics.volPopoverRect.bottom <= volOpen.metrics.volTriggerTop, 'Volume popover should open upward above trigger');
     assert.ok(volOpen.metrics.volPopoverRect.right <= volOpen.metrics.bodyWidth, 'Volume popover clipped on right edge');
 
-    console.log('ALL 14 UI CHECKS PASSED');
+    // 15. Popup interactive controls (remaining-time toggle & Play Queue live filter)
+    const interactiveRes = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'blur',
+      isPlaying: false,
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const durBtn = document.getElementById('totalDuration');
+        const initialDur = durBtn?.textContent || '';
+        durBtn?.click();
+        await sleep(40);
+        const remainingDur = durBtn?.textContent || '';
+        const remainingPressed = durBtn?.getAttribute('aria-pressed');
+
+        document.getElementById('btnQueue')?.click();
+        await sleep(220);
+        document.getElementById('btnToggleQueueFilter')?.click();
+        await sleep(40);
+        const filterInput = document.getElementById('queueFilterInput');
+        filterInput.value = 'Jazz';
+        filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+        await sleep(40);
+        const visibleFiltered = Array.from(document.querySelectorAll('#queueList .queue-item')).filter((el) => !el.classList.contains('hidden')).length;
+        const matchedTitle = document.querySelector('#queueList .queue-item:not(.hidden) .queue-item-title')?.textContent || '';
+
+        filterInput.value = 'NoSuchTrackXYZ';
+        filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+        await sleep(40);
+        const emptyNoticeVisible = !document.getElementById('queueFilterEmpty')?.classList.contains('hidden');
+
+        return {
+          initialDur,
+          remainingDur,
+          remainingPressed,
+          visibleFiltered,
+          matchedTitle,
+          emptyNoticeVisible,
+        };
+      })()`,
+    });
+    assert.equal(interactiveRes.errors.length, 0, `Interactive errors: ${interactiveRes.errors.join('; ')}`);
+    assert.equal(interactiveRes.customResult.initialDur, '1:35');
+    assert.equal(interactiveRes.customResult.remainingDur, '-0:48');
+    assert.equal(interactiveRes.customResult.remainingPressed, 'true');
+    assert.equal(interactiveRes.customResult.visibleFiltered, 1);
+    assert.equal(interactiveRes.customResult.matchedTitle, 'Jazz Track');
+    assert.equal(interactiveRes.customResult.emptyNoticeVisible, true);
+
+    console.log('ALL 15 UI CHECKS PASSED');
     console.log(`- Baseline Popup: ${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} (art ${baseline.metrics.artworkWidth}x${baseline.metrics.artworkHeight})`);
     console.log(`- Popout Default: art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}, Compact: art ${popoutSmall.metrics.artworkWidth}, Large: art ${popoutLarge.metrics.artworkWidth}`);
     console.log(`- Queue Height: ${queueView.metrics.bodyHeight}px | Empty Height: ${emptyView.metrics.bodyHeight}px | Banner Height: ${bannerView.metrics.bodyHeight}px`);

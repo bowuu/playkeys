@@ -40,6 +40,8 @@ A Chrome extension that adds global media keys, dynamic playback status icons, a
 | **Toggle Mute** | *Unassigned* | In Chrome / Global | Mute / unmute audio |
 | **Seek Forward** | *Unassigned* | In Chrome / Global | Jump forward (default 15s, configurable) |
 | **Seek Back** | *Unassigned* | In Chrome / Global | Jump back (default 15s, configurable) |
+| **Toggle Flyout** | *Unassigned* | In Chrome / Global | Show or hide the toolbar flyout when Chrome is visible |
+| **Toggle Popout** | *Unassigned* | In Chrome / Global | Open or close the standalone Playkeys popout window |
 
 Global shortcuts (including optional keys, due to Chrome's 4-default-shortcut limit) can be customized at `chrome://extensions/shortcuts`.
 

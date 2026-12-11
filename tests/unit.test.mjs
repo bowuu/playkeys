@@ -16,9 +16,13 @@ import {
   resolvePopupShortcuts,
   serializeKeyEvent,
   formatShortcutLabel,
+  formatSeekStepLabel,
+  formatSeekStepPhrase,
   resolveStepOption,
   SEEK_STEP_OPTIONS,
-  DEFAULT_SEEK_STEP
+  DEFAULT_SEEK_STEP,
+  VOLUME_STEP_OPTIONS,
+  DEFAULT_VOLUME_STEP
 } from '../shared/shortcuts.js';
 import {
   isLosslessAudioCodec,
@@ -108,14 +112,32 @@ describe('shared/shortcuts.js', () => {
     assert.equal(formatShortcutLabel('KeyW'), 'W');
   });
 
-  it('preserves explicit empty bindings and validates step options', () => {
+  it('preserves explicit empty bindings, validates step options, and formats seek step labels', () => {
     const resolved = resolvePopupShortcuts({ playPause: '', volumeUp: 'KeyU' });
     assert.equal(resolved.playPause, '');
     assert.equal(resolved.volumeUp, 'KeyU');
     assert.equal(resolved.next, 'KeyD');
 
     assert.equal(resolveStepOption(10, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP), 10);
+    assert.equal(resolveStepOption(60, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP), 60);
+    assert.equal(resolveStepOption(120, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP), 120);
+    assert.equal(resolveStepOption(180, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP), 180);
     assert.equal(resolveStepOption(99, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP), DEFAULT_SEEK_STEP);
+
+    assert.equal(resolveStepOption(1, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP), 1);
+    assert.equal(resolveStepOption(15, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP), 15);
+    assert.equal(resolveStepOption(20, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP), 20);
+    assert.equal(resolveStepOption(25, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP), 25);
+    assert.equal(resolveStepOption(33, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP), DEFAULT_VOLUME_STEP);
+
+    assert.equal(formatSeekStepLabel(15), '15s');
+    assert.equal(formatSeekStepLabel(60), '1m');
+    assert.equal(formatSeekStepLabel(120), '2m');
+    assert.equal(formatSeekStepLabel(180), '3m');
+    assert.equal(formatSeekStepPhrase(15), '15 seconds');
+    assert.equal(formatSeekStepPhrase(60), '1 minute');
+    assert.equal(formatSeekStepPhrase(120), '2 minutes');
+    assert.equal(formatSeekStepPhrase(180), '3 minutes');
   });
 });
 
@@ -275,15 +297,32 @@ describe('shared/prefs.js', () => {
   });
 });
 
-describe('background/background.js sender gating', () => {
+describe('background/background.js sender gating & toggle_popup', () => {
   it('accepts extension flyout, popout window, and options tab senders while rejecting web content scripts', async () => {
     const prevChrome = globalThis.chrome;
     const messageListeners = [];
+    const commandListeners = [];
     const extId = 'playkeys-test-id';
+
+    let mockContexts = [];
+    let mockNormalWindows = [];
+    let mockPopupWindows = [];
+    let mockLastFocused = null;
+    const sentMessages = [];
+    const windowUpdates = [];
+    const windowCreates = [];
+    const windowRemoves = [];
+    const localStorageWrites = [];
+    const openPopupCalls = [];
+
     globalThis.chrome = {
       runtime: {
         id: extId,
         getURL: (path = '') => `chrome-extension://${extId}/${path}`,
+        getContexts: async () => mockContexts,
+        sendMessage: async (msg) => {
+          sentMessages.push(msg);
+        },
         onMessage: { addListener: (fn) => messageListeners.push(fn) },
         onInstalled: { addListener: () => {} },
         onStartup: { addListener: () => {} }
@@ -291,7 +330,12 @@ describe('background/background.js sender gating', () => {
       storage: {
         onChanged: { addListener: () => {} },
         sync: { get: async () => ({}), set: async () => {} },
-        local: { get: async () => ({}) },
+        local: {
+          get: async () => ({}),
+          set: async (data) => {
+            localStorageWrites.push(data);
+          }
+        },
         session: { get: async () => ({}), set: async () => {} }
       },
       permissions: {
@@ -299,17 +343,42 @@ describe('background/background.js sender gating', () => {
         onRemoved: { addListener: () => {} },
         contains: async () => false
       },
-      commands: { onCommand: { addListener: () => {} } },
+      commands: { onCommand: { addListener: (fn) => commandListeners.push(fn) } },
       tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} }, query: async () => [] },
-      windows: { getAll: async () => [], create: async () => ({ id: null }), update: async () => {} },
-      action: { setIcon: async () => {}, setBadgeText: async () => {}, setTitle: async () => {} },
+      windows: {
+        getAll: async (opts = {}) => {
+          if (opts.windowTypes?.includes('popup')) return mockPopupWindows;
+          return mockNormalWindows;
+        },
+        getLastFocused: async () => mockLastFocused,
+        create: async (opts) => {
+          windowCreates.push(opts);
+          return { id: null };
+        },
+        update: async (id, opts) => {
+          windowUpdates.push({ id, opts });
+        },
+        remove: async (id) => {
+          windowRemoves.push(id);
+        }
+      },
+      action: {
+        setIcon: async () => {},
+        setBadgeText: async () => {},
+        setTitle: async () => {},
+        openPopup: async (opts) => {
+          openPopupCalls.push(opts);
+        }
+      },
       scripting: { getRegisteredContentScripts: async () => [], registerContentScripts: async () => {} }
     };
 
     try {
       await import('../background/background.js');
       assert.equal(messageListeners.length, 1);
+      assert.equal(commandListeners.length, 1);
       const onMessage = messageListeners[0];
+      const onCommand = commandListeners[0];
 
       const sendToListener = (msg, sender) =>
         new Promise((resolve) => {
@@ -383,6 +452,80 @@ describe('background/background.js sender gating', () => {
         const foreignRes = await sendToListener({ type }, foreignSender);
         assert.equal(foreignRes.asyncHandled, false, `foreign ${type}`);
       }
+
+      // toggle_popup: closes open toolbar flyout without touching popout windows
+      mockContexts = [{ contextType: 'POPUP', documentUrl: `chrome-extension://${extId}/popup/popup.html` }];
+      await onCommand('toggle_popup');
+      assert.deepEqual(sentMessages, [{ type: 'CLOSE_TOOLBAR_POPUP' }]);
+      assert.equal(openPopupCalls.length, 0);
+
+      // toggle_popup: opens flyout on focused normal window without calling windows.update
+      sentMessages.length = 0;
+      mockContexts = [{ contextType: 'POPUP', documentUrl: `chrome-extension://${extId}/popup/popup.html?popout=1` }];
+      mockNormalWindows = [{ id: 10, focused: true, state: 'normal' }];
+      mockLastFocused = mockNormalWindows[0];
+      await onCommand('toggle_popup');
+      assert.equal(sentMessages.length, 0);
+      assert.equal(windowUpdates.length, 0);
+      assert.deepEqual(openPopupCalls, [{ windowId: 10 }]);
+
+      // toggle_popup: focuses visible (non-minimized) unfocused window and opens flyout
+      openPopupCalls.length = 0;
+      mockContexts = [];
+      mockNormalWindows = [{ id: 11, focused: false, state: 'maximized' }];
+      mockLastFocused = mockNormalWindows[0];
+      await onCommand('toggle_popup');
+      assert.deepEqual(windowUpdates, [{ id: 11, opts: { focused: true } }]);
+      assert.deepEqual(openPopupCalls, [{ windowId: 11 }]);
+
+      // toggle_popup: ignores when all normal Chrome windows are minimized
+      windowUpdates.length = 0;
+      openPopupCalls.length = 0;
+      mockNormalWindows = [{ id: 12, focused: false, state: 'minimized' }];
+      mockLastFocused = mockNormalWindows[0];
+      await onCommand('toggle_popup');
+      assert.equal(windowUpdates.length, 0);
+      assert.equal(openPopupCalls.length, 0);
+
+      // toggle_popout: creates standalone popout window when absent
+      windowCreates.length = 0;
+      windowUpdates.length = 0;
+      mockPopupWindows = [];
+      await onCommand('toggle_popout');
+      assert.equal(windowCreates.length, 1);
+      assert.equal(windowCreates[0].type, 'popup');
+      assert.equal(windowCreates[0].url, `chrome-extension://${extId}/popup/popup.html?popout=1`);
+
+      // toggle_popout: restores minimized popout window instead of closing it
+      windowUpdates.length = 0;
+      mockPopupWindows = [
+        {
+          id: 77,
+          state: 'minimized',
+          tabs: [{ url: `chrome-extension://${extId}/popup/popup.html?popout=1` }]
+        }
+      ];
+      await onCommand('toggle_popout');
+      assert.deepEqual(windowUpdates, [{ id: 77, opts: { state: 'normal', focused: true } }]);
+      assert.equal(windowRemoves.length, 0);
+
+      // toggle_popout: saves bounds and closes open popout window
+      mockPopupWindows = [
+        {
+          id: 77,
+          state: 'normal',
+          width: 390,
+          height: 620,
+          left: 120,
+          top: 80,
+          tabs: [{ url: `chrome-extension://${extId}/popup/popup.html?popout=1` }]
+        }
+      ];
+      await onCommand('toggle_popout');
+      assert.deepEqual(localStorageWrites, [
+        { popoutBounds: { width: 390, height: 620, left: 120, top: 80 } }
+      ]);
+      assert.deepEqual(windowRemoves, [77]);
     } finally {
       globalThis.chrome = prevChrome;
     }
