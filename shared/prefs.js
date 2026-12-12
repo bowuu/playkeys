@@ -31,6 +31,7 @@ export const DEFAULT_THEME_ID = 'dark';
 export const DEFAULT_RATING_MODE = 'half_stars';
 export const DEFAULT_PROGRESS_STYLE = 'wave';
 export const DEFAULT_INDICATOR_STYLE = 'icon';
+export const DEFAULT_HIGHLIGHT_UNKNOWN_TRACKS = false;
 
 export const VALID_THEMES = new Set(['auto', 'dark', 'light', 'black']);
 export const VALID_BACKGROUNDS = VALID_BACKGROUND_IDS;
@@ -55,6 +56,7 @@ export const EXPORT_PREF_DEFAULTS = Object.freeze({
   ratingMode: DEFAULT_RATING_MODE,
   progressBarStyle: DEFAULT_PROGRESS_STYLE,
   toolbarIndicatorStyle: DEFAULT_INDICATOR_STYLE,
+  highlightUnknownTracks: DEFAULT_HIGHLIGHT_UNKNOWN_TRACKS,
   popupShortcuts: DEFAULT_POPUP_SHORTCUTS,
   seekStepSeconds: DEFAULT_SEEK_STEP,
   volumeStepPercent: DEFAULT_VOLUME_STEP,
@@ -101,6 +103,10 @@ export function resolveStoredPrefs(raw = {}) {
     toolbarIndicatorStyle: VALID_INDICATOR_STYLES.has(src.toolbarIndicatorStyle)
       ? src.toolbarIndicatorStyle
       : DEFAULT_INDICATOR_STYLE,
+    highlightUnknownTracks:
+      typeof src.highlightUnknownTracks === 'boolean'
+        ? src.highlightUnknownTracks
+        : DEFAULT_HIGHLIGHT_UNKNOWN_TRACKS,
     popupShortcuts: resolvePopupShortcuts(src.popupShortcuts),
     seekStepSeconds: resolveStepOption(src.seekStepSeconds, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP),
     volumeStepPercent: resolveStepOption(src.volumeStepPercent, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP)
@@ -225,6 +231,9 @@ export function parseAndMigrateImport(rawText) {
   }
   if (typeof src.toolbarIndicatorStyle === 'string' && VALID_INDICATOR_STYLES.has(src.toolbarIndicatorStyle)) {
     nextSync.toolbarIndicatorStyle = src.toolbarIndicatorStyle;
+  }
+  if (typeof src.highlightUnknownTracks === 'boolean') {
+    nextSync.highlightUnknownTracks = src.highlightUnknownTracks;
   }
   if (src.popupShortcuts && typeof src.popupShortcuts === 'object' && !Array.isArray(src.popupShortcuts)) {
     nextSync.popupShortcuts = resolvePopupShortcuts(src.popupShortcuts);

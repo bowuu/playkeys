@@ -6,7 +6,7 @@
  */
 
 (() => {
-  const BRIDGE_VERSION = 13;
+  const BRIDGE_VERSION = 14;
   const postTargetOrigin =
     window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
 
@@ -672,6 +672,55 @@
     return queue;
   }
 
+  function mergeEnrichedQueue(primaryQueue, metadataSourceQueue) {
+    if (!primaryQueue) return metadataSourceQueue || null;
+    if (!metadataSourceQueue || !Array.isArray(metadataSourceQueue.items)) return primaryQueue;
+
+    const metaById = new Map();
+    for (const item of metadataSourceQueue.items) {
+      if (item?.playQueueItemID) {
+        metaById.set(Number(item.playQueueItemID), item);
+      }
+    }
+
+    const mergedItems = primaryQueue.items.map((item) => {
+      const rich = item?.playQueueItemID ? metaById.get(Number(item.playQueueItemID)) : null;
+      if (!rich) return item;
+      return {
+        ...item,
+        ratingKey: item.ratingKey || rich.ratingKey,
+        parentRatingKey: item.parentRatingKey || rich.parentRatingKey,
+        mediaType: item.mediaType || rich.mediaType,
+        episodeIndex: item.episodeIndex || rich.episodeIndex,
+        year: item.year || rich.year,
+        title: item.title && item.title !== 'Unknown Track' ? item.title : rich.title || item.title,
+        artist: item.artist || rich.artist,
+        album: item.album || rich.album,
+        duration: item.duration || rich.duration,
+        artworkUrl: item.artworkUrl || rich.artworkUrl,
+        audioCodec: rich.audioCodec || item.audioCodec,
+        videoCodec: rich.videoCodec || item.videoCodec,
+        bitrate: rich.bitrate || item.bitrate,
+        audioBitrate: rich.audioBitrate || item.audioBitrate,
+        bitDepth: rich.bitDepth || item.bitDepth,
+        samplingRate: rich.samplingRate || item.samplingRate,
+        channels: rich.channels || item.channels,
+        videoHeight: rich.videoHeight || item.videoHeight
+      };
+    });
+
+    return {
+      ...primaryQueue,
+      playQueueTitle:
+        metadataSourceQueue.playQueueTitle && metadataSourceQueue.playQueueTitle !== 'Play Queue'
+          ? metadataSourceQueue.playQueueTitle
+          : primaryQueue.playQueueTitle,
+      totalCount: metadataSourceQueue.totalCount || primaryQueue.totalCount,
+      shuffled: Boolean(metadataSourceQueue.shuffled ?? primaryQueue.shuffled),
+      items: mergedItems
+    };
+  }
+
   async function fetchPlayQueueFromStoredUrl() {
     if (!queueStore.lastQueueUrl) return null;
     try {
@@ -689,19 +738,31 @@
       if (data?.MediaContainer) {
         const parsedUrl = new URL(queueStore.lastQueueUrl);
         const token = parsedUrl.searchParams.get('X-Plex-Token') || queueStore.token;
-        const normalized = applyPendingSelection(
-          normalizeMediaContainerQueue(data.MediaContainer, parsedUrl.origin, token)
-        );
+        const normalized = normalizeMediaContainerQueue(data.MediaContainer, parsedUrl.origin, token);
         const reduxQueue = buildQueueFromRedux();
+
+        let resolvedQueue = normalized;
         if (
-          reduxQueue?.selectedItemID &&
-          normalized.selectedItemID !== reduxQueue.selectedItemID &&
-          normalized.items.some((it) => Number(it.playQueueItemID) === Number(reduxQueue.selectedItemID))
+          reduxQueue &&
+          Array.isArray(reduxQueue.items) &&
+          reduxQueue.items.length > 0 &&
+          (!normalized.playQueueID || reduxQueue.playQueueID === normalized.playQueueID)
         ) {
-          normalized.selectedItemID = reduxQueue.selectedItemID;
-          normalized.selectedOffset = reduxQueue.selectedOffset;
+          const reduxHasSelected =
+            !normalized.selectedItemID ||
+            reduxQueue.items.some((it) => Number(it.playQueueItemID) === Number(normalized.selectedItemID));
+          if (reduxHasSelected) {
+            resolvedQueue = mergeEnrichedQueue(reduxQueue, normalized);
+          } else if (
+            reduxQueue.selectedItemID &&
+            normalized.items.some((it) => Number(it.playQueueItemID) === Number(reduxQueue.selectedItemID))
+          ) {
+            normalized.selectedItemID = reduxQueue.selectedItemID;
+            normalized.selectedOffset = reduxQueue.selectedOffset;
+          }
         }
-        queueStore.queue = normalized;
+
+        queueStore.queue = applyPendingSelection(resolvedQueue);
         broadcastQueueUpdate();
         return queueStore.queue;
       }
@@ -763,7 +824,11 @@
       const pqItemId = Number(parsed.searchParams.get('playQueueItemID'));
       const containerKey = parsed.searchParams.get('containerKey') || '';
       const pqMatch = /\/playQueues\/(\d+)/i.exec(containerKey);
-      if (pqMatch && !queueStore.lastQueueUrl && queueStore.token) {
+      if (
+        pqMatch &&
+        queueStore.token &&
+        (!queueStore.lastQueueUrl || !queueStore.lastQueueUrl.includes(`/playQueues/${pqMatch[1]}`))
+      ) {
         queueStore.lastQueueUrl = `${parsed.origin}/playQueues/${pqMatch[1]}?own=1&X-Plex-Token=${encodeURIComponent(queueStore.token)}`;
         scheduleQueueRefresh(100);
       }
@@ -898,34 +963,66 @@
     return null;
   }
 
-  function findPlayQueueButton() {
-    const explicit = document.querySelector(
-      'button[aria-label="Play Queue"], button[title="Play Queue"], button[aria-description="Play Queue"], button[class*="playQueue" i]'
-    );
-    if (explicit) return explicit;
+  function isElementVisible(el) {
+    return Boolean(el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0));
+  }
 
-    const volBtn = document.querySelector('button[class*="PlayerControls-volumeButton-"]');
+  function findPlayQueueButton(explicitScope = null) {
+    const playerRoots = explicitScope
+      ? [explicitScope]
+      : [
+          ...Array.from(document.querySelectorAll('[class*="PlayerControls-"], [class*="PlayerContainer-"]')),
+          document
+        ];
+
+    const explicitSelectors = [
+      'button[aria-label="Play Queue"]',
+      'button[title="Play Queue"]',
+      'button[aria-description="Play Queue"]',
+      'button[data-testid*="playQueue" i]',
+      'button[class*="playQueue" i]'
+    ];
+
+    for (const root of playerRoots) {
+      for (const sel of explicitSelectors) {
+        try {
+          const matches = Array.from(root.querySelectorAll(sel));
+          const visible = matches.find(isElementVisible);
+          if (visible) return visible;
+        } catch {
+          // Ignore unsupported selector
+        }
+      }
+    }
+
+    const volBtns = Array.from(
+      (explicitScope || document).querySelectorAll('button[class*="PlayerControls-volumeButton-"]')
+    );
+    const volBtn = volBtns.find(isElementVisible) || volBtns[0] || null;
     if (volBtn) {
       const directPrev = volBtn.previousElementSibling;
-      if (directPrev && directPrev.tagName === 'BUTTON') return directPrev;
+      if (directPrev && directPrev.tagName === 'BUTTON' && isElementVisible(directPrev)) return directPrev;
       const wrapperPrev = volBtn.parentElement?.previousElementSibling;
       if (wrapperPrev) {
-        if (wrapperPrev.tagName === 'BUTTON') return wrapperPrev;
+        if (wrapperPrev.tagName === 'BUTTON' && isElementVisible(wrapperPrev)) return wrapperPrev;
         const nestedBtn = wrapperPrev.querySelector('button');
-        if (nestedBtn) return nestedBtn;
+        if (nestedBtn && isElementVisible(nestedBtn)) return nestedBtn;
       }
     }
 
     const playerScope =
-      document.querySelector('[class*="PlayerContainer-"], [class*="PlayerControls-"]') || document;
-    return findButtonByA11yLabel(/^play queue$/i, playerScope);
+      explicitScope ||
+      document.querySelector('[class*="PlayerContainer-"], [class*="PlayerControls-"]') ||
+      document;
+    const byLabel = findButtonByA11yLabel(/^play queue$/i, playerScope);
+    return isElementVisible(byLabel) ? byLabel : null;
   }
 
   function findMinimizePlayerButton() {
     const playerScope =
-      document.querySelector(
-        '[class*="Player-fullPlayerContainer-"], [class*="PlayerContainer-"], [class*="PlayerControls-"]'
-      ) || document;
+      document.querySelector('[class*="Player-fullPlayerContainer-"]') ||
+      document.querySelector('[class*="PlayerContainer-"], [class*="PlayerControls-"]') ||
+      document;
     const explicit = playerScope.querySelector(
       'button[aria-label="Minimize Player"], button[title="Minimize Player"], button[aria-description="Minimize Player"], button[data-testid*="minimize" i], button[class*="minimize" i]'
     );
@@ -988,7 +1085,7 @@
     return rows;
   }
 
-  function extractFiberItemFromElement(el, maxHops = 24) {
+  function extractFiberItemFromElement(el, maxHops = 40) {
     if (!el) return null;
     const fiberKey = Object.keys(el).find(
       (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
@@ -1003,7 +1100,8 @@
         props?.metadata ||
         props?.track ||
         props?.mediaItem ||
-        props?.data;
+        props?.data ||
+        (props && (props.playQueueItemID || props.ratingKey) ? props : null);
       if (candidate && (candidate.playQueueItemID || candidate.ratingKey || candidate.title)) {
         return candidate;
       }
@@ -1015,8 +1113,8 @@
 
   function extractFiberItem(row) {
     return (
-      extractFiberItemFromElement(row, 24) ||
-      extractFiberItemFromElement(getRowPlayButton(row), 24)
+      extractFiberItemFromElement(row) ||
+      extractFiberItemFromElement(getRowPlayButton(row))
     );
   }
 
@@ -1214,6 +1312,7 @@
   }
 
   async function refreshPlayQueue(allowDomPeek = false) {
+    // Run first so queueStore.lastQueueUrl can be hydrated from Redux before fetching server metadata
     const reduxQueue = buildQueueFromRedux();
 
     if (queueStore.lastQueueUrl) {
@@ -1275,7 +1374,18 @@
       }
     }
 
-    // 2. Match by title + artist (then title-only fallback)
+    // 2. Match by React fiber ratingKey (resilient across metadata refreshes)
+    if (payload.ratingKey) {
+      const targetRatingKey = String(payload.ratingKey);
+      for (const row of rows) {
+        const fiberItem = extractFiberItem(row);
+        if (fiberItem && fiberItem.ratingKey && String(fiberItem.ratingKey) === targetRatingKey) {
+          return row;
+        }
+      }
+    }
+
+    // 3. Match by title + artist (then title-only fallback)
     if (payload.title) {
       const targetTitle = payload.title.trim().toLowerCase();
       const targetArtist = (payload.artist || '').trim().toLowerCase();
@@ -1299,7 +1409,7 @@
       }
     }
 
-    // 3. Fallback by index only when caller explicitly permits positional matching
+    // 4. Fallback by index only when caller explicitly permits positional matching
     if (
       allowIndexFallback &&
       Number.isInteger(payload.index) &&
@@ -1312,8 +1422,13 @@
     return null;
   }
 
+  function scrollQueueTo(scroller, top) {
+    scroller.scrollTop = top;
+    scroller.dispatchEvent(new Event('scroll', { bubbles: false }));
+  }
+
   async function findVirtualizedQueueRow(payload) {
-    let rows = await waitForQueueRows(1000);
+    let rows = await waitForQueueRows(1100);
     if (!rows || rows.length === 0) return null;
 
     let matched = matchRowInList(rows, payload, false);
@@ -1327,7 +1442,7 @@
       // Try jumping near the proportional offset first when the window index is known
       if (totalItems > 0 && Number.isInteger(payload.index) && payload.index >= 0) {
         const approxRatio = payload.index / Math.max(1, totalItems - 1);
-        scroller.scrollTop = Math.round(maxScroll * approxRatio);
+        scrollQueueTo(scroller, Math.round(maxScroll * approxRatio));
         await new Promise((r) => setTimeout(r, 70));
         rows = getRenderedQueueRows();
         matched = matchRowInList(rows, payload, false);
@@ -1337,7 +1452,7 @@
       // Sweep through the virtualized list from top to bottom
       const step = Math.max(180, Math.floor(scroller.clientHeight * 0.7));
       for (let pos = 0; pos <= maxScroll + step && pos <= maxScroll * 1.1; pos += step) {
-        scroller.scrollTop = Math.min(maxScroll, pos);
+        scrollQueueTo(scroller, Math.min(maxScroll, pos));
         await new Promise((r) => setTimeout(r, 50));
         rows = getRenderedQueueRows();
         matched = matchRowInList(rows, payload, false);
@@ -1346,14 +1461,37 @@
       }
     }
 
-    // Last resort: check positional index on the top-most slice only if ID/title unavailable
-    if (!payload.playQueueItemID && !payload.title) {
+    // Last resort: check positional index on the top-most slice only if ID/ratingKey/title unavailable
+    if (!payload.playQueueItemID && !payload.ratingKey && !payload.title) {
       return matchRowInList(getRenderedQueueRows(), payload, true);
     }
     return null;
   }
 
   let cachedReduxStore = null;
+
+  function findFiberByElement(el) {
+    if (!el) return null;
+    const key = Object.keys(el).find(
+      (k) =>
+        k.startsWith('__reactContainer') ||
+        k.startsWith('__reactFiber') ||
+        k.startsWith('__reactInternalInstance$')
+    );
+    return key ? el[key] : null;
+  }
+
+  function getFiberStore(fiber) {
+    if (!fiber) return null;
+    const candidates = [fiber.memoizedProps, fiber.pendingProps, fiber.stateNode];
+    for (const cand of candidates) {
+      const s = cand?.store || cand?.value?.store;
+      if (s && typeof s.getState === 'function' && typeof s.dispatch === 'function') {
+        return s;
+      }
+    }
+    return null;
+  }
 
   function getPlexReduxContext() {
     let store =
@@ -1364,50 +1502,79 @@
         : null;
 
     if (!store) {
-      const plexRoot = document.querySelector('#plex');
-      const rootKey =
-        plexRoot &&
-        Object.keys(plexRoot).find(
-          (k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber')
-        );
-      if (!rootKey) return null;
-
-      const stack = [plexRoot[rootKey]];
-      let steps = 0;
-      while (stack.length > 0 && steps < 300) {
-        const node = stack.pop();
-        steps += 1;
-        const p = node.memoizedProps;
-        if (p && p.store && typeof p.store.getState === 'function' && typeof p.store.dispatch === 'function') {
-          store = p.store;
-          cachedReduxStore = store;
-          break;
+      // 1. Walk upward from any mounted Plex component to hit <Provider store={store}> directly
+      const mountedSeeds = [
+        document.querySelector('[class*="PlayerContainer-"]'),
+        document.querySelector('#plex > *'),
+        document.querySelector('#plex')
+      ];
+      for (const seed of mountedSeeds) {
+        let up = findFiberByElement(seed);
+        let hops = 0;
+        while (up && hops < 60) {
+          const found = getFiberStore(up);
+          if (found) {
+            store = found;
+            cachedReduxStore = store;
+            break;
+          }
+          up = up.return;
+          hops += 1;
         }
-        if (node.child) stack.push(node.child);
-        if (node.sibling) stack.push(node.sibling);
+        if (store) break;
+      }
+    }
+
+    if (!store) {
+      // 2. Breadth-first search from #plex root fiber (avoids deep sibling-branch exhaustion)
+      const plexRoot = document.querySelector('#plex');
+      const rootFiber = findFiberByElement(plexRoot);
+      if (rootFiber) {
+        const bfsQueue = [rootFiber];
+        let cursor = 0;
+        while (cursor < bfsQueue.length && cursor < 2500) {
+          const node = bfsQueue[cursor++];
+          const found = getFiberStore(node);
+          if (found) {
+            store = found;
+            cachedReduxStore = store;
+            break;
+          }
+          if (node.child) bfsQueue.push(node.child);
+          if (node.sibling) bfsQueue.push(node.sibling);
+        }
       }
     }
     if (!store) return null;
 
     let playerType = 'audioVideo';
     const playerEl = document.querySelector('[class*="PlayerContainer-"]');
-    const playerKey =
-      playerEl &&
-      Object.keys(playerEl).find(
-        (k) => k.startsWith('__reactFiber') || k.startsWith('__reactInternalInstance$')
-      );
-    if (playerKey) {
-      const pStack = [playerEl[playerKey]];
-      let pSteps = 0;
-      while (pStack.length > 0 && pSteps < 80) {
-        const node = pStack.pop();
-        pSteps += 1;
-        if (node.memoizedProps?.playerType) {
-          playerType = node.memoizedProps.playerType;
+    const playerFiber = findFiberByElement(playerEl);
+    if (playerFiber) {
+      let up = playerFiber;
+      let hops = 0;
+      while (up && hops < 20) {
+        const pt = up.memoizedProps?.playerType || up.pendingProps?.playerType;
+        if (pt) {
+          playerType = pt;
           break;
         }
-        if (node.child) pStack.push(node.child);
-        if (node.sibling) pStack.push(node.sibling);
+        up = up.return;
+        hops += 1;
+      }
+      if (playerType === 'audioVideo') {
+        const pQueue = [playerFiber];
+        let pCursor = 0;
+        while (pCursor < pQueue.length && pCursor < 120) {
+          const node = pQueue[pCursor++];
+          const pt = node.memoizedProps?.playerType || node.pendingProps?.playerType;
+          if (pt) {
+            playerType = pt;
+            break;
+          }
+          if (node.child) pQueue.push(node.child);
+          if (node.sibling) pQueue.push(node.sibling);
+        }
       }
     }
 
@@ -1441,7 +1608,17 @@
         });
       }
 
-      // 2. Match by title + artist via Redux entities
+      // 2. Match by ratingKey (resilient when metadata refreshed or item ID came from DOM fallback)
+      if (targetIndex === -1 && payload.ratingKey) {
+        const targetRatingKey = String(payload.ratingKey);
+        targetIndex = pqItems.findIndex((entityId) => {
+          const pqRec = pqEntities[entityId];
+          const meta = pqRec?.metadataItem ? metaEntities[pqRec.metadataItem] : null;
+          return meta && meta.ratingKey && String(meta.ratingKey) === targetRatingKey;
+        });
+      }
+
+      // 3. Match by title + artist via Redux entities
       if (targetIndex === -1 && payload.title) {
         const targetTitle = payload.title.trim().toLowerCase();
         const targetArtist = (payload.artist || '').trim().toLowerCase();
@@ -1457,10 +1634,11 @@
         });
       }
 
-      // 3. Positional fallback only when ID/title unavailable
+      // 4. Positional fallback only when ID/ratingKey/title unavailable
       if (
         targetIndex === -1 &&
         (!Number.isFinite(targetId) || targetId <= 0) &&
+        !payload.ratingKey &&
         !payload.title &&
         Number.isInteger(payload.index) &&
         payload.index >= 0 &&
@@ -1504,7 +1682,28 @@
     }
   }
 
-  async function playQueueItem(payload) {
+  let playQueueSelectionChain = Promise.resolve();
+
+  function playQueueItem(payload) {
+    const run = playQueueSelectionChain.then(
+      () => executePlayQueueItem(payload),
+      () => executePlayQueueItem(payload)
+    );
+    playQueueSelectionChain = run.catch(() => {});
+    return run;
+  }
+
+  async function waitForQueueScroller(timeoutMs = 450) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const scroller = findPlayQueueScroller();
+      if (scroller) return scroller;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return findPlayQueueScroller();
+  }
+
+  async function executePlayQueueItem(payload) {
     if (!payload) return false;
 
     if (playQueueItemViaRedux(payload)) {
@@ -1512,6 +1711,7 @@
     }
 
     const wasClosed = !findPlayQueueScroller();
+    const fullPlayerWasOpen = Boolean(document.querySelector('[class*="Player-fullPlayerContainer-"]'));
 
     const executeSelection = async () => {
       if (wasClosed) {
@@ -1521,19 +1721,30 @@
           return false;
         }
         dispatchRealClick(openBtn);
+
+        const scroller = await waitForQueueScroller(400);
+        if (!scroller) {
+          const fullPlayerEl = document.querySelector('[class*="Player-fullPlayerContainer-"]');
+          if (fullPlayerEl) {
+            const innerQueueBtn = findPlayQueueButton(fullPlayerEl);
+            if (innerQueueBtn && innerQueueBtn !== openBtn) {
+              dispatchRealClick(innerQueueBtn);
+            }
+          }
+        }
       }
 
       const matchedRow = await findVirtualizedQueueRow(payload);
       if (!matchedRow) {
         console.warn('[Playkeys Bridge] playQueueItem aborted: matching row not found', payload);
-        if (wasClosed) dispatchRealClick(findMinimizePlayerButton());
+        if (wasClosed && !fullPlayerWasOpen) dispatchRealClick(findMinimizePlayerButton());
         return false;
       }
 
       const targetPlayBtn = getRowPlayButton(matchedRow);
       if (!targetPlayBtn) {
         console.warn('[Playkeys Bridge] playQueueItem aborted: row play button not found');
-        if (wasClosed) dispatchRealClick(findMinimizePlayerButton());
+        if (wasClosed && !fullPlayerWasOpen) dispatchRealClick(findMinimizePlayerButton());
         return false;
       }
 
@@ -1560,7 +1771,7 @@
         }
       }
 
-      if (wasClosed) {
+      if (wasClosed && !fullPlayerWasOpen) {
         dispatchRealClick(findMinimizePlayerButton());
       }
 

@@ -49,6 +49,8 @@
   --tab-active-color: var(--accent-hover);
   --ui-muted: rgba(120, 128, 142, 0.88);
   --rating-inactive: var(--ui-muted);
+  --unknown-track-color: #fde047;
+  --unknown-track-shadow: 0 0 8px rgba(250, 204, 21, 0.45);
 }
 
 :root[data-theme="black"] {
@@ -103,6 +105,8 @@
   --wave-thumb-filter-hover: drop-shadow(0 2px 6px var(--accent-glow));
   --tab-active-color: var(--accent);
   --ui-muted: rgba(71, 85, 105, 0.88);
+  --unknown-track-color: #92400e;
+  --unknown-track-shadow: 0 0 6px rgba(217, 119, 6, 0.18);
 }
 
 * {
@@ -1462,6 +1466,16 @@ body.popout-window .empty-state {
 .queue-item.active .queue-item-duration {
   color: var(--text-secondary);
   font-weight: 600;
+}
+
+/* Highlight tracks missing metadata titles ("Unknown Track") */
+.queue-item.is-unknown-track .queue-item-title,
+.queue-item.active.is-unknown-track .queue-item-title {
+  color: var(--unknown-track-color);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-shadow: var(--unknown-track-shadow);
 }
 
 .queue-item-artist {

@@ -35,6 +35,7 @@ import {
   formatSeekStepPhrase
 } from '../shared/shortcuts.js';
 import {
+  DEFAULT_HIGHLIGHT_UNKNOWN_TRACKS,
   DEFAULT_INDICATOR_STYLE,
   DEFAULT_PROGRESS_STYLE,
   DEFAULT_RATING_MODE,
@@ -91,6 +92,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const progressBarStyleRadios = document.querySelectorAll('input[name="progressBarStyle"]');
   const toolbarIndicatorGrid = document.getElementById('toolbarIndicatorGrid');
   const toolbarIndicatorRadios = document.querySelectorAll('input[name="toolbarIndicatorStyle"]');
+  const highlightUnknownTracksToggle = document.getElementById('highlightUnknownTracksToggle');
   const popupShortcutsBody = document.getElementById('popupShortcutsBody');
   const btnResetPopupShortcuts = document.getElementById('btnResetPopupShortcuts');
   const seekStepGrid = document.getElementById('seekStepGrid');
@@ -904,6 +906,9 @@ document.addEventListener('DOMContentLoaded', () => {
       applyCardSelection(ratingModeGrid, ratingModeRadios, 'data-mode', mode);
       applyCardSelection(progressBarStyleGrid, progressBarStyleRadios, 'data-style', style);
       applyCardSelection(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', indicator);
+      if (highlightUnknownTracksToggle) {
+        highlightUnknownTracksToggle.checked = Boolean(prefs.highlightUnknownTracks);
+      }
       applyCardSelection(seekStepGrid, seekStepRadios, 'data-step', currentSeekStep);
       applyCardSelection(volumeStepGrid, volumeStepRadios, 'data-step', currentVolumeStep);
       updateStepDescriptions();
@@ -1124,6 +1129,19 @@ document.addEventListener('DOMContentLoaded', () => {
     renderLivePreview();
   });
   bindCardPreference(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', 'toolbarIndicatorStyle', VALID_INDICATOR_STYLES, DEFAULT_INDICATOR_STYLE, 'Toolbar indicator saved.');
+
+  if (highlightUnknownTracksToggle) {
+    highlightUnknownTracksToggle.addEventListener('change', async () => {
+      const enabled = highlightUnknownTracksToggle.checked;
+      try {
+        await chrome.storage.sync.set({ highlightUnknownTracks: enabled });
+        showPrefsToast(enabled ? 'Unknown track highlight enabled.' : 'Unknown track highlight disabled.');
+      } catch (err) {
+        highlightUnknownTracksToggle.checked = !enabled;
+        console.warn('[Playkeys Options] highlightUnknownTracks save error:', err);
+      }
+    });
+  }
 
   systemDarkQuery.addEventListener('change', () => {
     if (currentTheme === 'auto') {
