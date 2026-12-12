@@ -31,6 +31,7 @@ import {
   serializeKeyEvent
 } from '../shared/shortcuts.js';
 import {
+  DEFAULT_HIGHLIGHT_UNKNOWN_TRACKS,
   DEFAULT_PROGRESS_STYLE,
   DEFAULT_RATING_MODE,
   DEFAULT_THEME_ID,
@@ -295,15 +296,20 @@ document.addEventListener('DOMContentLoaded', () => {
   let popupShortcuts = { ...DEFAULT_POPUP_SHORTCUTS };
   let seekStepSeconds = DEFAULT_SEEK_STEP;
   let volumeStepPercent = DEFAULT_VOLUME_STEP;
+  let highlightUnknownTracks = DEFAULT_HIGHLIGHT_UNKNOWN_TRACKS;
   const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
   let hoverRating = null;
   let activeViewTab = 'player';
   let currentQueue = null;
+  let pendingQueueRender = false;
   let queueFilterQuery = '';
   let lastRenderedQueueKey = '';
   let lastRenderedItemsKey = '';
   let lastRenderedPlayQueueId = null;
+  let lastRenderedHighlightUnknown = highlightUnknownTracks;
   let queueRenderTaskId = 0;
+  let queueLoadPromise = null;
+  let queueLoadTabId = null;
   let seekPercent = 0;
   let seekWrapperWidth = 0;
   let seekWrapperHeight = 20;
@@ -827,14 +833,17 @@ document.addEventListener('DOMContentLoaded', () => {
       pinnedTabId = Number.isInteger(nextPinnedTabId) ? nextPinnedTabId : null;
     }
 
-    if (prevTabId !== null && (!tab || tab.id !== prevTabId)) {
-      currentQueue = null;
-      lastRenderedQueueKey = '';
-      lastRenderedItemsKey = '';
-      if (tab) {
-        loadQueue(false);
-      } else {
+    const nextTabId = tab?.id ?? null;
+    if (prevTabId !== nextTabId) {
+      if (prevTabId !== null) {
+        currentQueue = null;
+        pendingQueueRender = false;
+        lastRenderedQueueKey = '';
+        lastRenderedItemsKey = '';
         renderQueue(null);
+      }
+      if (tab && isQueuePanelVisible()) {
+        syncVisibleQueue();
       }
     }
 
@@ -1875,6 +1884,19 @@ document.addEventListener('DOMContentLoaded', () => {
     window.innerWidth >= POPOUT_SPLIT_MIN_WIDTH &&
     window.innerHeight >= POPOUT_SPLIT_MIN_HEIGHT;
 
+  const isQueuePanelVisible = () =>
+    Boolean(activeTab) && (isPopoutSplitMode() || activeViewTab === 'queue');
+
+  function syncVisibleQueue() {
+    if (!isQueuePanelVisible()) return;
+    if (pendingQueueRender) {
+      pendingQueueRender = false;
+      renderQueue(currentQueue);
+    } else if (!currentQueue) {
+      loadQueue(false);
+    }
+  }
+
   /**
    * Synchronize dual-pane player + queue visibility for wide desktop popout sizes
    */
@@ -1889,9 +1911,7 @@ document.addEventListener('DOMContentLoaded', () => {
         btnQueue.setAttribute('aria-pressed', 'false');
         btnQueue.title = 'Play Queue';
       }
-      if (activeTab && !currentQueue) {
-        loadQueue(false);
-      }
+      syncVisibleQueue();
     } else {
       const isQueue = activeViewTab === 'queue';
       tabPlayerPanel.classList.toggle('hidden', isQueue);
@@ -1920,8 +1940,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     syncPopoutSplitView();
 
-    if (isQueue && activeTab) {
-      loadQueue(false);
+    if (isQueue && activeTab && !isPopoutSplitMode()) {
+      if (pendingQueueRender) {
+        pendingQueueRender = false;
+        renderQueue(currentQueue);
+      } else {
+        loadQueue(false);
+      }
     } else if (!isQueue) {
       refreshAllMetaBounces();
     }
@@ -1995,12 +2020,16 @@ document.addEventListener('DOMContentLoaded', () => {
       selectedItemID !== undefined &&
       Number(item.playQueueItemID) === Number(selectedItemID);
 
+    const isUnknownTrack =
+      highlightUnknownTracks &&
+      (!item.title || item.title.trim().toLowerCase() === 'unknown track');
+
     const rowBtn = document.createElement('button');
     rowBtn.type = 'button';
-    rowBtn.className = `queue-item${isSelected ? ' active' : ''}`;
+    rowBtn.className = `queue-item${isSelected ? ' active' : ''}${isUnknownTrack ? ' is-unknown-track' : ''}`;
     rowBtn.dataset.itemId = String(item.playQueueItemID);
     rowBtn.dataset.itemIndex = String(index);
-    rowBtn.dataset.searchText = `${item.title || ''} ${item.artist || ''} ${item.album || ''}`.toLowerCase();
+    rowBtn.dataset.searchText = `${item.title || 'Unknown Track'} ${item.artist || ''} ${item.album || ''}`.toLowerCase();
     if (isSelected) {
       rowBtn.setAttribute('aria-current', 'true');
     }
@@ -2025,7 +2054,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const titleEl = document.createElement('span');
     titleEl.className = 'queue-item-title';
-    titleEl.textContent = item.title || 'Unknown Track';
+    titleEl.textContent = isUnknownTrack ? '🚨⚠️ UNKNOWN TRACK ⚠️🚨' : item.title || 'Unknown Track';
 
     const artistEl = document.createElement('span');
     artistEl.className = 'queue-item-artist';
@@ -2048,6 +2077,7 @@ document.addEventListener('DOMContentLoaded', () => {
    * Render Play Queue list into the Queue tab (updates active row in-place when items unchanged)
    */
   function renderQueue(queue) {
+    pendingQueueRender = false;
     currentQueue = queue || null;
 
     if (!queue || !Array.isArray(queue.items) || queue.items.length === 0) {
@@ -2075,7 +2105,7 @@ document.addEventListener('DOMContentLoaded', () => {
     queueList.classList.remove('hidden');
 
     const itemsKey = queue.items.map((i) => i.playQueueItemID).join(',');
-    const renderKey = `${queue.playQueueID}:${queue.selectedItemID}:${itemsKey}`;
+    const renderKey = `${queue.playQueueID}:${queue.selectedItemID}:${highlightUnknownTracks ? 1 : 0}:${itemsKey}`;
     if (renderKey === lastRenderedQueueKey) {
       if (queueFilterQuery) applyQueueFilter();
       return;
@@ -2086,6 +2116,7 @@ document.addEventListener('DOMContentLoaded', () => {
       lastRenderedItemsKey &&
       itemsKey === lastRenderedItemsKey &&
       queue.playQueueID === lastRenderedPlayQueueId &&
+      lastRenderedHighlightUnknown === highlightUnknownTracks &&
       queueList.children.length > 0
     ) {
       lastRenderedQueueKey = renderKey;
@@ -2123,6 +2154,7 @@ document.addEventListener('DOMContentLoaded', () => {
     lastRenderedQueueKey = renderKey;
     lastRenderedItemsKey = itemsKey;
     lastRenderedPlayQueueId = queue.playQueueID;
+    lastRenderedHighlightUnknown = highlightUnknownTracks;
     const taskId = ++queueRenderTaskId;
 
     queueList.innerHTML = '';
@@ -2180,23 +2212,32 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  let queueSwitchInFlight = false;
+
   queueList.addEventListener('click', async (e) => {
     const rowBtn = e.target.closest('.queue-item');
-    if (!rowBtn || rowBtn.disabled || !currentQueue?.items) return;
+    if (!rowBtn || rowBtn.disabled || queueSwitchInFlight || !currentQueue?.items) return;
     const index = Number(rowBtn.dataset.itemIndex);
     const item = Number.isInteger(index) ? currentQueue.items[index] : null;
     if (!item) return;
 
+    queueSwitchInFlight = true;
     rowBtn.disabled = true;
-    actionRefreshLockUntil = Date.now() + 1200;
-    const res = await sendPlayerAction('playQueueItem', {
-      playQueueItemID: item.playQueueItemID,
-      title: item.title,
-      artist: item.artist,
-      album: item.album,
-      index
-    });
-    rowBtn.disabled = false;
+    actionRefreshLockUntil = Date.now() + 6500;
+    let res = null;
+    try {
+      res = await sendPlayerAction('playQueueItem', {
+        playQueueItemID: item.playQueueItemID,
+        ratingKey: item.ratingKey || '',
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        index
+      });
+    } finally {
+      queueSwitchInFlight = false;
+      rowBtn.disabled = false;
+    }
 
     if (res?.success) {
       if (res.queue) {
@@ -2221,20 +2262,40 @@ document.addEventListener('DOMContentLoaded', () => {
    */
   async function loadQueue(allowDomPeek = false) {
     if (!activeTab) return;
-    const action = allowDomPeek ? 'refreshQueue' : 'getQueue';
-    const res = await sendPlayerAction(action, allowDomPeek ? true : null);
-    if (res?.queue) {
-      renderQueue(res.queue);
-      return;
+    const targetTabId = activeTab.id;
+    if (!allowDomPeek && queueLoadPromise && queueLoadTabId === targetTabId) {
+      return queueLoadPromise;
     }
-    if (!allowDomPeek) {
-      const refreshed = await sendPlayerAction('refreshQueue', false);
-      if (refreshed?.queue) {
-        renderQueue(refreshed.queue);
+
+    const job = (async () => {
+      const action = allowDomPeek ? 'refreshQueue' : 'getQueue';
+      const res = await sendPlayerAction(action, allowDomPeek ? true : null);
+      if (activeTab?.id !== targetTabId) return;
+      if (res?.queue) {
+        renderQueue(res.queue);
         return;
       }
+      if (!allowDomPeek) {
+        const refreshed = await sendPlayerAction('refreshQueue', false);
+        if (activeTab?.id !== targetTabId) return;
+        if (refreshed?.queue) {
+          renderQueue(refreshed.queue);
+          return;
+        }
+      }
+      renderQueue(null);
+    })().finally(() => {
+      if (queueLoadPromise === job) {
+        queueLoadPromise = null;
+        queueLoadTabId = null;
+      }
+    });
+
+    if (!allowDomPeek) {
+      queueLoadPromise = job;
+      queueLoadTabId = targetTabId;
     }
-    renderQueue(null);
+    return job;
   }
 
   if (btnQueue) {
@@ -2429,7 +2490,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (message.type === 'PLEX_QUEUE_UPDATE') {
       if (sender.tab && activeTab && sender.tab.id === activeTab.id) {
-        renderQueue(message.queue || null);
+        if (isQueuePanelVisible()) {
+          renderQueue(message.queue || null);
+        } else {
+          currentQueue = message.queue || null;
+          pendingQueueRender = true;
+        }
       }
       return;
     }
@@ -2490,6 +2556,18 @@ document.addEventListener('DOMContentLoaded', () => {
         VOLUME_STEP_OPTIONS,
         DEFAULT_VOLUME_STEP
       );
+    }
+    if (changes.highlightUnknownTracks) {
+      highlightUnknownTracks = Boolean(changes.highlightUnknownTracks.newValue);
+      if (currentQueue) {
+        lastRenderedQueueKey = '';
+        lastRenderedItemsKey = '';
+        if (isQueuePanelVisible()) {
+          renderQueue(currentQueue);
+        } else {
+          pendingQueueRender = true;
+        }
+      }
     }
     if (changes.customServers || changes.defaultLaunchServerId || changes.builtinServerEnabled) {
       loadLaunchableServers();
@@ -2576,6 +2654,16 @@ document.addEventListener('DOMContentLoaded', () => {
       applyPopupTheme(prefs.popupTheme);
       applyPopupBackground(prefs.popupBackground);
       ratingMode = prefs.ratingMode;
+      highlightUnknownTracks = prefs.highlightUnknownTracks;
+      if (currentQueue) {
+        lastRenderedQueueKey = '';
+        lastRenderedItemsKey = '';
+        if (isQueuePanelVisible()) {
+          renderQueue(currentQueue);
+        } else {
+          pendingQueueRender = true;
+        }
+      }
       renderRating(currentState);
       applyProgressBarStyle(prefs.progressBarStyle);
     })
@@ -2587,5 +2675,7 @@ document.addEventListener('DOMContentLoaded', () => {
       refreshActiveTab(true);
     }
   }, 5000);
-  refreshActiveTab(true).then(() => loadQueue(false));
+  refreshActiveTab(true).then(() => {
+    syncVisibleQueue();
+  });
 });

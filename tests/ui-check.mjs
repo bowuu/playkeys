@@ -201,6 +201,7 @@ function buildChromeMockScript(scenario) {
       accentColor: scenario.accentColor || 'ember',
       customAccentHex: '#f43f5e',
       toolbarIndicatorStyle: 'icon',
+      highlightUnknownTracks: Boolean(scenario.highlightUnknownTracks),
       customServers: scenario.customServers || [],
       customOrigins: scenario.customOrigins || [],
       builtinServerEnabled: true,
@@ -224,6 +225,7 @@ function buildChromeMockScript(scenario) {
     mediaType: scenario.mediaType ?? '',
     pinnedTabId: scenario.pinnedTabId ?? null,
     artworkUrl: scenario.artworkUrl ?? SAMPLE_ARTWORK_URL,
+    queueTitles: scenario.queueTitles || null,
   });
 
   return `(() => {
@@ -236,7 +238,7 @@ function buildChromeMockScript(scenario) {
 
     const queueItems = Array.from({ length: 10 }, (_, idx) => ({
       playQueueItemID: 1000 + idx,
-      title: ['Pop Track', 'Rock Track', 'Country Track', 'Latin Track', 'EDM Track', 'House Track', 'Metal Track', 'Jazz Track', 'Classical Track', 'Ambient Track'][idx],
+      title: (CFG.queueTitles && CFG.queueTitles[idx]) ?? ['Pop Track', 'Rock Track', 'Country Track', 'Latin Track', 'EDM Track', 'House Track', 'Metal Track', 'Jazz Track', 'Classical Track', 'Ambient Track'][idx],
       artist: 'Artist Name',
       album: 'Album Name',
       duration: 95 + idx * 4,
@@ -601,6 +603,7 @@ async function runScenario(cdp, baseUrl, scenario) {
               return Math.round(a.getBoundingClientRect().left - v.getBoundingClientRect().right);
             })(),
             queueMetaText: document.getElementById('queueMeta')?.textContent || '',
+            queueItemCount: document.querySelectorAll('#queueList .queue-item').length,
             pinVisible: Boolean(document.getElementById('pinnedBadgeIcon') && !document.getElementById('pinnedBadgeIcon').classList.contains('hidden')),
             popoutBtnVisible: Boolean(document.getElementById('popoutBtn') && !document.getElementById('popoutBtn').classList.contains('hidden')),
             unpopoutBtnVisible: Boolean(document.getElementById('unpopoutBtn') && !document.getElementById('unpopoutBtn').classList.contains('hidden')),
@@ -772,6 +775,7 @@ async function main() {
     assert.equal(baseline.metrics.popoutBtnVisible, true, 'Popout button should be visible in normal flyout');
     assert.equal(baseline.metrics.unpopoutBtnVisible, false, 'Un-popout button should be hidden in normal flyout');
     assert.equal(baseline.metrics.resetPopoutSizeBtnVisible, false, 'Reset size button should be hidden in normal flyout');
+    assert.equal(baseline.metrics.queueItemCount, 0, 'Queue rows should stay deferred while on Player view');
     captures.push({
       title: 'Dark + Blur (Stars)',
       meta: `${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} | art ${baseline.metrics.artworkWidth}`,
@@ -861,6 +865,7 @@ async function main() {
     assert.equal(queueView.errors.length, 0);
     assert.equal(queueView.metrics.bodyHeight, baseline.metrics.bodyHeight, 'Queue height must match Player height');
     assert.ok(queueView.metrics.queueMetaText.includes('10 items') && queueView.metrics.queueMetaText.includes('19m'), `Unexpected queue meta: ${queueView.metrics.queueMetaText}`);
+    assert.equal(queueView.metrics.queueItemCount, 10, 'Queue tab should render all queue rows when opened');
     captures.push({
       title: 'Queue Tab',
       meta: `${queueView.metrics.bodyWidth}x${queueView.metrics.bodyHeight}`,
@@ -1167,6 +1172,7 @@ async function main() {
     assert.equal(popoutSplit.metrics.playerVisible, true, 'Split view should show player panel');
     assert.equal(popoutSplit.metrics.queueVisible, true, 'Split view should pin queue panel visible');
     assert.equal(popoutSplit.metrics.btnQueueDisplayed, false, 'Split view should hide redundant queue toggle button');
+    assert.equal(popoutSplit.metrics.queueItemCount, 10, 'Split view should render queue rows immediately');
     assert.ok(popoutSplit.metrics.playerPanelRect && popoutSplit.metrics.queuePanelRect, 'Expected both split panel rects');
     assert.ok(popoutSplit.metrics.queuePanelRect.left >= popoutSplit.metrics.playerPanelRect.right, 'Queue panel should sit strictly right of player panel');
     assert.ok(popoutSplit.metrics.artworkWidth >= 320, `Split view artwork too small (${popoutSplit.metrics.artworkWidth})`);
@@ -1401,7 +1407,33 @@ async function main() {
     assert.equal(interactiveRes.customResult.matchedTitle, 'Jazz Track');
     assert.equal(interactiveRes.customResult.emptyNoticeVisible, true);
 
-    console.log('ALL 19 UI CHECKS PASSED');
+    // 16. Highlight unknown tracks setting renders warning row with high-contrast dark/light colors
+    for (const [themeName, expectedRgb] of [
+      ['dark', 'rgb(253, 224, 71)'],
+      ['light', 'rgb(146, 64, 14)'],
+    ]) {
+      const unknownRes = await runScenario(cdp, baseUrl, {
+        theme: themeName,
+        background: 'solid',
+        highlightUnknownTracks: true,
+        queueTitles: ['Pop Track', 'Unknown Track', 'Country Track'],
+        tab: 'queue',
+        customScript: `(() => {
+          const unknownTitle = document.querySelector('#queueList .queue-item.is-unknown-track .queue-item-title');
+          return {
+            exists: Boolean(unknownTitle),
+            text: unknownTitle?.textContent || '',
+            color: unknownTitle ? getComputedStyle(unknownTitle).color : ''
+          };
+        })()`,
+      });
+      assert.equal(unknownRes.errors.length, 0);
+      assert.equal(unknownRes.customResult.exists, true, `${themeName}: unknown track row should be flagged`);
+      assert.equal(unknownRes.customResult.text, '🚨⚠️ UNKNOWN TRACK ⚠️🚨');
+      assert.equal(unknownRes.customResult.color, expectedRgb, `${themeName}: unexpected unknown-track text color`);
+    }
+
+    console.log('ALL 20 UI CHECKS PASSED');
     console.log(`- Baseline Popup: ${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} (art ${baseline.metrics.artworkWidth}x${baseline.metrics.artworkHeight})`);
     console.log(`- Popout Default: art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}, Compact: art ${popoutSmall.metrics.artworkWidth}, Large: art ${popoutLarge.metrics.artworkWidth}, Tiny: ${popoutTinySquare.metrics.artworkWidth}, Horiz: ${popoutHorizontalMini.metrics.artworkWidth}, Strip: ${popoutStrip.metrics.artworkWidth}`);
     console.log(`- Queue Height: ${queueView.metrics.bodyHeight}px | Empty Height: ${emptyView.metrics.bodyHeight}px | Banner Height: ${bannerView.metrics.bodyHeight}px`);

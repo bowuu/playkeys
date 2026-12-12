@@ -255,6 +255,9 @@ describe('shared/prefs.js', () => {
     const resolved = resolveStoredPrefs(legacyRaw);
     assert.equal(resolved.popupBackground, 'blur');
     assert.equal(resolved.progressBarStyle, 'wave');
+    assert.equal(resolved.highlightUnknownTracks, false);
+    assert.equal(resolveStoredPrefs({ highlightUnknownTracks: true }).highlightUnknownTracks, true);
+    assert.equal(resolveStoredPrefs({ highlightUnknownTracks: 'yes' }).highlightUnknownTracks, false);
   });
 
   it('builds schema v2 exports with date-stamped filenames and migrates v1/partial imports safely', () => {
@@ -265,6 +268,7 @@ describe('shared/prefs.js', () => {
       popupBackground: 'aura',
       progressBarStyle: 'squiggle',
       accentColor: 'cyan',
+      highlightUnknownTracks: true,
       customServers: [
         { id: 'srv_1', pattern: 'http://192.168.1.50/*', displayName: '192.168.1.50:32400', displayUrl: 'http://192.168.1.50:32400/web', enabled: true }
       ]
@@ -273,12 +277,14 @@ describe('shared/prefs.js', () => {
     assert.equal(exported.settings.popupBackground, 'blur');
     assert.equal(exported.settings.progressBarStyle, 'wave');
     assert.equal(exported.settings.accentColor, 'cyan');
+    assert.equal(exported.settings.highlightUnknownTracks, true);
 
     const v1Import = parseAndMigrateImport(JSON.stringify({
       schemaVersion: 1,
       settings: {
         popupBackground: 'aura',
         progressBarStyle: 'squiggle',
+        highlightUnknownTracks: true,
         retiredOptionFromFuture: 'ignored',
         customServers: [{ id: 'srv_1', displayUrl: '192.168.1.50:32400/web' }],
         defaultLaunchServerId: 'deleted_server_id'
@@ -286,6 +292,7 @@ describe('shared/prefs.js', () => {
     }));
     assert.equal(v1Import.nextSync.popupBackground, 'blur');
     assert.equal(v1Import.nextSync.progressBarStyle, 'wave');
+    assert.equal(v1Import.nextSync.highlightUnknownTracks, true);
     assert.equal('retiredOptionFromFuture' in v1Import.nextSync, false);
     assert.equal(v1Import.nextSync.defaultLaunchServerId, 'builtin');
     assert.deepEqual(v1Import.candidateOrigins, ['http://192.168.1.50/*']);
@@ -557,5 +564,432 @@ describe('background/background.js sender gating & toggle_popup', () => {
     } finally {
       globalThis.chrome = prevChrome;
     }
+  });
+});
+
+describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
+  it('finds Redux store past deep sibling trees, matches by ratingKey after metadata refresh, and reconciles windowed queues', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const dispatched = [];
+    const postedMessages = [];
+    const messageListeners = [];
+
+    const store = {
+      getState: () => ({
+        ui: {
+          audioVideoPlayer: {
+            serverEntityID: 'server--abc',
+            playQueue: {
+              playQueueID: 77,
+              playQueueTotalCount: 20010,
+              playQueueSelectedItemID: 1001,
+              playQueueSelectedItemOffset: 0,
+              playQueueShuffled: true,
+              playQueueItems: ['pqi--1001', 'pqi--1002']
+            }
+          }
+        },
+        entities: {
+          servers: {
+            'server--abc': { uri: 'https://plex.example.test', accessToken: 'tok123' }
+          },
+          playQueueItems: {
+            'pqi--1001': { playQueueItemID: 1001, metadataItem: 'meta--1' },
+            'pqi--1002': { playQueueItemID: 1002, metadataItem: 'meta--2' }
+          },
+          metadataItems: {
+            'meta--1': { ratingKey: '501', title: 'Track One', originalTitle: 'Artist A', parentTitle: 'Album A', duration: 180000, type: 'track' },
+            'meta--2': { ratingKey: '502', title: 'Refreshed Title', originalTitle: 'Refreshed Artist', parentTitle: 'Album B', duration: 200000, type: 'track' }
+          }
+        }
+      }),
+      dispatch: (action) => dispatched.push(action)
+    };
+
+    // Build a fiber tree where the first sibling subtree has 350 nodes before <Provider store={store}>
+    let heavySibling = { memoizedProps: {}, child: null, sibling: null, return: null };
+    let cur = heavySibling;
+    for (let i = 0; i < 350; i += 1) {
+      const next = { memoizedProps: {}, child: null, sibling: null, return: null };
+      cur.child = next;
+      cur = next;
+    }
+    const providerFiber = { memoizedProps: { store }, child: null, sibling: null, return: null };
+    const rootFiber = { memoizedProps: {}, child: providerFiber, sibling: heavySibling, return: null };
+    const plexEl = { __reactContainer$test: rootFiber, firstElementChild: null };
+
+    const win = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: {
+        mediaSession: {
+          metadata: null,
+          setActionHandler: () => {}
+        }
+      },
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          MediaContainer: {
+            playQueueID: 77,
+            playQueuePlaylistTitle: 'All Music',
+            playQueueTotalCount: 20010,
+            playQueueSelectedItemID: 1001,
+            playQueueSelectedItemOffset: 0,
+            playQueueShuffled: true,
+            Metadata: [
+              { playQueueItemID: 1001, ratingKey: '501', title: 'Track One', originalTitle: 'Artist A', parentTitle: 'Album A', duration: 180000, type: 'track' },
+              { playQueueItemID: 1002, ratingKey: '502', title: 'Refreshed Title', originalTitle: 'Refreshed Artist', parentTitle: 'Album B', duration: 200000, type: 'track' },
+              { playQueueItemID: 1003, ratingKey: '503', title: 'Window Edge Item', originalTitle: 'Artist C', parentTitle: 'Album C', duration: 210000, type: 'track' }
+            ]
+          }
+        })
+      }),
+      addEventListener: (type, fn) => {
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedMessages.push(data)
+    };
+
+    const doc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      querySelector: (sel) => (sel === '#plex' ? plexEl : null)
+    };
+
+    const context = {
+      window: win,
+      document: doc,
+      Element: { prototype: { setPointerCapture: () => {}, releasePointerCapture: () => {}, hasPointerCapture: () => false } },
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
+      URL,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(bridgeCode, context);
+    const onMsg = messageListeners[0];
+    assert.equal(typeof onMsg, 'function');
+
+    const sendBridge = (action, value, requestId) =>
+      onMsg({
+        source: win,
+        data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action, value, requestId }
+      });
+
+    // 1. refreshQueue reconciles server response with Redux items so unplayable edge item 1003 is not surfaced
+    await sendBridge('refreshQueue', false, 'req-refresh');
+    const refreshResp = postedMessages.find((m) => m.requestId === 'req-refresh');
+    assert.equal(refreshResp.handled, true);
+    assert.deepEqual(
+      refreshResp.result.items.map((it) => it.playQueueItemID),
+      [1001, 1002]
+    );
+    assert.equal(refreshResp.result.playQueueTitle, 'All Music');
+
+    // 2. playQueueItem matches by ratingKey even if playQueueItemID was negative and title changed after metadata refresh
+    await sendBridge(
+      'playQueueItem',
+      { playQueueItemID: -2, ratingKey: '502', title: 'Unknown Track', artist: '', index: 1 },
+      'req-play'
+    );
+    const playResp = postedMessages.find((m) => m.requestId === 'req-play');
+    assert.equal(playResp.handled, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(dispatched)), [
+      { type: 'ui/player/playQueue/playItemByIndex', payload: { playerType: 'audioVideo', index: 1 } }
+    ]);
+  });
+
+  it('DOM fallback selects visible player Play Queue button, dispatches scroll events, and does not minimize open Full Player', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const postedMessages = [];
+    const messageListeners = [];
+    const clicks = [];
+    const dispatchedEvents = [];
+
+    let queueOpened = false;
+
+    const makeBtn = (name, visible = true, extra = {}) => ({
+      tagName: 'BUTTON',
+      offsetWidth: visible ? 32 : 0,
+      offsetHeight: visible ? 32 : 0,
+      getClientRects: () => (visible ? [{ left: 10, top: 10, width: 32, height: 32 }] : []),
+      getBoundingClientRect: () => ({ left: 10, top: 10, width: 32, height: 32 }),
+      getAttribute: (attr) => (attr === 'aria-label' ? name : ''),
+      dispatchEvent: () => true,
+      click: () => {
+        clicks.push(name);
+        if (name === 'player-queue') queueOpened = true;
+      },
+      ...extra
+    });
+
+    const hiddenUnrelatedBtn = makeBtn('unrelated-hidden', false);
+    const playerQueueBtn = makeBtn('player-queue', true);
+    const minimizeBtn = makeBtn('minimize-player', true);
+    const rowPlayBtn = makeBtn('Play Target Song', true);
+
+    // Wrap the row fiber 32 hops deep to verify 40-hop fiber traversal works
+    let deepRowFiber = {
+      memoizedProps: { item: { playQueueItemID: 9999, ratingKey: 'rk-9999', title: 'Target Song' } },
+      return: null
+    };
+    for (let h = 0; h < 32; h += 1) {
+      deepRowFiber = { memoizedProps: {}, return: deepRowFiber };
+    }
+
+    const rowEl = {
+      textContent: 'Target Song Artist X 3:20',
+      scrollIntoView: () => {},
+      querySelector: (sel) => {
+        if (sel.includes('playButton')) return rowPlayBtn;
+        if (sel === 'a') return { textContent: 'Target Song' };
+        return null;
+      },
+      __reactFiber$row: deepRowFiber
+    };
+    rowPlayBtn.parentElement = rowEl;
+
+    const topDummyBtn = makeBtn('Play First Song', true);
+    const topDummyEl = {
+      textContent: 'First Song Artist 0 2:10',
+      scrollIntoView: () => {},
+      querySelector: (sel) => {
+        if (sel.includes('playButton')) return topDummyBtn;
+        if (sel === 'a') return { textContent: 'First Song' };
+        return null;
+      }
+    };
+    topDummyBtn.parentElement = topDummyEl;
+
+    const scrollerEl = {
+      scrollTop: 0,
+      scrollHeight: 1200,
+      clientHeight: 300,
+      dispatchEvent: (ev) => {
+        dispatchedEvents.push(ev.type);
+        return true;
+      },
+      querySelectorAll: () => {
+        if (!queueOpened) return [];
+        return scrollerEl.scrollTop >= 600 ? [rowPlayBtn] : [topDummyBtn];
+      }
+    };
+
+    const playerControlsEl = {
+      querySelectorAll: (sel) => (sel.includes('playQueue') || sel.includes('Play Queue') ? [playerQueueBtn] : []),
+      querySelector: () => null
+    };
+    const fullPlayerEl = {
+      querySelector: () => null,
+      querySelectorAll: () => []
+    };
+
+    const win = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: {
+        mediaSession: {
+          metadata: { title: 'Target Song' },
+          setActionHandler: () => {}
+        }
+      },
+      addEventListener: (type, fn) => {
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedMessages.push(data)
+    };
+
+    const doc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes('PlayerControls-')) return [playerControlsEl];
+        if (sel.includes('playQueue') || sel.includes('Play Queue')) return [hiddenUnrelatedBtn, playerQueueBtn];
+        return [];
+      },
+      querySelector: (sel) => {
+        if (sel.includes('AudioVideoPlayQueue-content-')) return queueOpened ? scrollerEl : null;
+        if (sel.includes('Player-fullPlayerContainer-')) return fullPlayerEl;
+        if (sel.includes('Minimize Player')) return minimizeBtn;
+        return null;
+      }
+    };
+
+    const context = {
+      window: win,
+      document: doc,
+      Element: { prototype: { setPointerCapture: () => {}, releasePointerCapture: () => {}, hasPointerCapture: () => false } },
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
+      URL,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(bridgeCode, context);
+    const onMsg = messageListeners[0];
+    await onMsg({
+      source: win,
+      data: {
+        source: 'PLAYKEYS_CONTENT_SCRIPT',
+        action: 'playQueueItem',
+        value: { playQueueItemID: 9999, ratingKey: 'rk-9999', title: 'Target Song', artist: 'Artist X', index: 30 },
+        requestId: 'req-dom'
+      }
+    });
+
+    const resp = postedMessages.find((m) => m.requestId === 'req-dom');
+    assert.equal(resp.handled, true);
+    assert.ok(clicks.includes('player-queue'));
+    assert.ok(clicks.includes('Play Target Song'));
+    assert.equal(clicks.includes('unrelated-hidden'), false);
+    assert.equal(clicks.includes('minimize-player'), false);
+    assert.ok(dispatchedEvents.includes('scroll'));
+  });
+
+  it('DOM fallback finds minimize button inside Full Player even when PlayerControls precedes it in DOM', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const postedMessages = [];
+    const messageListeners = [];
+    const clicks = [];
+    let queueOpened = false;
+
+    const makeBtn = (name) => ({
+      tagName: 'BUTTON',
+      offsetWidth: 32,
+      offsetHeight: 32,
+      getClientRects: () => [{ left: 10, top: 10, width: 32, height: 32 }],
+      getBoundingClientRect: () => ({ left: 10, top: 10, width: 32, height: 32 }),
+      getAttribute: (attr) => (attr === 'aria-label' ? name : ''),
+      dispatchEvent: () => true,
+      click: () => {
+        clicks.push(name);
+        if (name === 'Play Queue') queueOpened = true;
+      }
+    });
+
+    const openQueueBtn = makeBtn('Play Queue');
+    const minimizeBtn = makeBtn('Minimize Player');
+    const rowPlayBtn = makeBtn('Play Song One');
+    const rowEl = {
+      textContent: 'Song One Artist 2:00',
+      scrollIntoView: () => {},
+      querySelector: (sel) => (sel.includes('playButton') ? rowPlayBtn : sel === 'a' ? { textContent: 'Song One' } : null)
+    };
+    rowPlayBtn.parentElement = rowEl;
+
+    const scrollerEl = {
+      scrollTop: 0,
+      scrollHeight: 200,
+      clientHeight: 200,
+      dispatchEvent: () => true,
+      querySelectorAll: () => (queueOpened ? [rowPlayBtn] : [])
+    };
+
+    const miniControlsEl = {
+      querySelectorAll: (sel) => (sel.includes('Play Queue') ? [openQueueBtn] : []),
+      querySelector: () => null
+    };
+    const fullPlayerEl = {
+      querySelector: (sel) => (sel.includes('Minimize Player') ? minimizeBtn : null),
+      querySelectorAll: () => []
+    };
+
+    const win = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: { mediaSession: { metadata: { title: 'Song One' }, setActionHandler: () => {} } },
+      addEventListener: (type, fn) => {
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedMessages.push(data)
+    };
+
+    const doc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes('PlayerControls-')) return [miniControlsEl];
+        if (sel.includes('Play Queue')) return [openQueueBtn];
+        return [];
+      },
+      querySelector: (sel) => {
+        if (sel.includes('AudioVideoPlayQueue-content-')) return queueOpened ? scrollerEl : null;
+        if (sel.includes('Player-fullPlayerContainer-') && sel.includes('PlayerControls-')) return miniControlsEl;
+        if (sel.includes('Player-fullPlayerContainer-')) return queueOpened ? fullPlayerEl : null;
+        if (sel.includes('PlayerContainer-')) return miniControlsEl;
+        return null;
+      }
+    };
+
+    const context = {
+      window: win,
+      document: doc,
+      Element: { prototype: { setPointerCapture: () => {}, releasePointerCapture: () => {}, hasPointerCapture: () => false } },
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
+      URL,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(bridgeCode, context);
+    await messageListeners[0]({
+      source: win,
+      data: {
+        source: 'PLAYKEYS_CONTENT_SCRIPT',
+        action: 'playQueueItem',
+        value: { title: 'Song One', index: 0 },
+        requestId: 'req-min'
+      }
+    });
+
+    const resp = postedMessages.find((m) => m.requestId === 'req-min');
+    assert.equal(resp.handled, true);
+    assert.ok(clicks.includes('Play Queue'));
+    assert.ok(clicks.includes('Play Song One'));
+    assert.ok(clicks.includes('Minimize Player'));
   });
 });
