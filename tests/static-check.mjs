@@ -194,6 +194,11 @@ function checkManifestAndAssets() {
     assert.ok(fs.existsSync(path.join(ROOT, rel)), `manifest.json references missing file: ${rel}`);
   }
 
+  const bgJs = fs.readFileSync(path.join(ROOT, 'background/background.js'), 'utf8');
+  for (const m of bgJs.matchAll(/['"]\/?(icons\/[A-Za-z0-9_.-]+\.png)['"]/g)) {
+    assert.ok(fs.existsSync(path.join(ROOT, m[1])), `background/background.js references missing icon: ${m[1]}`);
+  }
+
   const optionsHtml = fs.readFileSync(path.join(ROOT, 'options/options.html'), 'utf8');
   assert.ok(
     optionsHtml.includes(`v${manifest.version}`),

@@ -279,6 +279,13 @@ describe('shared/prefs.js', () => {
     assert.equal(exported.settings.accentColor, 'cyan');
     assert.equal(exported.settings.highlightUnknownTracks, true);
 
+    const legacyExport = buildExportPayload({
+      customServers: [],
+      customOrigins: ['http://10.0.0.5/*']
+    }, fixedDate);
+    assert.equal(legacyExport.settings.customServers.length, 1);
+    assert.equal(legacyExport.settings.customServers[0].pattern, 'http://10.0.0.5/*');
+
     const v1Import = parseAndMigrateImport(JSON.stringify({
       schemaVersion: 1,
       settings: {
@@ -309,18 +316,23 @@ describe('background/background.js sender gating & toggle_popup', () => {
     const prevChrome = globalThis.chrome;
     const messageListeners = [];
     const commandListeners = [];
+    const tabActivatedListeners = [];
     const extId = 'playkeys-test-id';
 
     let mockContexts = [];
     let mockNormalWindows = [];
     let mockPopupWindows = [];
     let mockLastFocused = null;
+    let mockTabsById = new Map();
     const sentMessages = [];
     const windowUpdates = [];
     const windowCreates = [];
     const windowRemoves = [];
     const localStorageWrites = [];
     const openPopupCalls = [];
+    const tabMessages = [];
+    const badgeIconUpdates = [];
+    const badgeTextUpdates = [];
 
     globalThis.chrome = {
       runtime: {
@@ -336,14 +348,14 @@ describe('background/background.js sender gating & toggle_popup', () => {
       },
       storage: {
         onChanged: { addListener: () => {} },
-        sync: { get: async () => ({}), set: async () => {} },
+        sync: { get: async (d) => ({ ...(typeof d === 'object' && d ? d : {}) }), set: async () => {} },
         local: {
           get: async () => ({}),
           set: async (data) => {
             localStorageWrites.push(data);
           }
         },
-        session: { get: async () => ({}), set: async () => {} }
+        session: { get: async (d) => ({ ...(typeof d === 'object' && d ? d : {}) }), set: async () => {} }
       },
       permissions: {
         onAdded: { addListener: () => {} },
@@ -351,8 +363,22 @@ describe('background/background.js sender gating & toggle_popup', () => {
         contains: async () => false
       },
       commands: { onCommand: { addListener: (fn) => commandListeners.push(fn) } },
-      tabs: { onRemoved: { addListener: () => {} }, onUpdated: { addListener: () => {} }, query: async () => [] },
+      tabs: {
+        onRemoved: { addListener: () => {} },
+        onUpdated: { addListener: () => {} },
+        onActivated: { addListener: (fn) => tabActivatedListeners.push(fn) },
+        get: async (id) => mockTabsById.get(id) || null,
+        query: async () => Array.from(mockTabsById.values()),
+        sendMessage: async (tabId, msg) => {
+          tabMessages.push({ tabId, msg });
+          if (msg?.action === 'getState') {
+            return { hasMedia: false, isPlaying: false, isPaused: true };
+          }
+          return { success: true };
+        }
+      },
       windows: {
+        WINDOW_ID_NONE: -1,
         getAll: async (opts = {}) => {
           if (opts.windowTypes?.includes('popup')) return mockPopupWindows;
           return mockNormalWindows;
@@ -370,8 +396,12 @@ describe('background/background.js sender gating & toggle_popup', () => {
         }
       },
       action: {
-        setIcon: async () => {},
-        setBadgeText: async () => {},
+        setIcon: async (opts) => {
+          badgeIconUpdates.push(opts);
+        },
+        setBadgeText: async (opts) => {
+          badgeTextUpdates.push(opts);
+        },
         setTitle: async () => {},
         openPopup: async (opts) => {
           openPopupCalls.push(opts);
@@ -384,8 +414,10 @@ describe('background/background.js sender gating & toggle_popup', () => {
       await import('../background/background.js');
       assert.equal(messageListeners.length, 1);
       assert.equal(commandListeners.length, 1);
+      assert.equal(tabActivatedListeners.length, 1);
       const onMessage = messageListeners[0];
       const onCommand = commandListeners[0];
+      const onTabActivated = tabActivatedListeners[0];
 
       const sendToListener = (msg, sender) =>
         new Promise((resolve) => {
@@ -561,6 +593,54 @@ describe('background/background.js sender gating & toggle_popup', () => {
       assert.deepEqual(windowRemoves, [88]);
       assert.deepEqual(windowUpdates, [{ id: 15, opts: { focused: true } }]);
       assert.deepEqual(openPopupCalls, [{ windowId: 15 }]);
+
+      // DOCK_POPOUT_TO_FLYOUT: keeps popout window open if no visible normal window exists
+      windowRemoves.length = 0;
+      openPopupCalls.length = 0;
+      mockNormalWindows = [{ id: 16, focused: false, state: 'minimized' }];
+      mockLastFocused = mockNormalWindows[0];
+      const blockedDockRes = await sendToListener({ type: 'DOCK_POPOUT_TO_FLYOUT' }, popoutSender);
+      assert.equal(blockedDockRes.response.success, false);
+      assert.equal(blockedDockRes.response.reopenedFlyout, false);
+      assert.equal(windowRemoves.length, 0);
+      assert.equal(openPopupCalls.length, 0);
+
+      // Pinned discarded tab is cleared and active live Plex tab is selected instead; tabs.onActivated updates focus
+      mockTabsById = new Map([
+        [201, { id: 201, url: 'https://app.plex.tv/desktop/#!/', title: 'Plex 1', discarded: true, active: false, windowId: 15 }],
+        [202, { id: 202, url: 'https://app.plex.tv/desktop/#!/', title: 'Plex 2', discarded: false, active: true, windowId: 15 }],
+        [203, { id: 203, url: 'https://app.plex.tv/desktop/#!/', title: 'Plex 3', discarded: false, active: false, windowId: 15 }]
+      ]);
+      await sendToListener(
+        { type: 'PLEX_STATE_UPDATE', state: { hasMedia: true, isPlaying: true, title: 'Playing Song' } },
+        { id: extId, url: 'https://app.plex.tv/desktop/#!/', tab: mockTabsById.get(202) }
+      );
+      await sendToListener({ type: 'SET_PINNED_PLEX_TAB', tabId: 201 }, flyoutSender);
+      const activeAfterDiscard = await sendToListener({ type: 'GET_ACTIVE_PLEX_TAB' }, flyoutSender);
+      assert.equal(activeAfterDiscard.response.tab.id, 202);
+      assert.equal(activeAfterDiscard.response.pinnedTabId, null);
+
+      // stop_playback immediately marks cached state isStopped and sets toolbar icon back to idle
+      badgeIconUpdates.length = 0;
+      await onCommand('stop_playback');
+      assert.ok(tabMessages.some((m) => m.tabId === 202 && m.msg.action === 'stop'));
+      const stoppedState = await sendToListener({ type: 'GET_ACTIVE_PLEX_TAB' }, flyoutSender);
+      assert.equal(stoppedState.response.state.isStopped, true);
+      assert.equal(badgeIconUpdates[badgeIconUpdates.length - 1].path[16], '/icons/icon16.png');
+
+      // tabs.onActivated shifts Priority 3 focus between idle Plex tabs
+      await sendToListener(
+        { type: 'PLEX_STATE_UPDATE', state: { hasMedia: false, isPlaying: false, isPaused: true } },
+        { id: extId, url: 'https://app.plex.tv/desktop/#!/', tab: mockTabsById.get(202) }
+      );
+      await sendToListener(
+        { type: 'PLEX_STATE_UPDATE', state: { hasMedia: false, isPlaying: false, isPaused: true } },
+        { id: extId, url: 'https://app.plex.tv/desktop/#!/', tab: mockTabsById.get(203) }
+      );
+      await onTabActivated({ tabId: 203 });
+      await new Promise((r) => setTimeout(r, 10));
+      const focusedRes = await sendToListener({ type: 'GET_ACTIVE_PLEX_TAB' }, flyoutSender);
+      assert.equal(focusedRes.response.tab.id, 203);
     } finally {
       globalThis.chrome = prevChrome;
     }
@@ -991,5 +1071,319 @@ describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
     assert.ok(clicks.includes('Play Queue'));
     assert.ok(clicks.includes('Play Song One'));
     assert.ok(clicks.includes('Minimize Player'));
+  });
+
+  it('clears pendingQueueSelection on next, falls back to Redux when mediaSession metadata is null, and scopes pointer capture spoofing', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const postedMessages = [];
+    const messageListeners = [];
+    const nativeCaptureCalls = [];
+    const spoofedCaptureCalls = [];
+    let selectedId = 1001;
+
+    const store = {
+      getState: () => ({
+        ui: {
+          audioVideoPlayer: {
+            serverEntityID: 'server--1',
+            playQueue: {
+              playQueueID: 12,
+              playQueueSelectedItemID: selectedId,
+              playQueueItems: ['pqi--1001', 'pqi--1002']
+            }
+          }
+        },
+        entities: {
+          servers: { 'server--1': { uri: 'https://plex.example.test', accessToken: 'tok' } },
+          playQueueItems: {
+            'pqi--1001': { playQueueItemID: 1001, metadataItem: 'm--1' },
+            'pqi--1002': { playQueueItemID: 1002, metadataItem: 'm--2' }
+          },
+          metadataItems: {
+            'm--1': { ratingKey: '1', title: 'Fallback Song', originalTitle: 'Fallback Artist', parentTitle: 'Fallback Album', duration: 150000, type: 'track', thumb: '/thumb/1' },
+            'm--2': { ratingKey: '2', title: 'Next Song', originalTitle: 'Next Artist', parentTitle: 'Fallback Album', duration: 150000, type: 'track', thumb: '/thumb/2' }
+          }
+        }
+      }),
+      dispatch: () => {}
+    };
+
+    const sliderThumb = { getAttribute: () => '0' };
+    const sliderRoot = {
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20 }),
+      contains: (node) => node === sliderThumb,
+      dispatchEvent: () => {
+        sliderRoot.setPointerCapture(1);
+        unrelatedEl.setPointerCapture(2);
+        return true;
+      }
+    };
+    const unrelatedEl = {};
+    const ratingContainer = {
+      querySelector: (sel) => (sel.includes('ltr') ? sliderRoot : sel.includes('slider') ? sliderThumb : null)
+    };
+    const plexRoot = { __reactContainer$1: { memoizedProps: { store }, child: null, sibling: null, return: null }, firstElementChild: null };
+    const playingMedia = { paused: false, ended: false, readyState: 4, currentTime: 12 };
+
+    const win = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: {
+        mediaSession: {
+          metadata: null,
+          setActionHandler: () => {}
+        }
+      },
+      addEventListener: (type, fn) => {
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedMessages.push(data)
+    };
+
+    const doc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: (sel) => (sel === 'video, audio' ? [playingMedia] : []),
+      querySelector: (sel) => {
+        if (sel === '#plex') return plexRoot;
+        if (sel.includes('ratingContainer')) return ratingContainer;
+        return null;
+      }
+    };
+
+    function FakeElement() {}
+    FakeElement.prototype = {
+      setPointerCapture(id) {
+        nativeCaptureCalls.push({ el: this, id });
+      },
+      releasePointerCapture() {},
+      hasPointerCapture() {
+        return false;
+      }
+    };
+    Object.setPrototypeOf(sliderRoot, FakeElement.prototype);
+    Object.setPrototypeOf(unrelatedEl, FakeElement.prototype);
+
+    const context = {
+      window: win,
+      document: doc,
+      Element: FakeElement,
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
+      URL,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(bridgeCode, context);
+    const onMsg = messageListeners[0];
+    win.navigator.mediaSession.setActionHandler('nexttrack', () => {
+      spoofedCaptureCalls.push('nexttrack');
+    });
+
+    // 1. Metadata falls back to Redux during active playback even if mediaSession.metadata is null
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'syncBridge', requestId: 'req-sync' }
+    });
+    const metaMsg = postedMessages.findLast((m) => m.type === 'METADATA_UPDATE');
+    assert.equal(metaMsg.data.title, 'Fallback Song');
+    assert.equal(metaMsg.data.artist, 'Fallback Artist');
+
+    // 2. Selecting queue item then triggering 'next' clears pendingQueueSelection so /:timeline updates selectedItemID
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'refreshQueue', value: false, requestId: 'req-q' }
+    });
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'playQueueItem', value: { playQueueItemID: 1001, index: 0 }, requestId: 'req-pqi' }
+    });
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'next', requestId: 'req-next' }
+    });
+    win.__PLAYKEYS_ON_NET_PAYLOAD__('https://plex.example.test/:/timeline?playQueueItemID=1002', null);
+    const qMsgs = postedMessages.filter((m) => m.type === 'QUEUE_UPDATE');
+    assert.equal(qMsgs[qMsgs.length - 1].data.selectedItemID, 1002);
+
+    // 3. setRating spoofs sliderRoot pointer capture without intercepting unrelatedEl.setPointerCapture
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'setRating', value: 8, requestId: 'req-rate' }
+    });
+    assert.equal(nativeCaptureCalls.some((c) => c.el === unrelatedEl && c.id === 2), true);
+    assert.equal(nativeCaptureCalls.some((c) => c.el === sliderRoot), false);
+  });
+});
+
+describe('content/content.js authorization, fallbacks & seek accumulation', () => {
+  async function loadContentScript({ authorized = true, media = null, buttons = {} } = {}) {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const code = fs.readFileSync(path.resolve('content/content.js'), 'utf8');
+
+    const runtimeListeners = [];
+    const windowListeners = new Map();
+    const sentRuntimeMessages = [];
+    const postedWindowMessages = [];
+    let observerDisconnected = false;
+
+    const doc = {
+      querySelectorAll: (sel) => (sel === 'video, audio' && media ? [media] : []),
+      querySelector: (sel) => {
+        if (sel === '#plex') return { nodeType: 1 };
+        for (const [key, btn] of Object.entries(buttons)) {
+          if (sel.toLowerCase().includes(key.toLowerCase())) return btn;
+        }
+        return null;
+      }
+    };
+
+    const win = {
+      location: { origin: 'https://app.plex.tv', href: 'https://app.plex.tv/desktop/#!/' },
+      addEventListener: (type, fn) => {
+        const list = windowListeners.get(type) || [];
+        list.push(fn);
+        windowListeners.set(type, list);
+      },
+      removeEventListener: (type, fn) => {
+        const list = windowListeners.get(type) || [];
+        windowListeners.set(type, list.filter((f) => f !== fn));
+      },
+      postMessage: (data) => postedWindowMessages.push(data)
+    };
+
+    const chromeMock = {
+      runtime: {
+        id: 'playkeys-test-id',
+        onMessage: {
+          addListener: (fn) => runtimeListeners.push(fn),
+          removeListener: (fn) => {
+            const idx = runtimeListeners.indexOf(fn);
+            if (idx !== -1) runtimeListeners.splice(idx, 1);
+          }
+        },
+        sendMessage: async (msg) => {
+          sentRuntimeMessages.push(msg);
+          if (msg?.type === 'VERIFY_PLEX_TAB') {
+            return { authorized };
+          }
+          return { received: true };
+        }
+      }
+    };
+
+    const context = {
+      window: win,
+      document: doc,
+      chrome: chromeMock,
+      crypto: { randomUUID: () => `uuid-${postedWindowMessages.length + 1}` },
+      MutationObserver: class {
+        observe() {}
+        disconnect() {
+          observerDisconnected = true;
+        }
+      },
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(code, context);
+    return {
+      win,
+      runtimeListeners,
+      windowListeners,
+      sentRuntimeMessages,
+      postedWindowMessages,
+      isObserverDisconnected: () => observerDisconnected
+    };
+  }
+
+  it('tears down and disables bridge when VERIFY_PLEX_TAB rejects authorization', async () => {
+    const env = await loadContentScript({ authorized: false });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(env.runtimeListeners.length, 0);
+    assert.equal(
+      env.postedWindowMessages.some((m) => m.action === '__disableBridge__'),
+      true
+    );
+  });
+
+  it('falls back to HTML5 media, accumulates rapid seekBy steps, and marks stop as isStopped', async () => {
+    let clickCount = 0;
+    const media = {
+      paused: true,
+      ended: false,
+      muted: false,
+      volume: 0.8,
+      readyState: 4,
+      currentTime: 20,
+      duration: 200,
+      currentSrc: 'blob:https://app.plex.tv/123',
+      closest: () => ({}),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      play: async () => {
+        clickCount += 1;
+        media.paused = false;
+      },
+      pause: () => {
+        media.paused = true;
+      }
+    };
+
+    const env = await loadContentScript({ authorized: true, media });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(env.runtimeListeners.length, 1);
+    const onRuntimeMsg = env.runtimeListeners[0];
+
+    const callAction = (action, value) =>
+      new Promise((resolve) => {
+        const ret = onRuntimeMsg({ action, value }, {}, resolve);
+        if (ret !== true) {
+          // synchronous response already sent
+        }
+      });
+
+    // Bridge has no responder -> dispatchToBridge times out after 600ms -> falls back to HTML5 media.play()
+    const playRes = await callAction('playPause');
+    assert.equal(playRes.success, true);
+    assert.equal(playRes.method, 'html5-media');
+    assert.equal(clickCount, 1);
+    assert.equal(media.paused, false);
+
+    // Rapid seekBy calls accumulate using pendingSeekTarget even before media.currentTime settles
+    const seek1 = await callAction('seekBy', 15);
+    assert.equal(seek1.currentTime, 35);
+    const seek2 = await callAction('seekBy', 15);
+    assert.equal(seek2.currentTime, 50);
+
+    // Stop marks isStopped: true in getState
+    await callAction('stop');
+    const stateAfterStop = await callAction('getState');
+    assert.equal(stateAfterStop.isStopped, true);
+    assert.equal(stateAfterStop.isPlaying, false);
   });
 });

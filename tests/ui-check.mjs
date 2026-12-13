@@ -226,11 +226,19 @@ function buildChromeMockScript(scenario) {
     pinnedTabId: scenario.pinnedTabId ?? null,
     artworkUrl: scenario.artworkUrl ?? SAMPLE_ARTWORK_URL,
     queueTitles: scenario.queueTitles || null,
+    localStorage: scenario.localStorage || {},
+    themeCache: scenario.themeCache || null,
   });
 
   return `(() => {
     const CFG = ${cfg};
-    try { localStorage.removeItem('playkeys_theme_cache'); } catch {}
+    try {
+      if (CFG.themeCache) {
+        localStorage.setItem('playkeys_theme_cache', JSON.stringify(CFG.themeCache));
+      } else {
+        localStorage.removeItem('playkeys_theme_cache');
+      }
+    } catch {}
 
     const activeTab = CFG.hasTab
       ? { id: 101, url: 'https://app.plex.tv/desktop/#!/', title: 'Plex', active: true }
@@ -292,11 +300,19 @@ function buildChromeMockScript(scenario) {
         local: {
           get(defaults, cb) {
             const out = typeof defaults === 'object' && defaults !== null ? { ...defaults } : {};
+            for (const key of Object.keys(out)) {
+              if (CFG.localStorage && Object.prototype.hasOwnProperty.call(CFG.localStorage, key)) {
+                out[key] = CFG.localStorage[key];
+              }
+            }
             if (cb) cb(out);
             return Promise.resolve(out);
           },
           set(patch, cb) {
             window.__mockLocalStorageWrites.push(patch);
+            if (patch && typeof patch === 'object') {
+              Object.assign(CFG.localStorage, patch);
+            }
             if (cb) cb();
             return Promise.resolve();
           },
@@ -356,7 +372,12 @@ function buildChromeMockScript(scenario) {
       },
       runtime: {
         openOptionsPage() {},
-        onMessage: { addListener() {} },
+        onMessage: {
+          addListener(fn) {
+            window.__mockRuntimeMessageListeners = window.__mockRuntimeMessageListeners || [];
+            window.__mockRuntimeMessageListeners.push(fn);
+          },
+        },
         sendMessage(msg) {
           if (!msg) return Promise.resolve({});
           window.__mockRuntimeMessages = window.__mockRuntimeMessages || [];
@@ -570,6 +591,9 @@ async function runScenario(cdp, baseUrl, scenario) {
               const btn = document.getElementById('btnQueue');
               return Boolean(btn && getComputedStyle(btn).display !== 'none');
             })(),
+            btnQueueActive: Boolean(document.getElementById('btnQueue')?.classList.contains('active')),
+            btnQueuePressed: document.getElementById('btnQueue')?.getAttribute('aria-pressed') || '',
+            popoutSplitActive: document.body.classList.contains('popout-split-view'),
             playerPanelRect: playerPanel && !playerPanel.classList.contains('hidden') ? {
               left: Math.round(playerPanel.getBoundingClientRect().left),
               right: Math.round(playerPanel.getBoundingClientRect().right),
@@ -1171,7 +1195,10 @@ async function main() {
     assert.equal(popoutSplit.errors.length, 0);
     assert.equal(popoutSplit.metrics.playerVisible, true, 'Split view should show player panel');
     assert.equal(popoutSplit.metrics.queueVisible, true, 'Split view should pin queue panel visible');
-    assert.equal(popoutSplit.metrics.btnQueueDisplayed, false, 'Split view should hide redundant queue toggle button');
+    assert.equal(popoutSplit.metrics.popoutSplitActive, true, 'Split view body class should be active');
+    assert.equal(popoutSplit.metrics.btnQueueDisplayed, true, 'Split view should keep Play Queue toggle button visible');
+    assert.equal(popoutSplit.metrics.btnQueueActive, true, 'Split view should mark Play Queue toggle button active');
+    assert.equal(popoutSplit.metrics.btnQueuePressed, 'true', 'Split view should set aria-pressed="true" on Play Queue toggle');
     assert.equal(popoutSplit.metrics.queueItemCount, 10, 'Split view should render queue rows immediately');
     assert.ok(popoutSplit.metrics.playerPanelRect && popoutSplit.metrics.queuePanelRect, 'Expected both split panel rects');
     assert.ok(popoutSplit.metrics.queuePanelRect.left >= popoutSplit.metrics.playerPanelRect.right, 'Queue panel should sit strictly right of player panel');
@@ -1184,6 +1211,87 @@ async function main() {
       meta: `art ${popoutSplit.metrics.artworkWidth}x${popoutSplit.metrics.artworkHeight} | dual pane`,
       screenshotBase64: popoutSplit.screenshotBase64,
     });
+
+    // 11j. Popout Desktop Expanded Player Only (1100 x 780) - Toggling Play Queue off/on
+    const popoutExpandedHidden = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 1100, height: 780 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: true,
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const btn = document.getElementById('btnQueue');
+        btn?.click();
+        await sleep(60);
+        return {
+          writesAfterHide: window.__mockLocalStorageWrites.slice(),
+          hiddenQueueVisible: !document.getElementById('tabQueuePanel')?.classList.contains('hidden'),
+          hiddenSplitClass: document.body.classList.contains('popout-split-view'),
+        };
+      })()`,
+    });
+    assert.equal(popoutExpandedHidden.errors.length, 0);
+    assert.equal(popoutExpandedHidden.metrics.playerVisible, true, 'Expanded player-only should show player panel');
+    assert.equal(popoutExpandedHidden.metrics.queueVisible, false, 'Expanded player-only should hide queue panel');
+    assert.equal(popoutExpandedHidden.metrics.popoutSplitActive, false, 'Expanded player-only should clear popout-split-view class');
+    assert.equal(popoutExpandedHidden.metrics.btnQueueDisplayed, true, 'Expanded player-only should keep queue toggle visible');
+    assert.equal(popoutExpandedHidden.metrics.btnQueueActive, false, 'Expanded player-only should clear active state on queue toggle');
+    assert.equal(popoutExpandedHidden.metrics.btnQueuePressed, 'false', 'Expanded player-only should set aria-pressed="false" on queue toggle');
+    assert.ok(popoutExpandedHidden.metrics.artworkWidth > popoutSplit.metrics.artworkWidth, `Expanded player-only artwork (${popoutExpandedHidden.metrics.artworkWidth}) should grow past split artwork (${popoutSplit.metrics.artworkWidth})`);
+    assert.ok(popoutExpandedHidden.metrics.artworkBottomGap <= 32, `Expanded player-only artwork drifted from title (${popoutExpandedHidden.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutExpandedHidden.metrics.scrollHeight <= popoutExpandedHidden.metrics.clientHeight, 'Expanded player-only overflowed vertically');
+    assert.ok(popoutExpandedHidden.metrics.scrollWidth <= popoutExpandedHidden.metrics.clientWidth, 'Expanded player-only overflowed horizontally');
+    assert.deepEqual(
+      popoutExpandedHidden.customResult.writesAfterHide.findLast((w) => 'popoutSplitQueueOpen' in (w || {})),
+      { popoutSplitQueueOpen: false },
+      'Clicking queue toggle in expanded mode should persist popoutSplitQueueOpen=false'
+    );
+    captures.push({
+      title: 'Popout Wide No-Queue (1100x780)',
+      meta: `art ${popoutExpandedHidden.metrics.artworkWidth}x${popoutExpandedHidden.metrics.artworkHeight} | expanded`,
+      screenshotBase64: popoutExpandedHidden.screenshotBase64,
+    });
+
+    // 11k. Popout Desktop Persisted Closed Queue + Re-open Toggle (1100 x 780)
+    const popoutReopenSplit = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 1100, height: 780 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      localStorage: { popoutSplitQueueOpen: false },
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const initQueueVisible = !document.getElementById('tabQueuePanel')?.classList.contains('hidden');
+        const initSplitClass = document.body.classList.contains('popout-split-view');
+        const initPressed = document.getElementById('btnQueue')?.getAttribute('aria-pressed');
+        document.getElementById('btnQueue')?.click();
+        await sleep(160);
+        return {
+          initQueueVisible,
+          initSplitClass,
+          initPressed,
+          writes: window.__mockLocalStorageWrites.slice(),
+        };
+      })()`,
+    });
+    assert.equal(popoutReopenSplit.errors.length, 0);
+    assert.equal(popoutReopenSplit.customResult.initQueueVisible, false, 'Persisted popoutSplitQueueOpen=false should start with queue hidden');
+    assert.equal(popoutReopenSplit.customResult.initSplitClass, false);
+    assert.equal(popoutReopenSplit.customResult.initPressed, 'false');
+    assert.equal(popoutReopenSplit.metrics.queueVisible, true, 'Clicking queue toggle should reopen split queue');
+    assert.equal(popoutReopenSplit.metrics.popoutSplitActive, true);
+    assert.equal(popoutReopenSplit.metrics.btnQueueActive, true);
+    assert.equal(popoutReopenSplit.metrics.btnQueuePressed, 'true');
+    assert.equal(popoutReopenSplit.metrics.queueItemCount, 10, 'Reopening split queue should render queue items');
+    assert.deepEqual(
+      popoutReopenSplit.customResult.writes.findLast((w) => 'popoutSplitQueueOpen' in (w || {})),
+      { popoutSplitQueueOpen: true }
+    );
 
     // 12. Options Page full 4-tab walkthrough, live preview updates, legacy server backfill & About links
     const optionsView = await runScenario(cdp, baseUrl, {
@@ -1216,16 +1324,63 @@ async function main() {
           metaLabel: document.getElementById('previewMetaLabel')?.textContent || '',
         };
 
+        const advCard = document.getElementById('advancedDiagnosticsCard');
+        const advBadge = document.getElementById('advancedActiveBadge');
+        const advToggle = document.getElementById('highlightUnknownTracksToggle');
+        const advInitialOpen = Boolean(advCard?.open);
+        const advInitialBadgeHidden = Boolean(advBadge?.classList.contains('hidden'));
+        advCard?.querySelector('summary')?.click();
+        await sleep(30);
+        const advOpenAfterClick = Boolean(advCard?.open);
+        advToggle?.click();
+        await sleep(30);
+        const advBadgeVisibleWhenEnabled = !advBadge?.classList.contains('hidden');
+        const advToggleChecked = Boolean(advToggle?.checked);
+        advToggle?.click();
+        await sleep(30);
+        const advBadgeHiddenWhenDisabled = Boolean(advBadge?.classList.contains('hidden'));
+
+        document.getElementById('btnToggleCustomPicker')?.click();
+        await sleep(30);
+        const pickerOpen = !document.getElementById('customColorPopover')?.classList.contains('hidden');
+        const hexInput = document.getElementById('customAccentHexInput');
+        hexInput.value = '#22c55e';
+        hexInput.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(30);
+        const customHexText = document.getElementById('customAccentHex')?.textContent || '';
+        const previewAccentAfterCustom = document.getElementById('livePreviewPhone')?.style.getPropertyValue('--preview-accent') || '';
+
         document.querySelector('.nav-item[data-tab="shortcuts"]')?.click();
         await sleep(60);
         const shortcutRows = document.querySelectorAll('#popupShortcutsBody tr').length;
         const shortcutsSidebarHidden = Boolean(document.getElementById('sidebarLivePreview')?.classList.contains('hidden'));
+        const firstBindBtn = document.querySelector('#popupShortcutsBody .shortcut-bind-btn');
+        firstBindBtn?.click();
+        await sleep(20);
+        const listeningBeforeTab = Boolean(document.querySelector('#popupShortcutsBody .shortcut-bind-btn.is-listening'));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true }));
+        await sleep(20);
+        const listeningAfterTab = Boolean(document.querySelector('#popupShortcutsBody .shortcut-bind-btn.is-listening'));
+        document.querySelector('#popupShortcutsBody .shortcut-bind-btn')?.click();
+        await sleep(20);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', bubbles: true }));
+        await sleep(20);
+        const boundTextAfterK = document.querySelector('#popupShortcutsBody .shortcut-bind-btn')?.textContent || '';
+        document.querySelector('#popupShortcutsBody .shortcut-bind-btn')?.click();
+        await sleep(20);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', bubbles: true }));
+        await sleep(20);
+        const boundTextAfterClear = document.querySelector('#popupShortcutsBody .shortcut-bind-btn')?.textContent || '';
 
         document.querySelector('.nav-item[data-tab="servers"]')?.click();
         await waitFor(() => document.querySelectorAll('#customServerList .server-item').length === 1);
         const serverCountText = document.getElementById('serverCountBadge')?.textContent || '';
         const customServerRows = document.querySelectorAll('#customServerList .server-item').length;
         const firstServerPattern = document.querySelector('#customServerList .server-pattern')?.textContent || '';
+        const legacyCheckbox = document.querySelector('#customServerList .server-enable-checkbox');
+        legacyCheckbox?.click();
+        await waitFor(() => document.querySelector('#customServerList .disabled-tag')?.textContent === 'Disabled');
+        const legacyDisabledText = document.querySelector('#customServerList .disabled-tag')?.textContent || '';
 
         document.querySelector('.nav-item[data-tab="about"]')?.click();
         await sleep(60);
@@ -1233,11 +1388,27 @@ async function main() {
 
         return {
           previewState,
+          advState: {
+            advInitialOpen,
+            advInitialBadgeHidden,
+            advOpenAfterClick,
+            advBadgeVisibleWhenEnabled,
+            advToggleChecked,
+            advBadgeHiddenWhenDisabled,
+          },
+          pickerOpen,
+          customHexText,
+          previewAccentAfterCustom,
           shortcutRows,
           shortcutsSidebarHidden,
+          listeningBeforeTab,
+          listeningAfterTab,
+          boundTextAfterK,
+          boundTextAfterClear,
           serverCountText,
           customServerRows,
           firstServerPattern,
+          legacyDisabledText,
           aboutVisible,
         };
       })()`,
@@ -1252,11 +1423,25 @@ async function main() {
     assert.equal(optionsView.customResult.previewState.background, 'spotlight', 'Live preview background should switch to spotlight');
     assert.equal(optionsView.customResult.previewState.thumbsVisible, true, 'Live preview should switch to thumbs rating');
     assert.equal(optionsView.customResult.previewState.timelineStyle, 'minimal', 'Live preview timeline should switch to minimal');
+    assert.equal(optionsView.customResult.advState.advInitialOpen, false, 'Advanced & Diagnostics card should be collapsed by default');
+    assert.equal(optionsView.customResult.advState.advInitialBadgeHidden, true, 'Advanced active badge should be hidden when disabled');
+    assert.equal(optionsView.customResult.advState.advOpenAfterClick, true, 'Advanced & Diagnostics card should expand when summary clicked');
+    assert.equal(optionsView.customResult.advState.advToggleChecked, true, 'Highlight Missing Track Titles toggle should check when clicked');
+    assert.equal(optionsView.customResult.advState.advBadgeVisibleWhenEnabled, true, 'Advanced active badge should show when diagnostic option is enabled');
+    assert.equal(optionsView.customResult.advState.advBadgeHiddenWhenDisabled, true, 'Advanced active badge should hide when diagnostic option is disabled');
+    assert.equal(optionsView.customResult.pickerOpen, true, 'Custom color picker popover should open');
+    assert.equal(optionsView.customResult.customHexText, '#22C55E', 'Custom hex label should update');
+    assert.equal(optionsView.customResult.previewAccentAfterCustom, '#22c55e', 'Live preview accent should update to custom hex');
     assert.ok(optionsView.customResult.shortcutRows >= 8, `Expected >= 8 popup shortcut rows, got ${optionsView.customResult.shortcutRows}`);
     assert.equal(optionsView.customResult.shortcutsSidebarHidden, true, 'Sidebar live preview should hide on Shortcuts tab');
+    assert.equal(optionsView.customResult.listeningBeforeTab, true, 'Clicking bind button should enter listening state');
+    assert.equal(optionsView.customResult.listeningAfterTab, false, 'Pressing Tab should cancel shortcut listening without binding Tab');
+    assert.equal(optionsView.customResult.boundTextAfterK, 'K', 'Pressing KeyK should bind K');
+    assert.equal(optionsView.customResult.boundTextAfterClear, 'Unassigned', 'Pressing Backspace should clear popup shortcut');
     assert.equal(optionsView.customResult.customServerRows, 1, 'Legacy customOrigins should backfill 1 server row');
     assert.equal(optionsView.customResult.serverCountText, '2 Servers', `Unexpected server count: ${optionsView.customResult.serverCountText}`);
     assert.ok(optionsView.customResult.firstServerPattern.includes('http://192.168.1.50/*'), 'Backfilled server pattern missing');
+    assert.equal(optionsView.customResult.legacyDisabledText, 'Disabled', 'Toggling backfilled legacy server should persist Disabled state');
     assert.equal(optionsView.customResult.aboutVisible, true, 'About tab should become visible when clicked');
 
     // Lossy Audio-only Quality Pill check (codec + bitrate only, kbps casing)
@@ -1433,7 +1618,83 @@ async function main() {
       assert.equal(unknownRes.customResult.color, expectedRgb, `${themeName}: unexpected unknown-track text color`);
     }
 
-    console.log('ALL 20 UI CHECKS PASSED');
+    // 17. Theme-init pre-paint cache restoration & Space key on seekBar + Queue metadata enrichment re-render
+    const cacheAndEnrichRes = await runScenario(cdp, baseUrl, {
+      theme: 'light',
+      background: 'solid',
+      accentColor: 'cyan',
+      themeCache: {
+        popupTheme: 'light',
+        popupBackground: 'solid',
+        tokens: {
+          accent: '#0e7490',
+          hover: '#0891b2',
+          contrast: '#ffffff',
+          subtle: 'rgba(14, 116, 144, 0.14)',
+          glow: 'rgba(14, 116, 144, 0.28)',
+          borderActive: 'rgba(14, 116, 144, 0.45)',
+        },
+      },
+      queueTitles: ['Pop Track', 'Unknown Track', 'Country Track'],
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const seekBar = document.getElementById('seekBar');
+        seekBar?.focus();
+        seekBar?.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+        await sleep(30);
+        const spaceSentPlayPause = (window.__mockRuntimeMessages || []).some(
+          (m) => m.type === 'EXECUTE_PLAYER_ACTION' && m.action === 'playPause'
+        );
+
+        document.getElementById('btnQueue')?.click();
+        await sleep(140);
+        const titleBefore = document.querySelectorAll('#queueList .queue-item-title')[1]?.textContent || '';
+
+        const updatedItems = Array.from(document.querySelectorAll('#queueList .queue-item')).map((el, idx) => ({
+          playQueueItemID: Number(el.dataset.itemId),
+          title: idx === 1 ? 'Enriched Track Title' : (el.querySelector('.queue-item-title')?.textContent || ''),
+          artist: 'Artist Name',
+          album: 'Album Name',
+          duration: 120,
+          artworkUrl: '',
+        }));
+        for (const fn of window.__mockRuntimeMessageListeners || []) {
+          fn(
+            {
+              type: 'PLEX_QUEUE_UPDATE',
+              queue: {
+                playQueueID: 1,
+                playQueueTitle: 'Play Queue',
+                selectedItemID: 1001,
+                totalCount: updatedItems.length,
+                shuffled: false,
+                items: updatedItems,
+              },
+            },
+            { tab: { id: 101 } }
+          );
+        }
+        await sleep(40);
+        const titleAfter = document.querySelectorAll('#queueList .queue-item-title')[1]?.textContent || '';
+        return {
+          rootTheme: document.documentElement.dataset.theme,
+          rootBackground: document.documentElement.dataset.background,
+          rootAccent: document.documentElement.style.getPropertyValue('--accent'),
+          spaceSentPlayPause,
+          titleBefore,
+          titleAfter,
+        };
+      })()`,
+    });
+    assert.equal(cacheAndEnrichRes.errors.length, 0, `Cache/Enrich errors: ${cacheAndEnrichRes.errors.join('; ')}`);
+    assert.equal(cacheAndEnrichRes.customResult.rootTheme, 'light');
+    assert.equal(cacheAndEnrichRes.customResult.rootBackground, 'solid');
+    assert.equal(cacheAndEnrichRes.customResult.rootAccent, '#0e7490');
+    assert.equal(cacheAndEnrichRes.customResult.spaceSentPlayPause, true, 'Space on focused seekBar should dispatch playPause');
+    assert.equal(cacheAndEnrichRes.customResult.titleBefore, 'Unknown Track');
+    assert.equal(cacheAndEnrichRes.customResult.titleAfter, 'Enriched Track Title', 'Queue DOM should re-render when metadata is enriched for existing playQueueItemID');
+
+    console.log('ALL 21 UI CHECKS PASSED');
     console.log(`- Baseline Popup: ${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} (art ${baseline.metrics.artworkWidth}x${baseline.metrics.artworkHeight})`);
     console.log(`- Popout Default: art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}, Compact: art ${popoutSmall.metrics.artworkWidth}, Large: art ${popoutLarge.metrics.artworkWidth}, Tiny: ${popoutTinySquare.metrics.artworkWidth}, Horiz: ${popoutHorizontalMini.metrics.artworkWidth}, Strip: ${popoutStrip.metrics.artworkWidth}`);
     console.log(`- Queue Height: ${queueView.metrics.bodyHeight}px | Empty Height: ${emptyView.metrics.bodyHeight}px | Banner Height: ${bannerView.metrics.bodyHeight}px`);

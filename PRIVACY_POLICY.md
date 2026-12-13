@@ -1,6 +1,6 @@
 # Privacy Policy for Playkeys for Plex Web
 
-**Last Updated:** December 2, 2026
+**Last Updated:** December 13, 2026
 
 Playkeys for Plex Web ("the Extension") is an open-source Manifest V3 browser extension designed to provide global keyboard shortcuts, playback indicators, and media flyout controls specifically for Plex Web (`app.plex.tv`) and user-authorized custom Plex Media Servers.
 
@@ -28,7 +28,7 @@ Playkeys requests only the absolute minimum permissions necessary to fulfill its
 | Permission | Scope | Justification & Usage |
 | :--- | :--- | :--- |
 | `commands` | Global / Browser | Enables native media keyboard shortcuts (`MediaPlayPause`, `MediaNextTrack`, `MediaPrevTrack`, `MediaStop`, volume, mute, and seek keys) to control Plex Web even when minimized. |
-| `storage` | Local (`chrome.storage.sync`) | Persists your configured custom server origins and UI preferences across your synchronized browser sessions. No personal data is stored. |
+| `storage` | Local (`chrome.storage.sync`, `local`, `session`) | Persists your configured custom server origins, shortcuts, and UI preferences in `sync`; stores popout window bounds and split-pane state in `local`; caches ephemeral active-tab state in `session` (and short-lived theme/popout handoff UI state in extension `localStorage`). No personal data is stored. |
 | `tabs` | Local | Identifies open tabs running Plex Web to forward media commands and support one-click window focusing from the popup flyout. |
 | `scripting` | Dynamic Injection | Dynamically registers content scripts on custom Plex Media Server origins that you explicitly authorize at runtime. |
 | `host_permissions` (`https://app.plex.tv/*`) | Scoped | Grants access only to Plex Web (`app.plex.tv`) to read media status and simulate playback actions. |
@@ -38,9 +38,10 @@ Playkeys requests only the absolute minimum permissions necessary to fulfill its
 
 ## 3. Data Storage & Management
 
-- Any custom server URLs you configure are stored securely in your browser's `chrome.storage.sync` storage area.
+- Your configured custom server URLs, popup shortcuts, and UI preferences are stored locally in `chrome.storage.sync`, while popout window dimensions and split-view queue state are kept locally in `chrome.storage.local`.
+- Ephemeral active-tab playback states are held in `chrome.storage.session` (cleared when the browser closes), and extension `localStorage` is used strictly for pre-paint theme rendering (`playkeys_theme_cache`) and 5-second flyout/popout state handoffs (`playkeys_popout_handoff`).
 - You can review, modify, or permanently delete custom servers and revoke their origin permissions at any time through the **Playkeys Options Page**.
-- Uninstalling the Extension completely purges all stored preferences and revoked permissions immediately.
+- Uninstalling the Extension completely purges all stored preferences, local state, and revoked permissions immediately.
 
 ---
 

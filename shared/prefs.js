@@ -154,18 +154,17 @@ export function formatExportFilename(now = new Date()) {
  */
 export function buildExportPayload(rawData = {}, now = new Date()) {
   const resolved = resolveStoredPrefs(rawData);
-  const customServers = Array.isArray(rawData.customServers)
-    ? rawData.customServers
-        .filter((srv) => srv && typeof srv === 'object' && srv.pattern)
-        .map((srv) => ({
-          id: srv.id,
-          pattern: srv.pattern,
-          displayName: srv.displayName,
-          displayUrl: srv.displayUrl,
-          enabled: srv.enabled !== false,
-          addedAt: Number(srv.addedAt) || undefined
-        }))
-    : [];
+  const backfilledServers = backfillLegacyServers(rawData.customServers, rawData.customOrigins);
+  const customServers = backfilledServers
+    .filter((srv) => srv && typeof srv === 'object' && srv.pattern)
+    .map((srv) => ({
+      id: srv.id,
+      pattern: srv.pattern,
+      displayName: srv.displayName,
+      displayUrl: srv.displayUrl,
+      enabled: srv.enabled !== false,
+      addedAt: Number(srv.addedAt) || undefined
+    }));
 
   return {
     app: 'Playkeys for Plex Web',

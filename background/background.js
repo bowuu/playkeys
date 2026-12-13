@@ -478,7 +478,7 @@ async function getValidPlexTab(tabId) {
   if (!tabId) return null;
   try {
     const tab = await chrome.tabs.get(tabId);
-    if (tab && (await isConfiguredPlexUrl(tab.url))) {
+    if (tab && !tab.discarded && (await isConfiguredPlexUrl(tab.url))) {
       return tab;
     }
   } catch {
@@ -637,6 +637,16 @@ async function injectIntoAllOpenPlexTabs() {
   }
 }
 
+async function getLastFocusedNormalWindowId() {
+  try {
+    const win = await chrome.windows?.getLastFocused?.({ windowTypes: ['normal'] });
+    if (win && win.state !== 'minimized') return win.id;
+  } catch {
+    // Ignore window lookup errors
+  }
+  return null;
+}
+
 /**
  * Tab Discovery: Find the most appropriate authorized Plex tab
  */
@@ -672,7 +682,12 @@ async function discoverBestPlexTab(prequeriedTabs = null) {
   const probedBest = await findBestCachedPlexTab();
   if (probedBest) return probedBest;
 
-  return plexTabs.find((t) => t.active) || plexTabs[0];
+  const focusedWinId = await getLastFocusedNormalWindowId();
+  return (
+    (focusedWinId ? plexTabs.find((t) => t.active && t.windowId === focusedWinId) : null) ||
+    plexTabs.find((t) => t.active) ||
+    plexTabs[0]
+  );
 }
 
 /**
@@ -795,8 +810,9 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
     }
   }
 
+  let pausedOthers = false;
   if (willStartPlayback) {
-    const pausedOthers = await pauseOtherPlayingPlexTabs(tab.id);
+    pausedOthers = await pauseOtherPlayingPlexTabs(tab.id);
     lastActivePlexTabId = tab.id;
     if (pausedOthers) {
       await new Promise((r) => setTimeout(r, 80));
@@ -806,12 +822,25 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
 
   const result = await sendTabAction(tab.id, effectiveAction, value);
 
-  if (willStartPlayback && result?.success !== false) {
-    const updated = await sendTabAction(tab.id, 'getState');
-    if (updated && typeof updated.isPlaying === 'boolean') {
-      tabStates.set(tab.id, updated);
+  if (actionName === 'stop' && result?.success !== false) {
+    const prev = tabStates.get(tab.id) || {};
+    tabStates.set(tab.id, {
+      ...prev,
+      isPlaying: false,
+      isPaused: true,
+      isStopped: true,
+      timestamp: Date.now()
+    });
+    await persistSessionState();
+    await refreshGlobalBadge({ immediateIdle: true });
+  } else if ((willStartPlayback && result?.success !== false) || pausedOthers) {
+    if (willStartPlayback && result?.success !== false) {
+      const updated = await sendTabAction(tab.id, 'getState');
+      if (updated && typeof updated.isPlaying === 'boolean') {
+        tabStates.set(tab.id, updated);
+      }
+      lastActivePlexTabId = tab.id;
     }
-    lastActivePlexTabId = tab.id;
     await persistSessionState();
     await refreshGlobalBadge();
   }
@@ -820,27 +849,31 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
 }
 
 /**
- * Open the normal toolbar flyout popup in the best active normal browser window.
+ * Find the best visible normal Chrome window for opening the toolbar flyout popup.
  */
-async function openToolbarPopupInBestWindow() {
+async function findBestNormalWindowForPopup() {
   if (!chrome.action?.openPopup) {
     console.warn('[Playkeys Background] chrome.action.openPopup is unavailable in this Chrome version.');
-    return false;
+    return null;
   }
 
   const normalWindows = await chrome.windows.getAll({ windowTypes: ['normal'] });
   const focusedWin = normalWindows.find((w) => w.focused && w.state !== 'minimized');
-  let targetWin = focusedWin || null;
+  if (focusedWin) return focusedWin;
 
-  if (!targetWin) {
-    const lastFocused = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-    if (lastFocused && lastFocused.state !== 'minimized') {
-      targetWin = lastFocused;
-    } else {
-      targetWin = normalWindows.find((w) => w.state !== 'minimized') || null;
-    }
+  const lastFocused = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+  if (lastFocused && lastFocused.state !== 'minimized') {
+    return lastFocused;
   }
 
+  return normalWindows.find((w) => w.state !== 'minimized') || null;
+}
+
+/**
+ * Open the normal toolbar flyout popup in the best active normal browser window.
+ */
+async function openToolbarPopupInBestWindow() {
+  const targetWin = await findBestNormalWindowForPopup();
   if (!targetWin) {
     return false;
   }
@@ -856,8 +889,12 @@ async function openToolbarPopupInBestWindow() {
   } catch {
     if (!wasFocused) {
       await new Promise((r) => setTimeout(r, 80));
-      await chrome.action.openPopup({ windowId: targetWin.id });
-      return true;
+      try {
+        await chrome.action.openPopup({ windowId: targetWin.id });
+        return true;
+      } catch {
+        return false;
+      }
     }
     return false;
   }
@@ -969,6 +1006,15 @@ async function savePopoutWindowBounds(win) {
  * Close the standalone popout window and return to the toolbar flyout popup.
  */
 async function dockPopoutToFlyout(senderWindowId = null) {
+  const targetWin = await findBestNormalWindowForPopup().catch(() => null);
+  if (!targetWin) {
+    return {
+      success: false,
+      reopenedFlyout: false,
+      error: 'No visible browser window available to dock into'
+    };
+  }
+
   const existing = await findExistingPopoutWindow();
   const targetPopoutId = existing?.id || (Number.isInteger(senderWindowId) ? senderWindowId : null);
   if (existing) {
@@ -978,7 +1024,7 @@ async function dockPopoutToFlyout(senderWindowId = null) {
     await chrome.windows.remove(targetPopoutId).catch(() => {});
   }
   const reopenedFlyout = await openToolbarPopupInBestWindow().catch(() => false);
-  return { success: true, reopenedFlyout };
+  return { success: reopenedFlyout, reopenedFlyout };
 }
 
 /**
@@ -1071,6 +1117,15 @@ function isExtensionPageSender(sender) {
   return !sender.tab;
 }
 
+function notifyExtensionViewsTabsChanged() {
+  if (!chrome.runtime?.sendMessage) return;
+  try {
+    Promise.resolve(chrome.runtime.sendMessage({ type: 'PLEX_TABS_CHANGED' })).catch(() => {});
+  } catch {
+    // Ignore when no extension UI views are open
+  }
+}
+
 /**
  * Message Listener: Synchronize state updates, handle popup & options requests
  */
@@ -1100,8 +1155,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           );
           const hasDifferentPin = Boolean(pinnedPlexTabId && pinnedPlexTabId !== tabId);
           if (
-            message.state?.isPlaying ||
-            (!hasDifferentPin && (message.state?.hasMedia || !anotherTabPlaying))
+            (!hasDifferentPin &&
+              (message.state?.isPlaying || message.state?.hasMedia || !anotherTabPlaying)) ||
+            (hasDifferentPin && !lastActivePlexTabId)
           ) {
             lastActivePlexTabId = tabId;
           }
@@ -1121,9 +1177,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         await ensureSessionLoaded();
         if (tabId) {
           // Preserve pinnedPlexTabId across page reloads; tabs.onRemoved / non-Plex navigation clears it
-          clearTabState(tabId, { clearPinned: false });
+          const changed = clearTabState(tabId, { clearPinned: false });
           await persistSessionState();
           await refreshGlobalBadge();
+          if (changed) notifyExtensionViewsTabsChanged();
         }
         sendResponse({ received: true });
       })();
@@ -1137,19 +1194,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const allTabs = await chrome.tabs.query({});
           const tab = await discoverBestPlexTab(allTabs);
           if (!tab) {
-            const config = await getServerRoutingConfig();
-            let unconfiguredPlexTab = null;
-            for (const t of allTabs) {
-              if (
+            const [config, focusedWinId] = await Promise.all([
+              getServerRoutingConfig(),
+              getLastFocusedNormalWindowId()
+            ]);
+            const unconfiguredCandidates = allTabs.filter(
+              (t) =>
                 t.url &&
+                !t.discarded &&
                 isLikelyUnconfiguredPlexUrl(t.url, t.title || '') &&
                 !isConfiguredPlexUrlWithConfig(t.url, config) &&
                 !isKnownDisabledPlexUrlWithConfig(t.url, config)
-              ) {
-                unconfiguredPlexTab = t;
-                break;
-              }
-            }
+            );
+            const unconfiguredPlexTab =
+              (focusedWinId
+                ? unconfiguredCandidates.find((t) => t.active && t.windowId === focusedWinId)
+                : null) ||
+              unconfiguredCandidates.find((t) => t.active) ||
+              unconfiguredCandidates[0] ||
+              null;
 
             sendResponse({
               tab: null,
@@ -1370,6 +1433,24 @@ function updateDynamicContentScripts() {
   return dynamicScriptsQueue;
 }
 
+async function handleFocusedPlexTab(tabId) {
+  if (!tabId) return;
+  await ensureSessionLoaded();
+  const tab = await getValidPlexTab(tabId);
+  if (!tab) return;
+  const hasDifferentPin = Boolean(pinnedPlexTabId && pinnedPlexTabId !== tabId);
+  if (!hasDifferentPin && lastActivePlexTabId !== tabId) {
+    lastActivePlexTabId = tabId;
+    await persistSessionState();
+    const anotherTabPlaying = Array.from(tabStates.entries()).some(
+      ([id, st]) => id !== tabId && st?.isPlaying
+    );
+    if (!anotherTabPlaying) {
+      await refreshGlobalBadge();
+    }
+  }
+}
+
 /**
  * Tab cleanup and navigation listeners
  */
@@ -1378,6 +1459,23 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   if (clearTabState(tabId, { clearPinned: true })) {
     await persistSessionState();
     await refreshGlobalBadge({ immediateIdle: true });
+    notifyExtensionViewsTabsChanged();
+  }
+});
+
+chrome.tabs.onActivated?.addListener(({ tabId }) => {
+  handleFocusedPlexTab(tabId);
+});
+
+chrome.windows?.onFocusChanged?.addListener(async (windowId) => {
+  if (!windowId || windowId === chrome.windows.WINDOW_ID_NONE) return;
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, windowId });
+    if (activeTab?.id) {
+      await handleFocusedPlexTab(activeTab.id);
+    }
+  } catch {
+    // Ignore focus query errors
   }
 });
 
@@ -1390,6 +1488,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if (!isPlex && clearTabState(tabId, { clearPinned: true })) {
       await persistSessionState();
       await refreshGlobalBadge();
+      notifyExtensionViewsTabsChanged();
     }
   }
 

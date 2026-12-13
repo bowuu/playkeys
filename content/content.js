@@ -24,6 +24,7 @@
   let pendingSeekTarget = null;
   let pendingSeekExpiresAt = 0;
   let pendingSeekTrackKey = '';
+  const pendingBridgeCleanups = new Set();
 
   const MEDIA_EVENTS = ['play', 'pause', 'volumechange', 'ended', 'loadedmetadata', 'seeked'];
   const postTargetOrigin =
@@ -53,6 +54,14 @@
       domObserver.disconnect();
       domObserver = null;
     }
+    for (const cleanup of pendingBridgeCleanups) {
+      try {
+        cleanup();
+      } catch {
+        // Ignore
+      }
+    }
+    pendingBridgeCleanups.clear();
     window.removeEventListener('message', onBridgeMessage);
     window.removeEventListener('pagehide', onPageHide);
     if (isExtensionContextValid() && chrome.runtime?.onMessage) {
@@ -108,6 +117,20 @@
           : 'req_' + Math.random().toString(36).slice(2, 11);
 
       let timeoutId = null;
+      let settled = false;
+
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        window.removeEventListener('message', responseHandler);
+        pendingBridgeCleanups.delete(abortCleanup);
+      };
+
+      const abortCleanup = () => {
+        cleanup();
+        resolve({ handled: false, result: null });
+      };
 
       const responseHandler = (event) => {
         if (
@@ -121,8 +144,7 @@
           if (!event.data.handled && !event.data.bridgeVersion) {
             return;
           }
-          clearTimeout(timeoutId);
-          window.removeEventListener('message', responseHandler);
+          cleanup();
           resolve({
             handled: Boolean(event.data.handled),
             result: event.data.result ?? null
@@ -130,6 +152,7 @@
         }
       };
 
+      pendingBridgeCleanups.add(abortCleanup);
       window.addEventListener('message', responseHandler);
 
       window.postMessage(
@@ -143,8 +166,7 @@
       );
 
       timeoutId = setTimeout(() => {
-        window.removeEventListener('message', responseHandler);
-        resolve({ handled: false, result: null });
+        abortCleanup();
       }, timeoutMs);
     });
   }

@@ -92,6 +92,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const progressBarStyleRadios = document.querySelectorAll('input[name="progressBarStyle"]');
   const toolbarIndicatorGrid = document.getElementById('toolbarIndicatorGrid');
   const toolbarIndicatorRadios = document.querySelectorAll('input[name="toolbarIndicatorStyle"]');
+  const advancedDiagnosticsCard = document.getElementById('advancedDiagnosticsCard');
+  const advancedActiveBadge = document.getElementById('advancedActiveBadge');
   const highlightUnknownTracksToggle = document.getElementById('highlightUnknownTracksToggle');
   const popupShortcutsBody = document.getElementById('popupShortcutsBody');
   const btnResetPopupShortcuts = document.getElementById('btnResetPopupShortcuts');
@@ -241,10 +243,12 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const data = await chrome.storage.sync.get({
         customServers: [],
+        customOrigins: [],
         builtinServerEnabled: true,
         defaultLaunchServerId: 'builtin'
       });
-      const updatedServers = (data.customServers || []).map((s) =>
+      const backfilledServers = backfillLegacyServers(data.customServers, data.customOrigins);
+      const updatedServers = backfilledServers.map((s) =>
         s.id === server.id ? { ...s, enabled } : s
       );
 
@@ -906,9 +910,14 @@ document.addEventListener('DOMContentLoaded', () => {
       applyCardSelection(ratingModeGrid, ratingModeRadios, 'data-mode', mode);
       applyCardSelection(progressBarStyleGrid, progressBarStyleRadios, 'data-style', style);
       applyCardSelection(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', indicator);
+      const highlightEnabled = Boolean(prefs.highlightUnknownTracks);
       if (highlightUnknownTracksToggle) {
-        highlightUnknownTracksToggle.checked = Boolean(prefs.highlightUnknownTracks);
+        highlightUnknownTracksToggle.checked = highlightEnabled;
       }
+      if (advancedDiagnosticsCard && highlightEnabled) {
+        advancedDiagnosticsCard.open = true;
+      }
+      syncAdvancedDiagnosticsBadge(highlightEnabled);
       applyCardSelection(seekStepGrid, seekStepRadios, 'data-step', currentSeekStep);
       applyCardSelection(volumeStepGrid, volumeStepRadios, 'data-step', currentVolumeStep);
       updateStepDescriptions();
@@ -1130,14 +1139,22 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   bindCardPreference(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', 'toolbarIndicatorStyle', VALID_INDICATOR_STYLES, DEFAULT_INDICATOR_STYLE, 'Toolbar indicator saved.');
 
+  function syncAdvancedDiagnosticsBadge(isActive) {
+    if (advancedActiveBadge) {
+      advancedActiveBadge.classList.toggle('hidden', !isActive);
+    }
+  }
+
   if (highlightUnknownTracksToggle) {
     highlightUnknownTracksToggle.addEventListener('change', async () => {
       const enabled = highlightUnknownTracksToggle.checked;
+      syncAdvancedDiagnosticsBadge(enabled);
       try {
         await chrome.storage.sync.set({ highlightUnknownTracks: enabled });
         showPrefsToast(enabled ? 'Unknown track highlight enabled.' : 'Unknown track highlight disabled.');
       } catch (err) {
         highlightUnknownTracksToggle.checked = !enabled;
+        syncAdvancedDiagnosticsBadge(!enabled);
         console.warn('[Playkeys Options] highlightUnknownTracks save error:', err);
       }
     });
@@ -1153,7 +1170,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (btnExportSettings) {
     btnExportSettings.addEventListener('click', async () => {
       try {
-        const data = await chrome.storage.sync.get(EXPORT_PREF_DEFAULTS);
+        const data = await chrome.storage.sync.get({ ...EXPORT_PREF_DEFAULTS, customOrigins: [] });
         const now = new Date();
         const payload = buildExportPayload(data, now);
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1345,6 +1362,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.addEventListener('keydown', (e) => {
     if (!listeningShortcutActionId) return;
+    if (e.key === 'Tab') {
+      listeningShortcutActionId = null;
+      renderPopupShortcutsTable();
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
 
@@ -1396,8 +1418,29 @@ document.addEventListener('DOMContentLoaded', () => {
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
-    if (changes.customServers) {
+    if (
+      changes.customServers ||
+      changes.customOrigins ||
+      changes.builtinServerEnabled ||
+      changes.defaultLaunchServerId
+    ) {
       loadServers();
+    }
+    if (
+      !listeningShortcutActionId &&
+      (changes.popupTheme ||
+        changes.accentColor ||
+        changes.customAccentHex ||
+        changes.popupBackground ||
+        changes.ratingMode ||
+        changes.progressBarStyle ||
+        changes.toolbarIndicatorStyle ||
+        changes.highlightUnknownTracks ||
+        changes.popupShortcuts ||
+        changes.seekStepSeconds ||
+        changes.volumeStepPercent)
+    ) {
+      loadPreferences();
     }
   });
 });
