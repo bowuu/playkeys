@@ -131,6 +131,10 @@
       mediaType === 'track'
         ? match?.artist || reduxMeta?.originalTitle || reduxMeta?.grandparentTitle || ''
         : match?.artist || reduxMeta?.grandparentTitle || '';
+    const thumbPath = reduxMeta?.thumb || reduxMeta?.parentThumb || reduxMeta?.grandparentThumb || '';
+    const fallbackArtworkUrl =
+      match?.artworkUrl ||
+      (thumbPath ? buildQueueArtworkUrl(thumbPath, queueStore.serverOrigin, queueStore.token) : '');
 
     return {
       mediaType,
@@ -138,6 +142,7 @@
       title: rawTitle,
       artist: rawSeriesOrArtist,
       album: rawAlbum,
+      artworkUrl: fallbackArtworkUrl,
       year: Number(match?.year || reduxMeta?.year) || 0,
       audioCodec: match?.audioCodec || '',
       videoCodec: match?.videoCodec || '',
@@ -150,48 +155,64 @@
     };
   }
 
+  function buildMetadataPayload(info, fallback = {}) {
+    const isEpisode =
+      info.mediaType === 'episode' ||
+      (Boolean(info.videoCodec) && Boolean(info.album || info.artist) && info.episodeIndex > 0);
+    const isVideo = Boolean(info.videoCodec) || isEpisode || info.mediaType === 'movie';
+
+    const baseTitle = info.title || fallback.title || '';
+    const formattedTitle =
+      isEpisode && info.episodeIndex > 0 && baseTitle
+        ? `E${info.episodeIndex} - ${baseTitle}`
+        : baseTitle;
+    const resolvedArtist = isVideo
+      ? info.artist || (info.mediaType === 'movie' && info.year ? String(info.year) : '')
+      : info.artist || fallback.artist || '';
+    const resolvedAlbum = info.album || fallback.album || '';
+
+    return {
+      mediaType: info.mediaType || '',
+      title: formattedTitle,
+      artist: resolvedArtist,
+      album: resolvedAlbum,
+      artworkUrl: fallback.artworkUrl || info.artworkUrl || '',
+      audioCodec: info.audioCodec,
+      videoCodec: info.videoCodec,
+      bitrate: info.bitrate,
+      audioBitrate: info.audioBitrate,
+      bitDepth: info.bitDepth,
+      samplingRate: info.samplingRate,
+      channels: info.channels,
+      videoHeight: info.videoHeight
+    };
+  }
+
   /**
    * Extract high-fidelity metadata from page-context MediaSession & Plex queue/Redux
    */
   function inspectPageMetadata() {
     try {
-      if (window.navigator && window.navigator.mediaSession && window.navigator.mediaSession.metadata) {
-        const meta = window.navigator.mediaSession.metadata;
+      const msMeta = window.navigator?.mediaSession?.metadata || null;
+      if (msMeta) {
         let artworkUrl = '';
-        if (meta.artwork && meta.artwork.length > 0) {
-          artworkUrl = meta.artwork[meta.artwork.length - 1].src || '';
+        if (msMeta.artwork && msMeta.artwork.length > 0) {
+          artworkUrl = msMeta.artwork[msMeta.artwork.length - 1].src || '';
         }
-        const info = getCurrentMediaQuality(meta.title || '');
-        const isEpisode =
-          info.mediaType === 'episode' ||
-          (Boolean(info.videoCodec) && Boolean(info.album || info.artist) && info.episodeIndex > 0);
-        const isVideo = Boolean(info.videoCodec) || isEpisode || info.mediaType === 'movie';
+        const info = getCurrentMediaQuality(msMeta.title || '');
+        return buildMetadataPayload(info, {
+          title: msMeta.title || '',
+          artist: msMeta.artist || '',
+          album: msMeta.album || '',
+          artworkUrl
+        });
+      }
 
-        const baseTitle = info.title || meta.title || '';
-        const formattedTitle =
-          isEpisode && info.episodeIndex > 0 && baseTitle
-            ? `E${info.episodeIndex} - ${baseTitle}`
-            : baseTitle;
-        const resolvedArtist = isVideo
-          ? info.artist || (info.mediaType === 'movie' && info.year ? String(info.year) : '')
-          : info.artist || meta.artist || '';
-        const resolvedAlbum = info.album || meta.album || '';
-
-        return {
-          mediaType: info.mediaType || '',
-          title: formattedTitle,
-          artist: resolvedArtist,
-          album: resolvedAlbum,
-          artworkUrl,
-          audioCodec: info.audioCodec,
-          videoCodec: info.videoCodec,
-          bitrate: info.bitrate,
-          audioBitrate: info.audioBitrate,
-          bitDepth: info.bitDepth,
-          samplingRate: info.samplingRate,
-          channels: info.channels,
-          videoHeight: info.videoHeight
-        };
+      if (hasPlayingMedia()) {
+        const info = getCurrentMediaQuality('');
+        if (info.title || info.audioCodec || info.videoCodec) {
+          return buildMetadataPayload(info);
+        }
       }
     } catch (err) {
       console.warn('[Playkeys Bridge] Error reading mediaSession metadata:', err);
@@ -288,33 +309,67 @@
 
   let pointerCaptureSpoofDepth = 0;
   const spoofedCapturedPointers = new Set();
+  const spoofedTargetCounts = new Map();
   const nativeSetPointerCapture = Element.prototype.setPointerCapture;
   const nativeReleasePointerCapture = Element.prototype.releasePointerCapture;
   const nativeHasPointerCapture = Element.prototype.hasPointerCapture;
 
+  function isSpoofedPointerTarget(el) {
+    if (!el) return false;
+    for (const target of spoofedTargetCounts.keys()) {
+      if (target === el || (typeof target?.contains === 'function' && target.contains(el))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
-   * Temporarily spoof Element.prototype pointer-capture methods in a ref-counted scope
-   * so synthetic Radix/slider pointer drags work even when concurrent calls overlap.
+   * Temporarily spoof pointer-capture methods scoped to targetEl (and its descendants)
+   * so synthetic Radix/slider drags work without interfering with unrelated user pointer drags.
    */
-  async function withSpoofedPointerCapture(fn) {
+  async function withSpoofedPointerCapture(targetEl, fn) {
+    if (targetEl) {
+      spoofedTargetCounts.set(targetEl, (spoofedTargetCounts.get(targetEl) || 0) + 1);
+    }
     if (pointerCaptureSpoofDepth === 0) {
       Element.prototype.setPointerCapture = function (id) {
-        spoofedCapturedPointers.add(id);
+        if (isSpoofedPointerTarget(this)) {
+          spoofedCapturedPointers.add(id);
+          return;
+        }
+        return nativeSetPointerCapture.call(this, id);
       };
       Element.prototype.releasePointerCapture = function (id) {
-        spoofedCapturedPointers.delete(id);
+        if (isSpoofedPointerTarget(this)) {
+          spoofedCapturedPointers.delete(id);
+          return;
+        }
+        return nativeReleasePointerCapture.call(this, id);
       };
       Element.prototype.hasPointerCapture = function (id) {
-        return spoofedCapturedPointers.has(id) || nativeHasPointerCapture.call(this, id);
+        if (isSpoofedPointerTarget(this)) {
+          return spoofedCapturedPointers.has(id) || nativeHasPointerCapture.call(this, id);
+        }
+        return nativeHasPointerCapture.call(this, id);
       };
     }
     pointerCaptureSpoofDepth += 1;
     try {
       return await fn();
     } finally {
+      if (targetEl) {
+        const nextCount = (spoofedTargetCounts.get(targetEl) || 1) - 1;
+        if (nextCount <= 0) {
+          spoofedTargetCounts.delete(targetEl);
+        } else {
+          spoofedTargetCounts.set(targetEl, nextCount);
+        }
+      }
       pointerCaptureSpoofDepth = Math.max(0, pointerCaptureSpoofDepth - 1);
       if (pointerCaptureSpoofDepth === 0) {
         spoofedCapturedPointers.clear();
+        spoofedTargetCounts.clear();
         Element.prototype.setPointerCapture = nativeSetPointerCapture;
         Element.prototype.releasePointerCapture = nativeReleasePointerCapture;
         Element.prototype.hasPointerCapture = nativeHasPointerCapture;
@@ -395,7 +450,7 @@
       const clientX = rect.left + (clamped / 10) * rect.width;
       const clientY = rect.top + rect.height / 2;
 
-      await withSpoofedPointerCapture(async () => {
+      await withSpoofedPointerCapture(sliderRoot, async () => {
         dispatchPointerDragStart(sliderRoot, clientX, clientY);
         sliderRoot.dispatchEvent(new PointerEvent('pointermove', buildPointerInit(clientX, clientY, 1)));
 
@@ -479,7 +534,7 @@
       clientY = Math.max(rect.top + 0.5, Math.min(rect.bottom - 0.5, clientY));
     }
 
-    await withSpoofedPointerCapture(async () => {
+    await withSpoofedPointerCapture(slider, async () => {
       dispatchPointerDragStart(slider, clientX, clientY, { includeMouse: true });
       await new Promise((r) => setTimeout(r, 20));
       dispatchPointerDragEnd(slider, clientX, clientY, { includeMouse: true, sendMove: true });
@@ -493,6 +548,15 @@
         Number.isFinite(nowVal) &&
         !(targetPercent > 0 && nowVal === 0) &&
         Math.abs(nowVal - targetPercent) <= 5
+      ) {
+        return true;
+      }
+    } else {
+      const activeMedia = Array.from(document.querySelectorAll('video, audio')).find((m) => !m.paused) || null;
+      if (
+        activeMedia &&
+        !(target > 0 && activeMedia.muted) &&
+        Math.abs(activeMedia.volume - target) <= 0.05
       ) {
         return true;
       }
@@ -1815,11 +1879,19 @@
               '[class*="Metadata-title"] a'
             ];
 
-    for (const sel of specificSelectors) {
-      const el = document.querySelector(sel);
-      if (el && el.textContent && el.textContent.trim() && (!targetText || el.textContent.trim().toLowerCase() === targetText)) {
-        el.click();
-        return true;
+    const playerScopes = Array.from(
+      document.querySelectorAll(
+        '[class*="AudioVideoPlayerControls"], [class*="PlayerControls"], [class*="PlayerContainer"], [class*="ControlsContainer"], [class*="MiniPlayer"]'
+      )
+    );
+
+    for (const scope of playerScopes) {
+      for (const sel of specificSelectors) {
+        const el = scope.querySelector(sel);
+        if (el && el.textContent && el.textContent.trim() && (!targetText || el.textContent.trim().toLowerCase() === targetText)) {
+          el.click();
+          return true;
+        }
       }
     }
 
@@ -1907,18 +1979,21 @@
         }
 
         case 'next': {
+          pendingQueueSelection = null;
           handled = invokeHandler('nexttrack');
           if (handled) setTimeout(checkAndBroadcastMetadata, 200);
           break;
         }
 
         case 'previous': {
+          pendingQueueSelection = null;
           handled = invokeHandler('previoustrack');
           if (handled) setTimeout(checkAndBroadcastMetadata, 200);
           break;
         }
 
         case 'stop': {
+          pendingQueueSelection = null;
           handled = invokeHandler('stop') || invokeHandler('pause');
           if (handled) setTimeout(checkAndBroadcastMetadata, 150);
           break;

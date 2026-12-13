@@ -846,10 +846,6 @@ body.popout-window .empty-state {
     grid-row: 2;
   }
 
-  body.popout-window.popout-split-view #btnQueue {
-    display: none;
-  }
-
   body.popout-window.popout-split-view #tabQueuePanel {
     grid-column: 2;
     grid-row: 1 / 3;

@@ -6,6 +6,7 @@
  */
 
 import {
+  backfillLegacyServers,
   formatHostDisplay,
   getPatternPermissionMap,
   normalizeServerInput,
@@ -322,6 +323,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let wasActivelyPlaying = false;
   let seekCommitAt = 0;
   let actionRefreshLockUntil = 0;
+  let actionRefreshLockSeq = 0;
   let interpAnimId = null;
   let lastInterpPaint = 0;
   let waveAmpFactor = 0;
@@ -1143,7 +1145,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     };
 
-    let response = await fetchActiveTab();
+    let [response] = await Promise.all([fetchActiveTab(), popoutSplitReady]);
     if (!response) {
       await new Promise((r) => setTimeout(r, 60));
       response = await fetchActiveTab();
@@ -1175,8 +1177,22 @@ document.addEventListener('DOMContentLoaded', () => {
     return Math.max(1, Math.min(10, Math.ceil(ratio * 10)));
   }
 
+  function beginActionRefreshLock(durationMs) {
+    actionRefreshLockSeq += 1;
+    actionRefreshLockUntil = Date.now() + durationMs;
+    return actionRefreshLockSeq;
+  }
+
+  function scheduleActionRefreshUnlock(lockToken, delayMs) {
+    setTimeout(() => {
+      if (lockToken !== actionRefreshLockSeq) return;
+      actionRefreshLockUntil = 0;
+      refreshActiveTab(true);
+    }, delayMs);
+  }
+
   async function commitRating(nextRating) {
-    actionRefreshLockUntil = Date.now() + 600;
+    const lockToken = beginActionRefreshLock(600);
     if (currentState) {
       currentState.userRating = nextRating;
       renderRating(currentState);
@@ -1184,10 +1200,7 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       await sendPlayerAction('setRating', nextRating);
     } finally {
-      setTimeout(() => {
-        actionRefreshLockUntil = 0;
-        refreshActiveTab(true);
-      }, 220);
+      scheduleActionRefreshUnlock(lockToken, 220);
     }
   }
 
@@ -1301,14 +1314,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Handle Controls Click Events
   async function dispatchAndRefresh(action, delayMs = 180, value = null) {
-    actionRefreshLockUntil = Date.now() + 900;
+    const lockToken = beginActionRefreshLock(900);
     try {
       await sendPlayerAction(action, value);
     } finally {
-      setTimeout(() => {
-        actionRefreshLockUntil = 0;
-        refreshActiveTab(true);
-      }, delayMs);
+      scheduleActionRefreshUnlock(lockToken, delayMs);
     }
   }
 
@@ -1724,7 +1734,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const res = await chrome.runtime.sendMessage({ type: 'DOCK_POPOUT_TO_FLYOUT' });
         if (!res?.success) {
           clearPopoutHandoffSnapshot();
-          window.close();
+          if (res?.reopenedFlyout !== false) {
+            window.close();
+          }
         }
       } catch (err) {
         clearPopoutHandoffSnapshot();
@@ -1812,11 +1824,12 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const data = await chrome.storage.sync.get({
         customServers: [],
+        customOrigins: [],
         builtinServerEnabled: true,
         defaultLaunchServerId: 'builtin'
       });
       const builtinEnabled = data.builtinServerEnabled !== false;
-      const customList = Array.isArray(data.customServers) ? data.customServers : [];
+      const customList = backfillLegacyServers(data.customServers, data.customOrigins);
       const enabledServers = customList.filter((srv) => srv?.pattern && srv.enabled !== false);
       const permMap = await getPatternPermissionMap(enabledServers);
       const authorized = [];
@@ -1879,13 +1892,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const POPOUT_SPLIT_MIN_WIDTH = 820;
   const POPOUT_SPLIT_MIN_HEIGHT = 480;
-  const isPopoutSplitMode = () =>
+  const POPOUT_SPLIT_QUEUE_STORAGE_KEY = 'popoutSplitQueueOpen';
+  let popoutSplitQueueOpen = true;
+  let popoutSplitQueueTouched = false;
+  let prevPopoutSplitEligible = false;
+  let popoutSplitReady = Promise.resolve();
+
+  const isPopoutSplitEligible = () =>
     isPopoutWindow &&
     window.innerWidth >= POPOUT_SPLIT_MIN_WIDTH &&
     window.innerHeight >= POPOUT_SPLIT_MIN_HEIGHT;
 
+  const isPopoutSplitMode = () => isPopoutSplitEligible() && popoutSplitQueueOpen;
+
   const isQueuePanelVisible = () =>
-    Boolean(activeTab) && (isPopoutSplitMode() || activeViewTab === 'queue');
+    Boolean(activeTab) && (isPopoutSplitMode() || (!isPopoutSplitEligible() && activeViewTab === 'queue'));
 
   function syncVisibleQueue() {
     if (!isQueuePanelVisible()) return;
@@ -1897,21 +1918,36 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function persistPopoutSplitQueueOpen(nextOpen) {
+    if (!chrome.storage?.local) return;
+    chrome.storage.local.set({ [POPOUT_SPLIT_QUEUE_STORAGE_KEY]: Boolean(nextOpen) }).catch(() => {});
+  }
+
   /**
    * Synchronize dual-pane player + queue visibility for wide desktop popout sizes
    */
   function syncPopoutSplitView() {
-    const split = isPopoutSplitMode();
+    const splitEligible = isPopoutSplitEligible();
+    if (splitEligible && !prevPopoutSplitEligible && activeViewTab === 'queue') {
+      popoutSplitQueueOpen = true;
+      activeViewTab = 'player';
+      persistPopoutSplitQueueOpen(true);
+    }
+    prevPopoutSplitEligible = splitEligible;
+
+    const split = splitEligible && popoutSplitQueueOpen;
     document.body.classList.toggle('popout-split-view', split);
-    if (split) {
+    if (splitEligible) {
       tabPlayerPanel.classList.remove('hidden');
-      tabQueuePanel.classList.remove('hidden');
+      tabQueuePanel.classList.toggle('hidden', !split);
       if (btnQueue) {
-        btnQueue.classList.remove('active');
-        btnQueue.setAttribute('aria-pressed', 'false');
-        btnQueue.title = 'Play Queue';
+        btnQueue.classList.toggle('active', split);
+        btnQueue.setAttribute('aria-pressed', String(split));
+        btnQueue.title = split ? 'Hide Play Queue' : 'Play Queue';
       }
-      syncVisibleQueue();
+      if (split) {
+        syncVisibleQueue();
+      }
     } else {
       const isQueue = activeViewTab === 'queue';
       tabPlayerPanel.classList.toggle('hidden', isQueue);
@@ -1928,6 +1964,19 @@ document.addEventListener('DOMContentLoaded', () => {
    * Switch between Player and Queue views
    */
   function switchViewTab(tabName) {
+    if (isPopoutSplitEligible()) {
+      const nextOpen = tabName === 'queue';
+      popoutSplitQueueTouched = true;
+      popoutSplitQueueOpen = nextOpen;
+      activeViewTab = 'player';
+      syncPopoutSplitView();
+      persistPopoutSplitQueueOpen(nextOpen);
+      if (!nextOpen) {
+        refreshAllMetaBounces();
+      }
+      return;
+    }
+
     activeViewTab = tabName === 'queue' ? 'queue' : 'player';
     const isQueue = activeViewTab === 'queue';
 
@@ -1940,7 +1989,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     syncPopoutSplitView();
 
-    if (isQueue && activeTab && !isPopoutSplitMode()) {
+    if (isQueue && activeTab) {
       if (pendingQueueRender) {
         pendingQueueRender = false;
         renderQueue(currentQueue);
@@ -1953,7 +2002,19 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (isPopoutWindow) {
-    syncPopoutSplitView();
+    popoutSplitReady = (async () => {
+      try {
+        if (chrome.storage?.local) {
+          const stored = await chrome.storage.local.get({ [POPOUT_SPLIT_QUEUE_STORAGE_KEY]: true });
+          if (!popoutSplitQueueTouched) {
+            popoutSplitQueueOpen = stored[POPOUT_SPLIT_QUEUE_STORAGE_KEY] !== false;
+          }
+        }
+      } catch {
+        // Ignore storage errors and keep default split queue state
+      }
+      syncPopoutSplitView();
+    })();
     window.addEventListener('resize', syncPopoutSplitView);
   }
 
@@ -2104,7 +2165,12 @@ document.addEventListener('DOMContentLoaded', () => {
     queueEmpty.classList.add('hidden');
     queueList.classList.remove('hidden');
 
-    const itemsKey = queue.items.map((i) => i.playQueueItemID).join(',');
+    const itemsKey = queue.items
+      .map(
+        (i) =>
+          `${i.playQueueItemID}|${i.title || ''}|${i.artist || ''}|${i.album || ''}|${i.duration || 0}|${i.artworkUrl || ''}`
+      )
+      .join('\n');
     const renderKey = `${queue.playQueueID}:${queue.selectedItemID}:${highlightUnknownTracks ? 1 : 0}:${itemsKey}`;
     if (renderKey === lastRenderedQueueKey) {
       if (queueFilterQuery) applyQueueFilter();
@@ -2223,7 +2289,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     queueSwitchInFlight = true;
     rowBtn.disabled = true;
-    actionRefreshLockUntil = Date.now() + 6500;
+    const lockToken = beginActionRefreshLock(6500);
     let res = null;
     try {
       res = await sendPlayerAction('playQueueItem', {
@@ -2246,12 +2312,11 @@ document.addEventListener('DOMContentLoaded', () => {
         currentQueue.selectedItemID = item.playQueueItemID;
         renderQueue(currentQueue);
       }
-      setTimeout(() => {
-        actionRefreshLockUntil = 0;
-        refreshActiveTab(true);
-      }, 350);
+      scheduleActionRefreshUnlock(lockToken, 350);
     } else {
-      actionRefreshLockUntil = 0;
+      if (lockToken === actionRefreshLockSeq) {
+        actionRefreshLockUntil = 0;
+      }
       console.warn('[Playkeys Popup] Failed to switch queue item:', res?.error || item.title);
       loadQueue(true);
     }
@@ -2300,7 +2365,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnQueue) {
     btnQueue.addEventListener('click', () => {
-      switchViewTab(activeViewTab === 'queue' ? 'player' : 'queue');
+      if (isPopoutSplitEligible()) {
+        switchViewTab(isPopoutSplitMode() ? 'player' : 'queue');
+      } else {
+        switchViewTab(activeViewTab === 'queue' ? 'player' : 'queue');
+      }
     });
   }
 
@@ -2413,11 +2482,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const matchedEntry = Object.entries(popupShortcuts).find(([, binding]) => binding && binding === combo);
     if (matchedEntry) {
       const [actionId] = matchedEntry;
-      // Allow Space/Enter to activate focused buttons, tabs, sliders, or links naturally
+      // Allow Space/Enter to activate focused buttons, tabs, or links (keep Space for Play/Pause on range sliders)
       if (
-        (e.code === 'Space' || e.code === 'Enter') &&
-        target &&
-        target.closest('button, a, [role="button"], [role="tab"], [role="menuitemradio"], [role="slider"], input[type="range"]')
+        (e.code === 'Space' &&
+          target &&
+          target.closest('button, a, [role="button"], [role="tab"], [role="menuitemradio"]')) ||
+        (e.code === 'Enter' &&
+          target &&
+          target.closest(
+            'button, a, [role="button"], [role="tab"], [role="menuitemradio"], [role="slider"], input[type="range"]'
+          ))
       ) {
         return;
       }
@@ -2485,6 +2559,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!isPopoutWindow && (!sender?.id || sender.id === chrome.runtime.id)) {
         window.close();
       }
+      return;
+    }
+
+    if (message.type === 'PLEX_TABS_CHANGED') {
+      refreshActiveTab(true);
       return;
     }
 
@@ -2618,29 +2697,36 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Initialization
   initStarSlots();
-  try {
-    const rawHandoff = localStorage.getItem(POPOUT_HANDOFF_KEY);
-    if (rawHandoff) {
-      localStorage.removeItem(POPOUT_HANDOFF_KEY);
-      const snap = JSON.parse(rawHandoff);
-      if (snap && typeof snap === 'object' && Date.now() - (snap.timestamp || 0) <= POPOUT_HANDOFF_TTL_MS) {
-        if (snap.ratingMode) {
-          ratingMode = normalizeRatingMode(snap.ratingMode);
+  const applyPopoutHandoff = () => {
+    try {
+      const rawHandoff = localStorage.getItem(POPOUT_HANDOFF_KEY);
+      if (rawHandoff) {
+        localStorage.removeItem(POPOUT_HANDOFF_KEY);
+        const snap = JSON.parse(rawHandoff);
+        if (snap && typeof snap === 'object' && Date.now() - (snap.timestamp || 0) <= POPOUT_HANDOFF_TTL_MS) {
+          if (snap.ratingMode) {
+            ratingMode = normalizeRatingMode(snap.ratingMode);
+          }
+          if (snap.progressBarStyle) {
+            applyProgressBarStyle(snap.progressBarStyle);
+          }
+          renderState(
+            snap.tab || null,
+            snap.state || null,
+            snap.detectedTab || null,
+            Array.isArray(snap.plexTabs) ? snap.plexTabs : null,
+            snap.pinnedTabId
+          );
         }
-        if (snap.progressBarStyle) {
-          applyProgressBarStyle(snap.progressBarStyle);
-        }
-        renderState(
-          snap.tab || null,
-          snap.state || null,
-          snap.detectedTab || null,
-          Array.isArray(snap.plexTabs) ? snap.plexTabs : null,
-          snap.pinnedTabId
-        );
       }
+    } catch {
+      // Ignore handoff parse errors
     }
-  } catch {
-    // Ignore handoff parse errors
+  };
+  if (isPopoutWindow) {
+    popoutSplitReady.then(applyPopoutHandoff);
+  } else {
+    applyPopoutHandoff();
   }
   chrome.storage.sync
     .get(EXPORT_PREF_DEFAULTS)

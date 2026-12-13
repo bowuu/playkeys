@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Playkeys for Plex Web",
   "short_name": "Playkeys",
-  "version": "1.7.1",
-  "minimum_chrome_version": "111",
+  "version": "1.7.2",
+  "minimum_chrome_version": "118",
   "description": "Global keyboard shortcuts, dynamic playback status icon, and popup flyout controls for Plex Web and custom Plex servers.",
   "icons": {
     "16": "icons/icon16.png",
