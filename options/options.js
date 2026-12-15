@@ -647,6 +647,11 @@ document.addEventListener('DOMContentLoaded', () => {
   loadPreferences();
   loadShortcuts();
 
+  window.addEventListener('focus', loadShortcuts);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) loadShortcuts();
+  });
+
   /**
    * Load and bind Popup & Rating Preferences
    */
@@ -997,7 +1002,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.addEventListener('click', (e) => {
       if (customColorPopover.classList.contains('hidden')) return;
-      if (!e.target.closest('.custom-accent-wrap')) {
+      if (!(e.target instanceof Element) || !e.target.closest('.custom-accent-wrap')) {
         setCustomPopoverOpen(false);
       }
     });
@@ -1181,7 +1186,7 @@ document.addEventListener('DOMContentLoaded', () => {
         document.body.appendChild(link);
         link.click();
         link.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
         showPrefsToast('Settings exported.');
       } catch (err) {
         console.warn('[Playkeys Options] Export error:', err);
@@ -1402,12 +1407,15 @@ document.addEventListener('DOMContentLoaded', () => {
     savePopupShortcuts(updated, msg);
   });
 
-  document.addEventListener('click', () => {
+  const cancelShortcutListening = () => {
     if (listeningShortcutActionId) {
       listeningShortcutActionId = null;
       renderPopupShortcutsTable();
     }
-  });
+  };
+
+  document.addEventListener('click', cancelShortcutListening);
+  window.addEventListener('blur', cancelShortcutListening);
 
   if (btnResetPopupShortcuts) {
     btnResetPopupShortcuts.addEventListener('click', () => {

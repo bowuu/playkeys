@@ -1,6 +1,7 @@
 /* Playkeys Popup Stylesheet - Modern Dark Theme */
 
 :root {
+  color-scheme: dark;
   --bg-primary: #121316;
   --bg-secondary: #1a1b20;
   --bg-tertiary: #262830;
@@ -68,6 +69,7 @@
 }
 
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg-primary: #f4f5f7;
   --bg-secondary: #ffffff;
   --bg-tertiary: #e6e8ee;
@@ -575,6 +577,25 @@ body.popout-window .empty-state {
     width: 16px;
     height: 16px;
   }
+
+  body.popout-window .volume-popover {
+    width: 38px;
+    padding: 6px 5px;
+    gap: 4px;
+  }
+
+  body.popout-window .volume-toggle {
+    padding: 3px;
+  }
+
+  body.popout-window .volume-slider-wrapper,
+  body.popout-window .volume-slider {
+    height: 42px;
+  }
+
+  body.popout-window .volume-percent {
+    font-size: 10px;
+  }
 }
 
 @media (max-width: 299px) {
@@ -796,7 +817,7 @@ body.popout-window .empty-state {
   }
 }
 
-@media (min-height: 780px) {
+@media (min-height: 580px) {
   body.popout-window .media-info-block {
     justify-content: center;
   }
@@ -1730,6 +1751,7 @@ body.popout-window .empty-state {
   cursor: pointer;
   padding: 2px 0;
   outline: none;
+  touch-action: none;
 }
 
 .star-slot {

@@ -5,7 +5,8 @@ import {
   normalizeServerInput,
   matchesOriginPattern,
   matchesConfiguredServer,
-  backfillLegacyServers
+  backfillLegacyServers,
+  saveCustomServer
 } from '../shared/servers.js';
 import {
   normalizeHex,
@@ -76,6 +77,32 @@ describe('shared/servers.js', () => {
     assert.equal(merged.length, 2);
     assert.equal(merged[1].pattern, 'http://localhost/*');
     assert.equal(merged[1].id, 'legacy_http://localhost/*');
+  });
+
+  it('deduplicates same-origin custom servers in saveCustomServer while keeping distinct ports separate', async () => {
+    const prevChrome = globalThis.chrome;
+    const syncState = { customServers: [], customOrigins: [] };
+    globalThis.chrome = {
+      storage: {
+        sync: {
+          get: async (defaults) => ({ ...defaults, ...syncState }),
+          set: async (patch) => Object.assign(syncState, patch)
+        }
+      }
+    };
+    try {
+      await saveCustomServer(normalizeServerInput('http://192.168.1.50:32400'));
+      const second = await saveCustomServer(normalizeServerInput('http://192.168.1.50:32400/web'));
+      assert.equal(second.updated, true);
+      assert.equal(syncState.customServers.length, 1);
+      assert.equal(syncState.customServers[0].displayUrl, 'http://192.168.1.50:32400/web');
+
+      const otherPort = await saveCustomServer(normalizeServerInput('http://192.168.1.50:8096/web'));
+      assert.equal(otherPort.added, true);
+      assert.equal(syncState.customServers.length, 2);
+    } finally {
+      globalThis.chrome = prevChrome;
+    }
   });
 });
 
@@ -304,6 +331,22 @@ describe('shared/prefs.js', () => {
     assert.equal(v1Import.nextSync.defaultLaunchServerId, 'builtin');
     assert.deepEqual(v1Import.candidateOrigins, ['http://192.168.1.50/*']);
 
+    const dedupImport = parseAndMigrateImport(JSON.stringify({
+      schemaVersion: 2,
+      settings: {
+        customServers: [
+          { id: 's1', displayUrl: 'http://192.168.1.50:32400' },
+          { id: 's2', displayUrl: 'http://192.168.1.50:32400/web' },
+          { id: 's3', displayUrl: 'http://192.168.1.50:8096/web' }
+        ]
+      }
+    }));
+    assert.equal(dedupImport.nextSync.customServers.length, 2);
+    assert.deepEqual(
+      dedupImport.nextSync.customServers.map((s) => s.displayUrl),
+      ['http://192.168.1.50:32400', 'http://192.168.1.50:8096/web']
+    );
+
     assert.throws(
       () => parseAndMigrateImport(JSON.stringify({ unrelated: true })),
       /No recognized Playkeys settings/
@@ -317,6 +360,8 @@ describe('background/background.js sender gating & toggle_popup', () => {
     const messageListeners = [];
     const commandListeners = [];
     const tabActivatedListeners = [];
+    const tabUpdatedListeners = [];
+    const permissionAddedListeners = [];
     const extId = 'playkeys-test-id';
 
     let mockContexts = [];
@@ -324,6 +369,8 @@ describe('background/background.js sender gating & toggle_popup', () => {
     let mockPopupWindows = [];
     let mockLastFocused = null;
     let mockTabsById = new Map();
+    const syncStore = {};
+    const sessionStore = {};
     const sentMessages = [];
     const windowUpdates = [];
     const windowCreates = [];
@@ -348,24 +395,39 @@ describe('background/background.js sender gating & toggle_popup', () => {
       },
       storage: {
         onChanged: { addListener: () => {} },
-        sync: { get: async (d) => ({ ...(typeof d === 'object' && d ? d : {}) }), set: async () => {} },
+        sync: {
+          get: async (d) => ({ ...(typeof d === 'object' && d ? d : {}), ...syncStore }),
+          set: async (patch) => {
+            Object.assign(syncStore, patch || {});
+          }
+        },
         local: {
           get: async () => ({}),
           set: async (data) => {
             localStorageWrites.push(data);
           }
         },
-        session: { get: async (d) => ({ ...(typeof d === 'object' && d ? d : {}) }), set: async () => {} }
+        session: {
+          get: async (d) => ({ ...(typeof d === 'object' && d ? d : {}), ...sessionStore }),
+          set: async (patch) => {
+            Object.assign(sessionStore, patch || {});
+          },
+          remove: async (keys) => {
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              delete sessionStore[k];
+            }
+          }
+        }
       },
       permissions: {
-        onAdded: { addListener: () => {} },
+        onAdded: { addListener: (fn) => permissionAddedListeners.push(fn) },
         onRemoved: { addListener: () => {} },
         contains: async () => false
       },
       commands: { onCommand: { addListener: (fn) => commandListeners.push(fn) } },
       tabs: {
         onRemoved: { addListener: () => {} },
-        onUpdated: { addListener: () => {} },
+        onUpdated: { addListener: (fn) => tabUpdatedListeners.push(fn) },
         onActivated: { addListener: (fn) => tabActivatedListeners.push(fn) },
         get: async (id) => mockTabsById.get(id) || null,
         query: async () => Array.from(mockTabsById.values()),
@@ -418,6 +480,8 @@ describe('background/background.js sender gating & toggle_popup', () => {
       const onMessage = messageListeners[0];
       const onCommand = commandListeners[0];
       const onTabActivated = tabActivatedListeners[0];
+      const onTabUpdated = tabUpdatedListeners[0];
+      const onPermissionsAdded = permissionAddedListeners[0];
 
       const sendToListener = (msg, sender) =>
         new Promise((resolve) => {
@@ -534,6 +598,8 @@ describe('background/background.js sender gating & toggle_popup', () => {
       await onCommand('toggle_popout');
       assert.equal(windowCreates.length, 1);
       assert.equal(windowCreates[0].type, 'popup');
+      assert.equal(windowCreates[0].width, 386);
+      assert.equal(windowCreates[0].height, 588);
       assert.equal(windowCreates[0].url, `chrome-extension://${extId}/popup/popup.html?popout=1`);
 
       // toggle_popout: restores minimized popout window instead of closing it
@@ -641,6 +707,27 @@ describe('background/background.js sender gating & toggle_popup', () => {
       await new Promise((r) => setTimeout(r, 10));
       const focusedRes = await sendToListener({ type: 'GET_ACTIVE_PLEX_TAB' }, flyoutSender);
       assert.equal(focusedRes.response.tab.id, 203);
+
+      // tabs.onUpdated discarded=true clears pinned tab state and notifies UI views
+      await sendToListener({ type: 'SET_PINNED_PLEX_TAB', tabId: 203 }, flyoutSender);
+      sentMessages.length = 0;
+      await onTabUpdated(203, { discarded: true }, mockTabsById.get(203));
+      assert.equal(sessionStore.pinnedPlexTabId, null);
+      assert.ok(sentMessages.some((m) => m.type === 'PLEX_TABS_CHANGED'));
+
+      // permissions.onAdded completes pendingQuickConnectServer even if flyout closed during prompt
+      sessionStore.pendingQuickConnectServer = {
+        pattern: 'http://192.168.1.77/*',
+        displayName: '192.168.1.77:32400',
+        displayUrl: 'http://192.168.1.77:32400/web',
+        timestamp: Date.now()
+      };
+      sentMessages.length = 0;
+      await onPermissionsAdded({ origins: ['http://192.168.1.77/*'] });
+      assert.equal(sessionStore.pendingQuickConnectServer, undefined);
+      assert.equal(syncStore.customServers?.length, 1);
+      assert.equal(syncStore.customServers[0].pattern, 'http://192.168.1.77/*');
+      assert.ok(sentMessages.some((m) => m.type === 'PLEX_TABS_CHANGED'));
     } finally {
       globalThis.chrome = prevChrome;
     }
@@ -750,8 +837,8 @@ describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
       document: doc,
       Element: { prototype: { setPointerCapture: () => {}, releasePointerCapture: () => {}, hasPointerCapture: () => false } },
       Event: class { constructor(type) { this.type = type; } },
-      PointerEvent: class { constructor(type) { this.type = type; } },
-      MouseEvent: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
+      MouseEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
       XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
       URL,
       setInterval: () => 1,
@@ -923,8 +1010,8 @@ describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
       document: doc,
       Element: { prototype: { setPointerCapture: () => {}, releasePointerCapture: () => {}, hasPointerCapture: () => false } },
       Event: class { constructor(type) { this.type = type; } },
-      PointerEvent: class { constructor(type) { this.type = type; } },
-      MouseEvent: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
+      MouseEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
       XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
       URL,
       setInterval: () => 1,
@@ -1043,8 +1130,8 @@ describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
       document: doc,
       Element: { prototype: { setPointerCapture: () => {}, releasePointerCapture: () => {}, hasPointerCapture: () => false } },
       Event: class { constructor(type) { this.type = type; } },
-      PointerEvent: class { constructor(type) { this.type = type; } },
-      MouseEvent: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
+      MouseEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
       XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
       URL,
       setInterval: () => 1,
@@ -1112,11 +1199,13 @@ describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
       dispatch: () => {}
     };
 
+    const dispatchedSliderEvents = [];
     const sliderThumb = { getAttribute: () => '0' };
     const sliderRoot = {
-      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20 }),
+      getBoundingClientRect: () => ({ left: 10, top: 0, width: 100, height: 20 }),
       contains: (node) => node === sliderThumb,
-      dispatchEvent: () => {
+      dispatchEvent: (ev) => {
+        dispatchedSliderEvents.push(ev);
         sliderRoot.setPointerCapture(1);
         unrelatedEl.setPointerCapture(2);
         return true;
@@ -1176,8 +1265,8 @@ describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
       document: doc,
       Element: FakeElement,
       Event: class { constructor(type) { this.type = type; } },
-      PointerEvent: class { constructor(type) { this.type = type; } },
-      MouseEvent: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
+      MouseEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
       XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
       URL,
       setInterval: () => 1,
@@ -1227,6 +1316,133 @@ describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
     });
     assert.equal(nativeCaptureCalls.some((c) => c.el === unrelatedEl && c.id === 2), true);
     assert.equal(nativeCaptureCalls.some((c) => c.el === sliderRoot), false);
+
+    // 4. setRating(0) targets left of sliderRoot rect.left to clear stars cleanly
+    dispatchedSliderEvents.length = 0;
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'setRating', value: 0, requestId: 'req-unrate' }
+    });
+    const moveEv = dispatchedSliderEvents.find((ev) => ev.type === 'pointermove');
+    assert.ok(moveEv && moveEv.clientX < 10, `Expected clientX < 10 for unrating, got ${moveEv?.clientX}`);
+  });
+
+  it('extracts Redux audio quality before /playQueues fetch and prefers fresher mediaSession title over stale queue selection', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const postedMessages = [];
+    const messageListeners = [];
+
+    const store = {
+      getState: () => ({
+        ui: {
+          audioVideoPlayer: {
+            serverEntityID: 'server--1',
+            playQueue: {
+              playQueueID: 55,
+              playQueueSelectedItemID: 1001,
+              playQueueItems: ['pqi--1001', 'pqi--1002']
+            }
+          }
+        },
+        entities: {
+          servers: { 'server--1': { uri: 'https://plex.example.test', accessToken: 'tok' } },
+          playQueueItems: {
+            'pqi--1001': { playQueueItemID: 1001, metadataItem: 'm--1' },
+            'pqi--1002': { playQueueItemID: 1002, metadataItem: 'm--2' }
+          },
+          metadataItems: {
+            'm--1': { ratingKey: '1', title: 'Old Track', originalTitle: 'Old Artist', parentTitle: 'Old Album', duration: 180000, type: 'track', media: ['med--1'] },
+            'm--2': { ratingKey: '2', title: 'Fresh Track', originalTitle: 'Fresh Artist', parentTitle: 'Fresh Album', duration: 200000, type: 'track', media: ['med--2'] }
+          },
+          media: {
+            'med--1': { bitrate: 320, audioCodec: 'mp3', parts: ['part--1'] },
+            'med--2': { bitrate: 2900, audioCodec: 'flac', parts: ['part--2'] }
+          },
+          mediaParts: {
+            'part--1': { streams: ['st--1'] },
+            'part--2': { streams: ['st--2'] }
+          },
+          mediaStreams: {
+            'st--1': { streamType: 2, selected: true, codec: 'mp3', bitrate: 320 },
+            'st--2': { streamType: 2, selected: true, codec: 'flac', bitrate: 2900, bitDepth: 24, samplingRate: 96000 }
+          }
+        }
+      }),
+      dispatch: () => {}
+    };
+
+    const plexRoot = { __reactContainer$1: { memoizedProps: { store }, child: null, sibling: null, return: null }, firstElementChild: null };
+    const win = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: {
+        mediaSession: {
+          metadata: { title: 'Brand New Unsynced Track', artist: 'New Artist', album: 'New Album', artwork: [] },
+          setActionHandler: () => {}
+        }
+      },
+      addEventListener: (type, fn) => {
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedMessages.push(data)
+    };
+    const doc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      querySelector: (sel) => (sel === '#plex' ? plexRoot : null)
+    };
+    const context = {
+      window: win,
+      document: doc,
+      Element: { prototype: { setPointerCapture: () => {}, releasePointerCapture: () => {}, hasPointerCapture: () => false } },
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
+      MouseEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
+      XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
+      URL,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(bridgeCode, context);
+    const onMsg = messageListeners[0];
+
+    // 1. Stale Redux/queue selectedItemID (1001 = Old Track) must not overwrite fresher mediaSession title
+    const staleMetaMsg = postedMessages.findLast((m) => m.type === 'METADATA_UPDATE');
+    assert.equal(staleMetaMsg.data.title, 'Brand New Unsynced Track');
+    assert.equal(staleMetaMsg.data.audioCodec, '');
+
+    // 2. When mediaSession switches to Fresh Track matching item 1002 in Redux (via title hint or syncBridge),
+    // full lossless specs are extracted from Redux entities even with zero /playQueues network calls
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'syncBridge', requestId: 'req-seed' }
+    });
+    win.navigator.mediaSession.metadata.title = 'Fresh Track';
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'syncBridge', requestId: 'req-fresh' }
+    });
+    const freshMetaMsg = postedMessages.findLast((m) => m.type === 'METADATA_UPDATE');
+    assert.equal(freshMetaMsg.data.title, 'Fresh Track');
+    assert.equal(freshMetaMsg.data.audioCodec, 'FLAC');
+    assert.equal(freshMetaMsg.data.bitDepth, 24);
+    assert.equal(freshMetaMsg.data.samplingRate, 96000);
+    assert.equal(freshMetaMsg.data.bitrate, 2900);
+    const qMsg = postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE');
+    assert.equal(qMsg.data.items.length, 2);
   });
 });
 
@@ -1300,8 +1516,8 @@ describe('content/content.js authorization, fallbacks & seek accumulation', () =
         }
       },
       Event: class { constructor(type) { this.type = type; } },
-      PointerEvent: class { constructor(type) { this.type = type; } },
-      MouseEvent: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
+      MouseEvent: class { constructor(type, init = {}) { this.type = type; this.clientX = init.clientX; } },
       setInterval: () => 1,
       clearInterval: () => {},
       setTimeout,
@@ -1379,6 +1595,14 @@ describe('content/content.js authorization, fallbacks & seek accumulation', () =
     assert.equal(seek1.currentTime, 35);
     const seek2 = await callAction('seekBy', 15);
     assert.equal(seek2.currentTime, 50);
+
+    // Rapid volumeUp calls accumulate using pendingVolumeTarget before media.volume settles
+    const vol1 = await callAction('volumeUp', 0.05);
+    assert.equal(vol1.volume, 0.85);
+    const vol2 = await callAction('volumeUp', 0.05);
+    assert.equal(vol2.volume, 0.9);
+    const vol3 = await callAction('volumeDown', 0.1);
+    assert.equal(vol3.volume, 0.8);
 
     // Stop marks isStopped: true in getState
     await callAction('stop');

@@ -21,9 +21,13 @@
   let mutationDebounceTimer = null;
   let domObserver = null;
   let manuallyStopped = false;
+  let isTornDown = false;
+  let scheduledBroadcastTimer = null;
   let pendingSeekTarget = null;
   let pendingSeekExpiresAt = 0;
   let pendingSeekTrackKey = '';
+  let pendingVolumeTarget = null;
+  let pendingVolumeExpiresAt = 0;
   const pendingBridgeCleanups = new Set();
 
   const MEDIA_EVENTS = ['play', 'pause', 'volumechange', 'ended', 'loadedmetadata', 'seeked'];
@@ -37,11 +41,33 @@
     return typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.id);
   }
 
+  function scheduleBroadcast(delayMs = 150) {
+    if (isTornDown) return;
+    if (scheduledBroadcastTimer) {
+      clearTimeout(scheduledBroadcastTimer);
+    }
+    scheduledBroadcastTimer = setTimeout(() => {
+      scheduledBroadcastTimer = null;
+      if (!isTornDown) {
+        broadcastState(true);
+      }
+    }, delayMs);
+  }
+
   /**
    * Tear down timers, observers, and media listeners if extension reloads/unloads
    */
   function teardown() {
+    isTornDown = true;
     window.__PLAYKEYS_CONTENT_INITIALIZED__ = false;
+    pendingSeekTarget = null;
+    pendingSeekExpiresAt = 0;
+    pendingVolumeTarget = null;
+    pendingVolumeExpiresAt = 0;
+    if (scheduledBroadcastTimer) {
+      clearTimeout(scheduledBroadcastTimer);
+      scheduledBroadcastTimer = null;
+    }
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
@@ -419,8 +445,8 @@
       }
     }
 
-    // 4. Album / Season
-    if (!album) {
+    // 4. Album / Season (not applicable to standalone movies)
+    if (!album && bridgeMetadata?.mediaType !== 'movie') {
       const albumSelectors = [
         '[data-testid="itemGrandparentTitle"]',
         '[data-testid="grandparentTitle"]',
@@ -661,6 +687,12 @@
       if (evt?.type === 'seeked') {
         pendingSeekTarget = null;
       }
+      if (evt?.type === 'volumechange' && pendingVolumeTarget !== null) {
+        const currentVol = attachedMediaElement?.volume;
+        if (typeof currentVol === 'number' && Math.abs(currentVol - pendingVolumeTarget) <= 0.015) {
+          pendingVolumeTarget = null;
+        }
+      }
       if (evt?.type === 'play') {
         manuallyStopped = false;
       }
@@ -717,11 +749,11 @@
           ? !mediaAfter || !mediaAfter.paused || Boolean(findButton('pause'))
           : !mediaAfter || mediaAfter.paused;
         if (transitionOk) {
-          setTimeout(() => broadcastState(true), 120);
+          scheduleBroadcast(120);
           return { success: true, method: 'bridge-mediasession' };
         }
       } else {
-        setTimeout(() => broadcastState(true), 150);
+        scheduleBroadcast(150);
         return { success: true, method: 'bridge-mediasession' };
       }
     }
@@ -731,7 +763,7 @@
     const oppositeVisible = Boolean(findButton(shouldPlay ? 'pause' : 'play'));
     const targetBtn = primaryBtn || (!oppositeVisible ? findButton('playPause') : null);
     if (targetBtn && simulateClick(targetBtn)) {
-      setTimeout(() => broadcastState(true), 150);
+      scheduleBroadcast(150);
       return { success: true, method: 'ui-button' };
     }
 
@@ -744,7 +776,7 @@
         } else if (!shouldPlay && !media.paused) {
           media.pause();
         }
-        setTimeout(() => broadcastState(true), 150);
+        scheduleBroadcast(150);
         return { success: true, method: 'html5-media' };
       } catch (err) {
         console.warn('[Playkeys] HTML5 media play/pause error:', err);
@@ -752,6 +784,21 @@
     }
 
     return { success: false, error: 'No player found' };
+  }
+
+  async function stepVolume(direction, step = 0.05) {
+    const base =
+      Date.now() < pendingVolumeExpiresAt && pendingVolumeTarget !== null
+        ? pendingVolumeTarget
+        : getCurrentVolumeLevel();
+    if (base === null) return { success: false };
+
+    const parsed = parseFloat(step);
+    const delta = Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : 0.05;
+    const raw = direction > 0 ? base + delta : base - delta;
+    const nextVol = Math.max(0, Math.min(1, Math.round(raw * 100) / 100));
+    await actions.setVolume(nextVol);
+    return { success: true, volume: nextVol };
   }
 
   /**
@@ -775,13 +822,17 @@
     async next() {
       const handled = await dispatchToBridge('next');
       if (handled) {
-        setTimeout(() => broadcastState(true), 250);
+        manuallyStopped = false;
+        pendingSeekTarget = null;
+        scheduleBroadcast(250);
         return { success: true, method: 'bridge-next' };
       }
 
       const btn = findButton('next');
       if (btn && simulateClick(btn)) {
-        setTimeout(() => broadcastState(true), 250);
+        manuallyStopped = false;
+        pendingSeekTarget = null;
+        scheduleBroadcast(250);
         return { success: true, method: 'ui-button' };
       }
 
@@ -791,19 +842,24 @@
     async previous() {
       const handled = await dispatchToBridge('previous');
       if (handled) {
-        setTimeout(() => broadcastState(true), 250);
+        manuallyStopped = false;
+        pendingSeekTarget = null;
+        scheduleBroadcast(250);
         return { success: true, method: 'bridge-prev' };
       }
 
       const btn = findButton('previous');
       if (btn && simulateClick(btn)) {
-        setTimeout(() => broadcastState(true), 250);
+        manuallyStopped = false;
+        pendingSeekTarget = null;
+        scheduleBroadcast(250);
         return { success: true, method: 'ui-button' };
       }
 
       const media = findActiveMediaElement();
       if (media && media.currentTime > 3) {
         media.currentTime = 0;
+        pendingSeekTarget = null;
         broadcastState(true);
         return { success: true, method: 'rewind' };
       }
@@ -816,13 +872,13 @@
       pendingSeekTarget = null;
       const handled = await dispatchToBridge('stop');
       if (handled) {
-        setTimeout(() => broadcastState(true), 150);
+        scheduleBroadcast(150);
         return { success: true };
       }
 
       const btn = findButton('stop');
       if (btn && simulateClick(btn)) {
-        setTimeout(() => broadcastState(true), 150);
+        scheduleBroadcast(150);
         return { success: true };
       }
 
@@ -837,33 +893,17 @@
     },
 
     async volumeUp(step = 0.05) {
-      const current = getCurrentVolumeLevel();
-      if (current !== null) {
-        const parsed = parseFloat(step);
-        const delta = Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : 0.05;
-        const nextVol = Math.min(1, Math.round((current + delta) * 100) / 100);
-        await actions.setVolume(nextVol);
-        return { success: true, volume: nextVol };
-      }
-      return { success: false };
+      return stepVolume(1, step);
     },
 
     async volumeDown(step = 0.05) {
-      const current = getCurrentVolumeLevel();
-      if (current !== null) {
-        const parsed = parseFloat(step);
-        const delta = Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : 0.05;
-        const nextVol = Math.max(0, Math.round((current - delta) * 100) / 100);
-        await actions.setVolume(nextVol);
-        return { success: true, volume: nextVol };
-      }
-      return { success: false };
+      return stepVolume(-1, step);
     },
 
     toggleMute() {
       const btn = findButton('mute');
       if (btn && simulateClick(btn)) {
-        setTimeout(() => broadcastState(true), 150);
+        scheduleBroadcast(150);
         return { success: true };
       }
 
@@ -878,11 +918,13 @@
 
     async setVolume(value) {
       const target = Math.max(0, Math.min(1, parseFloat(value) || 0));
+      pendingVolumeTarget = target;
+      pendingVolumeExpiresAt = Date.now() + 500;
 
       // 1. Try Plex Web's custom VerticalSlider / VolumeSlider via main-bridge so React state persists
       const handledByBridge = await dispatchToBridge('setVolume', target);
       if (handledByBridge) {
-        setTimeout(() => broadcastState(true), 80);
+        scheduleBroadcast(80);
         return { success: true, volume: target, method: 'bridge-slider' };
       }
 
@@ -920,7 +962,7 @@
 
       const handled = await dispatchToBridge('seek', target);
       if (handled) {
-        setTimeout(() => broadcastState(true), 150);
+        scheduleBroadcast(150);
         return { success: true };
       }
 
@@ -951,7 +993,7 @@
     toggleShuffle() {
       const btn = findButton('shuffle');
       if (btn && simulateClick(btn)) {
-        setTimeout(() => broadcastState(true), 200);
+        scheduleBroadcast(200);
         return { success: true };
       }
       return { success: false };
@@ -960,7 +1002,7 @@
     toggleRepeat() {
       const btn = findButton('repeat');
       if (btn && simulateClick(btn)) {
-        setTimeout(() => broadcastState(true), 200);
+        scheduleBroadcast(200);
         return { success: true };
       }
       return { success: false };
@@ -970,7 +1012,7 @@
       const target = Math.max(0, Math.min(10, Math.round(Number(value) || 0)));
       const handled = await dispatchToBridge('setRating', target);
       if (handled) {
-        setTimeout(() => broadcastState(true), 120);
+        scheduleBroadcast(120);
         return { success: true, userRating: target };
       }
       return { success: false, error: 'Rating widget unavailable' };
@@ -995,7 +1037,9 @@
     async playQueueItem(itemPayload) {
       const res = await dispatchToBridgeWithResult('playQueueItem', itemPayload, 6500);
       if (res.handled) {
-        setTimeout(() => broadcastState(true), 250);
+        manuallyStopped = false;
+        pendingSeekTarget = null;
+        scheduleBroadcast(250);
         return { success: true, queue: res.result || bridgeQueue };
       }
       return { success: false, error: 'Could not select queue item' };

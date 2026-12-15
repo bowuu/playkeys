@@ -6,7 +6,7 @@
  */
 
 (() => {
-  const BRIDGE_VERSION = 14;
+  const BRIDGE_VERSION = 15;
   const postTargetOrigin =
     window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
 
@@ -81,59 +81,159 @@
     return false;
   }
 
-  function getActiveReduxItemMeta() {
-    try {
-      const ctx = getPlexReduxContext();
-      const state = ctx?.store?.getState?.();
-      const pq = state?.ui?.audioVideoPlayer?.playQueue;
-      const pqEntities = state?.entities?.playQueueItems || {};
-      const metaEntities = state?.entities?.metadataItems || {};
-      const selectedId = pq?.playQueueSelectedItemID || queueStore.queue?.selectedItemID;
-      if (!selectedId) return null;
-      for (const rec of Object.values(pqEntities)) {
-        if (rec && Number(rec.playQueueItemID) === Number(selectedId) && rec.metadataItem) {
-          return metaEntities[rec.metadataItem] || null;
-        }
+  function extractReduxMediaParts(state, meta) {
+    const mediaEntities = state?.entities?.media || {};
+    const partEntities = state?.entities?.mediaParts || {};
+    const streamEntities = state?.entities?.mediaStreams || {};
+    const mediaRef = Array.isArray(meta?.media) ? mediaEntities[meta.media[0]] : null;
+    const mediaRaw = Array.isArray(meta?.Media) ? meta.Media[0] : null;
+    const partRef = Array.isArray(mediaRef?.parts) ? partEntities[mediaRef.parts[0]] : null;
+    const partRaw = Array.isArray(mediaRaw?.Part) ? mediaRaw.Part[0] : null;
+    const refStreams = Array.isArray(partRef?.streams)
+      ? partRef.streams.map((id) => streamEntities[id]).filter(Boolean)
+      : [];
+    const streams = refStreams.length > 0
+      ? refStreams
+      : Array.isArray(partRaw?.Stream)
+        ? partRaw.Stream
+        : [];
+    return {
+      media: mediaRef || mediaRaw,
+      part: partRef || partRaw,
+      streams
+    };
+  }
+
+  function findReduxQueueRecord(state, targetId) {
+    const pqEntities = state?.entities?.playQueueItems || {};
+    if (!targetId) return null;
+    const directRec = pqEntities[`pqi--${targetId}`];
+    if (directRec && Number(directRec.playQueueItemID) === Number(targetId)) {
+      return directRec;
+    }
+    for (const rec of Object.values(pqEntities)) {
+      if (rec && Number(rec.playQueueItemID) === Number(targetId)) {
+        return rec;
       }
+    }
+    return null;
+  }
+
+  function getActiveReduxSnapshot() {
+    try {
+      const store = getPlexReduxStore();
+      const state = store?.getState?.();
+      if (!state) return null;
+      const avp = state?.ui?.audioVideoPlayer;
+      const pq = avp?.playQueue;
+      const server = avp?.serverEntityID ? state?.entities?.servers?.[avp.serverEntityID] : null;
+      const serverOrigin = server?.uri || queueStore.serverOrigin || '';
+      const token = server?.accessToken || queueStore.token || '';
+      if (serverOrigin) queueStore.serverOrigin = serverOrigin;
+      if (token) queueStore.token = token;
+
+      const hasPendingSelection =
+        Boolean(pendingQueueSelection && Date.now() < pendingQueueSelection.expiresAt);
+      const selectedId = hasPendingSelection
+        ? pendingQueueSelection.itemId
+        : pq?.playQueueSelectedItemID || queueStore.queue?.selectedItemID || null;
+      const pqRec = findReduxQueueRecord(state, selectedId);
+      const metaEntities = state?.entities?.metadataItems || {};
+      const meta = pqRec?.metadataItem ? metaEntities[pqRec.metadataItem] || null : null;
+      return {
+        state,
+        selectedId: selectedId ? Number(selectedId) : null,
+        reduxSelectedId: pq?.playQueueSelectedItemID ? Number(pq.playQueueSelectedItemID) : null,
+        meta,
+        serverOrigin,
+        token
+      };
     } catch {
       // Ignore Redux lookup errors
     }
     return null;
   }
 
+  function getActiveReduxItemMeta() {
+    return getActiveReduxSnapshot()?.meta || null;
+  }
+
+  function titlesRoughlyMatch(a, b) {
+    const cleanA = (a || '').trim().toLowerCase();
+    const cleanB = (b || '').trim().toLowerCase();
+    if (!cleanA || !cleanB || cleanA === 'unknown track' || cleanB === 'unknown track') return true;
+    return cleanA === cleanB || cleanA.includes(cleanB) || cleanB.includes(cleanA);
+  }
+
   /**
    * Resolve audio/video metadata & quality for the currently playing item
    */
   function getCurrentMediaQuality(titleHint = '') {
+    const reduxSnap = getActiveReduxSnapshot();
+    const hasPendingSelection =
+      Boolean(pendingQueueSelection && Date.now() < pendingQueueSelection.expiresAt);
+    const effectiveSelectedId = hasPendingSelection
+      ? pendingQueueSelection.itemId
+      : reduxSnap?.reduxSelectedId || queueStore.queue?.selectedItemID;
+
     let match = null;
     try {
       const items = queueStore.queue?.items;
       if (Array.isArray(items) && items.length > 0) {
-        const selectedId = queueStore.queue?.selectedItemID;
-        match = selectedId
-          ? items.find((it) => Number(it.playQueueItemID) === Number(selectedId))
+        match = effectiveSelectedId
+          ? items.find((it) => Number(it.playQueueItemID) === Number(effectiveSelectedId))
           : null;
-        if (!match && titleHint) {
+        if (titleHint && match && !titlesRoughlyMatch(match.title, titleHint)) {
           const lower = titleHint.trim().toLowerCase();
-          match = items.find((it) => (it.title || '').trim().toLowerCase() === lower);
+          const titleMatch = items.find((it) => (it.title || '').trim().toLowerCase() === lower);
+          match = titleMatch || null;
+        } else if (!match && titleHint) {
+          const lower = titleHint.trim().toLowerCase();
+          match = items.find((it) => (it.title || '').trim().toLowerCase() === lower) || null;
         }
       }
     } catch {
       // Ignore lookup errors
     }
 
-    const reduxMeta = getActiveReduxItemMeta();
-    const mediaType = match?.mediaType || reduxMeta?.type || '';
-    const episodeIndex = Number(match?.episodeIndex || reduxMeta?.index) || 0;
-    const rawTitle = match?.title || reduxMeta?.title || '';
-    const rawAlbum = match?.album || reduxMeta?.parentTitle || '';
+    let reduxMeta = reduxSnap?.meta || null;
+    if (titleHint && reduxMeta && !titlesRoughlyMatch(reduxMeta.title, titleHint)) {
+      reduxMeta = null;
+    }
+
+    let reduxNormalized = null;
+    if (reduxMeta && reduxSnap?.state) {
+      const { media, part, streams } = extractReduxMediaParts(reduxSnap.state, reduxMeta);
+      reduxNormalized = normalizeQueueItem({
+        meta: reduxMeta,
+        playQueueItemID: reduxSnap.selectedId,
+        media,
+        part,
+        streams,
+        serverOrigin: reduxSnap.serverOrigin,
+        token: reduxSnap.token,
+        prevItem: match
+      });
+    }
+
+    const source = match || reduxNormalized;
+    const mediaType = match?.mediaType || reduxNormalized?.mediaType || reduxMeta?.type || '';
+    const episodeIndex = Number(match?.episodeIndex || reduxNormalized?.episodeIndex || reduxMeta?.index) || 0;
+    const matchTitle = match?.title && match.title !== 'Unknown Track' ? match.title : '';
+    const reduxTitle =
+      reduxNormalized?.title && reduxNormalized.title !== 'Unknown Track'
+        ? reduxNormalized.title
+        : reduxMeta?.title || '';
+    const rawTitle = matchTitle || reduxTitle || match?.title || '';
+    const rawAlbum = match?.album || reduxNormalized?.album || reduxMeta?.parentTitle || '';
     const rawSeriesOrArtist =
       mediaType === 'track'
-        ? match?.artist || reduxMeta?.originalTitle || reduxMeta?.grandparentTitle || ''
-        : match?.artist || reduxMeta?.grandparentTitle || '';
+        ? match?.artist || reduxNormalized?.artist || reduxMeta?.originalTitle || reduxMeta?.grandparentTitle || ''
+        : match?.artist || reduxNormalized?.artist || reduxMeta?.grandparentTitle || '';
     const thumbPath = reduxMeta?.thumb || reduxMeta?.parentThumb || reduxMeta?.grandparentThumb || '';
     const fallbackArtworkUrl =
       match?.artworkUrl ||
+      reduxNormalized?.artworkUrl ||
       (thumbPath ? buildQueueArtworkUrl(thumbPath, queueStore.serverOrigin, queueStore.token) : '');
 
     return {
@@ -143,15 +243,15 @@
       artist: rawSeriesOrArtist,
       album: rawAlbum,
       artworkUrl: fallbackArtworkUrl,
-      year: Number(match?.year || reduxMeta?.year) || 0,
-      audioCodec: match?.audioCodec || '',
-      videoCodec: match?.videoCodec || '',
-      bitrate: Number(match?.bitrate) || 0,
-      audioBitrate: Number(match?.audioBitrate) || 0,
-      bitDepth: Number(match?.bitDepth) || 0,
-      samplingRate: Number(match?.samplingRate) || 0,
-      channels: Number(match?.channels) || 0,
-      videoHeight: Number(match?.videoHeight) || 0
+      year: Number(match?.year || reduxNormalized?.year || reduxMeta?.year) || 0,
+      audioCodec: source?.audioCodec || reduxNormalized?.audioCodec || '',
+      videoCodec: source?.videoCodec || reduxNormalized?.videoCodec || '',
+      bitrate: Number(source?.bitrate || reduxNormalized?.bitrate) || 0,
+      audioBitrate: Number(source?.audioBitrate || reduxNormalized?.audioBitrate) || 0,
+      bitDepth: Number(source?.bitDepth || reduxNormalized?.bitDepth) || 0,
+      samplingRate: Number(source?.samplingRate || reduxNormalized?.samplingRate) || 0,
+      channels: Number(source?.channels || reduxNormalized?.channels) || 0,
+      videoHeight: Number(source?.videoHeight || reduxNormalized?.videoHeight) || 0
     };
   }
 
@@ -161,7 +261,8 @@
       (Boolean(info.videoCodec) && Boolean(info.album || info.artist) && info.episodeIndex > 0);
     const isVideo = Boolean(info.videoCodec) || isEpisode || info.mediaType === 'movie';
 
-    const baseTitle = info.title || fallback.title || '';
+    const infoTitle = info.title && info.title !== 'Unknown Track' ? info.title : '';
+    const baseTitle = infoTitle || fallback.title || info.title || '';
     const formattedTitle =
       isEpisode && info.episodeIndex > 0 && baseTitle
         ? `E${info.episodeIndex} - ${baseTitle}`
@@ -447,7 +548,8 @@
 
     const rect = sliderRoot.getBoundingClientRect();
     if (rect.width > 0) {
-      const clientX = rect.left + (clamped / 10) * rect.width;
+      const clientX =
+        clamped === 0 ? rect.left - 1 : rect.left + (clamped / 10) * rect.width;
       const clientY = rect.top + rect.height / 2;
 
       await withSpoofedPointerCapture(sliderRoot, async () => {
@@ -505,7 +607,11 @@
     if (target > 0) {
       const volBtn = document.querySelector('button[class*="PlayerControls-volumeButton-"]');
       const sliderThumb = slider.querySelector('[role="slider"]');
-      const activeMedia = Array.from(document.querySelectorAll('video, audio')).find((m) => !m.paused) || null;
+      const mediaList = Array.from(document.querySelectorAll('video, audio'));
+      const activeMedia =
+        mediaList.find((m) => !m.paused) ||
+        mediaList.find((m) => m.readyState > 0 || m.duration > 0) ||
+        null;
       const isMuted =
         Boolean(activeMedia?.muted) ||
         sliderThumb?.getAttribute('aria-valuenow') === '0' ||
@@ -552,7 +658,11 @@
         return true;
       }
     } else {
-      const activeMedia = Array.from(document.querySelectorAll('video, audio')).find((m) => !m.paused) || null;
+      const mediaList = Array.from(document.querySelectorAll('video, audio'));
+      const activeMedia =
+        mediaList.find((m) => !m.paused) ||
+        mediaList.find((m) => m.readyState > 0 || m.duration > 0) ||
+        null;
       if (
         activeMedia &&
         !(target > 0 && activeMedia.muted) &&
@@ -785,6 +895,35 @@
     };
   }
 
+  function reconcileQueueWithRedux(normalized, { requireMatchingQueueId = false } = {}) {
+    const reduxQueue = buildQueueFromRedux();
+    let resolvedQueue = normalized;
+    const idsCompatible =
+      reduxQueue &&
+      Array.isArray(reduxQueue.items) &&
+      reduxQueue.items.length > 0 &&
+      (requireMatchingQueueId
+        ? Boolean(normalized.playQueueID && reduxQueue.playQueueID === normalized.playQueueID)
+        : !normalized.playQueueID || reduxQueue.playQueueID === normalized.playQueueID);
+
+    if (idsCompatible) {
+      const reduxHasSelected =
+        !normalized.selectedItemID ||
+        reduxQueue.items.some((it) => Number(it.playQueueItemID) === Number(normalized.selectedItemID));
+      if (reduxHasSelected) {
+        resolvedQueue = mergeEnrichedQueue(reduxQueue, normalized);
+      } else if (
+        reduxQueue.selectedItemID &&
+        normalized.items.some((it) => Number(it.playQueueItemID) === Number(reduxQueue.selectedItemID))
+      ) {
+        normalized.selectedItemID = reduxQueue.selectedItemID;
+        normalized.selectedOffset = reduxQueue.selectedOffset;
+      }
+    }
+
+    return applyPendingSelection(resolvedQueue);
+  }
+
   async function fetchPlayQueueFromStoredUrl() {
     if (!queueStore.lastQueueUrl) return null;
     try {
@@ -803,30 +942,7 @@
         const parsedUrl = new URL(queueStore.lastQueueUrl);
         const token = parsedUrl.searchParams.get('X-Plex-Token') || queueStore.token;
         const normalized = normalizeMediaContainerQueue(data.MediaContainer, parsedUrl.origin, token);
-        const reduxQueue = buildQueueFromRedux();
-
-        let resolvedQueue = normalized;
-        if (
-          reduxQueue &&
-          Array.isArray(reduxQueue.items) &&
-          reduxQueue.items.length > 0 &&
-          (!normalized.playQueueID || reduxQueue.playQueueID === normalized.playQueueID)
-        ) {
-          const reduxHasSelected =
-            !normalized.selectedItemID ||
-            reduxQueue.items.some((it) => Number(it.playQueueItemID) === Number(normalized.selectedItemID));
-          if (reduxHasSelected) {
-            resolvedQueue = mergeEnrichedQueue(reduxQueue, normalized);
-          } else if (
-            reduxQueue.selectedItemID &&
-            normalized.items.some((it) => Number(it.playQueueItemID) === Number(reduxQueue.selectedItemID))
-          ) {
-            normalized.selectedItemID = reduxQueue.selectedItemID;
-            normalized.selectedOffset = reduxQueue.selectedOffset;
-          }
-        }
-
-        queueStore.queue = applyPendingSelection(resolvedQueue);
+        queueStore.queue = reconcileQueueWithRedux(normalized);
         broadcastQueueUpdate();
         return queueStore.queue;
       }
@@ -873,13 +989,12 @@
       } else if (pqIdMatch) {
         queueStore.lastQueueUrl = parsed.toString();
       }
-      queueStore.queue = applyPendingSelection(
-        normalizeMediaContainerQueue(
-          data.MediaContainer,
-          parsed.origin,
-          queueStore.token
-        )
+      const normalized = normalizeMediaContainerQueue(
+        data.MediaContainer,
+        parsed.origin,
+        queueStore.token
       );
+      queueStore.queue = reconcileQueueWithRedux(normalized, { requireMatchingQueueId: true });
       broadcastQueueUpdate();
       return;
     }
@@ -1090,7 +1205,7 @@
     const explicit = playerScope.querySelector(
       'button[aria-label="Minimize Player"], button[title="Minimize Player"], button[aria-description="Minimize Player"], button[data-testid*="minimize" i], button[class*="minimize" i]'
     );
-    if (explicit) return explicit;
+    if (isElementVisible(explicit)) return explicit;
 
     return (
       findButtonByA11yLabel(/^minimize player$/i, playerScope) ||
@@ -1295,9 +1410,9 @@
 
   function buildQueueFromRedux() {
     try {
-      const ctx = getPlexReduxContext();
-      if (!ctx) return null;
-      const state = ctx.store.getState();
+      const store = getPlexReduxStore();
+      if (!store) return null;
+      const state = store.getState();
       const avp = state?.ui?.audioVideoPlayer;
       const pq = avp?.playQueue;
       const pqItems = Array.isArray(pq?.playQueueItems) ? pq.playQueueItems : null;
@@ -1317,9 +1432,6 @@
 
       const pqEntities = state?.entities?.playQueueItems || {};
       const metaEntities = state?.entities?.metadataItems || {};
-      const mediaEntities = state?.entities?.media || {};
-      const partEntities = state?.entities?.mediaParts || {};
-      const streamEntities = state?.entities?.mediaStreams || {};
       const existingById = new Map();
       if (Array.isArray(queueStore.queue?.items)) {
         for (const prev of queueStore.queue.items) {
@@ -1334,24 +1446,13 @@
           if (!pqRec && !meta) return null;
           const pqItemId = Number(pqRec?.playQueueItemID) || null;
           const prev = pqItemId ? existingById.get(pqItemId) : null;
-          const mediaRef = Array.isArray(meta?.media) ? mediaEntities[meta.media[0]] : null;
-          const mediaRaw = Array.isArray(meta?.Media) ? meta.Media[0] : null;
-          const partRef = Array.isArray(mediaRef?.parts) ? partEntities[mediaRef.parts[0]] : null;
-          const partRaw = Array.isArray(mediaRaw?.Part) ? mediaRaw.Part[0] : null;
-          const refStreams = Array.isArray(partRef?.streams)
-            ? partRef.streams.map((id) => streamEntities[id]).filter(Boolean)
-            : [];
-          const streamRefs = refStreams.length > 0
-            ? refStreams
-            : Array.isArray(partRaw?.Stream)
-              ? partRaw.Stream
-              : [];
+          const { media, part, streams } = extractReduxMediaParts(state, meta);
           return normalizeQueueItem({
             meta,
             playQueueItemID: pqItemId,
-            media: mediaRef || mediaRaw,
-            part: partRef || partRaw,
-            streams: streamRefs,
+            media,
+            part,
+            streams,
             serverOrigin,
             token,
             prevItem: prev
@@ -1557,7 +1658,7 @@
     return null;
   }
 
-  function getPlexReduxContext() {
+  function getPlexReduxStore() {
     let store =
       cachedReduxStore &&
       typeof cachedReduxStore.getState === 'function' &&
@@ -1609,6 +1710,11 @@
         }
       }
     }
+    return store || null;
+  }
+
+  function getPlexReduxContext() {
+    const store = getPlexReduxStore();
     if (!store) return null;
 
     let playerType = 'audioVideo';
@@ -1896,9 +2002,9 @@
     }
 
     try {
-      const ctx = getPlexReduxContext();
-      const state = ctx?.store?.getState?.();
-      const activeMeta = getActiveReduxItemMeta();
+      const snap = getActiveReduxSnapshot();
+      const state = snap?.state;
+      const activeMeta = snap?.meta;
 
       if (activeMeta) {
         const key =
@@ -2049,6 +2155,12 @@
         }
 
         case 'syncBridge': {
+          if (!queueStore.queue) {
+            const reduxQueue = buildQueueFromRedux();
+            if (reduxQueue) {
+              queueStore.queue = reduxQueue;
+            }
+          }
           checkAndBroadcastMetadata(true);
           if (queueStore.queue) {
             broadcastQueueUpdate();
@@ -2118,6 +2230,10 @@
     clearInterval(metaTimerId);
     clearTimeout(queueRefreshTimer);
     cachedReduxStore = null;
+    pendingQueueSelection = null;
+    hiddenOverlayDepth = 0;
+    const overlayStyle = document.getElementById('playkeys-hide-queue-overlay');
+    if (overlayStyle) overlayStyle.remove();
     queueStore.queue = null;
     queueStore.lastQueueUrl = '';
     queueStore.serverOrigin = '';
