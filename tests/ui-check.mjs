@@ -444,7 +444,8 @@ async function runScenario(cdp, baseUrl, scenario) {
 
     onException = (params) => {
       if (params?.exceptionDetails) {
-        errors.push(params.exceptionDetails.text || 'Runtime exception');
+        const desc = params.exceptionDetails.exception?.description || '';
+        errors.push(desc ? `${params.exceptionDetails.text}: ${desc}` : params.exceptionDetails.text || 'Runtime exception');
       }
     };
     cdp.on('Runtime.exceptionThrown', onException);
@@ -1025,6 +1026,7 @@ async function main() {
     assert.equal(lastBoundsWrite.popoutBounds.height, 550 + expectedFrameH);
     assert.ok(popoutLarge.metrics.scrollHeight <= popoutLarge.metrics.clientHeight, 'Popout large overflowed vertically');
     assert.ok(popoutLarge.metrics.artworkWidth >= 340, 'Popout large artwork did not scale up');
+    assert.ok(popoutLarge.metrics.artworkBottomGap <= 32, `Popout large artwork drifted from title (${popoutLarge.metrics.artworkBottomGap}px)`);
     captures.push({
       title: 'Popout (520x760)',
       meta: `art ${popoutLarge.metrics.artworkWidth}x${popoutLarge.metrics.artworkHeight}`,
@@ -1078,7 +1080,7 @@ async function main() {
       screenshotBase64: popoutHorizontalMini.screenshotBase64,
     });
 
-    // 11d. Popout Ultra-Compact Strip (320 x 150) - Timeline hidden, inline art + controls
+    // 11d. Popout Ultra-Compact Strip (320 x 150) - Timeline hidden, inline art + controls + compact volume popover
     const popoutStrip = await runScenario(cdp, baseUrl, {
       popout: true,
       viewport: { width: 320, height: 150 },
@@ -1086,6 +1088,7 @@ async function main() {
       background: 'blur',
       ratingMode: 'half_stars',
       userRating: 7,
+      openVolume: true,
       capture: true,
     });
     assert.equal(popoutStrip.errors.length, 0);
@@ -1095,6 +1098,7 @@ async function main() {
     assert.ok(popoutStrip.metrics.artRect.right <= popoutStrip.metrics.titleRect.left, 'Strip artwork overlaps title text');
     assert.ok(popoutStrip.metrics.scrollHeight <= popoutStrip.metrics.clientHeight, 'Strip popout overflowed vertically');
     assert.ok(popoutStrip.metrics.playBtnBottom <= 150, 'Strip popout clipped play button');
+    assert.ok(popoutStrip.metrics.volPopoverRect && popoutStrip.metrics.volPopoverRect.top >= 0, 'Compact strip volume popover clipped above viewport');
     captures.push({
       title: 'Popout Strip (320x150)',
       meta: `art ${popoutStrip.metrics.artworkWidth}x${popoutStrip.metrics.artworkHeight}`,
@@ -1544,7 +1548,7 @@ async function main() {
     assert.ok(volOpen.metrics.volPopoverRect.bottom <= volOpen.metrics.volTriggerTop, 'Volume popover should open upward above trigger');
     assert.ok(volOpen.metrics.volPopoverRect.right <= volOpen.metrics.bodyWidth, 'Volume popover clipped on right edge');
 
-    // 15. Popup interactive controls (remaining-time toggle & Play Queue live filter)
+    // 15. Popup interactive controls (remaining-time toggle, optimistic volume/shuffle shortcuts, Escape popover prevention & Play Queue live filter)
     const interactiveRes = await runScenario(cdp, baseUrl, {
       theme: 'dark',
       background: 'blur',
@@ -1557,6 +1561,20 @@ async function main() {
         await sleep(40);
         const remainingDur = durBtn?.textContent || '';
         const remainingPressed = durBtn?.getAttribute('aria-pressed');
+
+        // Optimistic volume step + Escape popover dismissal (must preventDefault so Chrome flyout stays open)
+        document.getElementById('btnVolumeTrigger')?.click();
+        await sleep(30);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', bubbles: true }));
+        await sleep(20);
+        const volAfterW = document.getElementById('volumePercent')?.textContent || '';
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', bubbles: true }));
+        await sleep(20);
+        const shuffleActiveAfterF = Boolean(document.getElementById('btnShuffle')?.classList.contains('active'));
+        const escPopEvent = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true });
+        document.dispatchEvent(escPopEvent);
+        await sleep(20);
+        const volPopoverClosed = Boolean(document.getElementById('volumePopover')?.classList.contains('hidden'));
 
         document.getElementById('btnQueue')?.click();
         await sleep(220);
@@ -1574,13 +1592,37 @@ async function main() {
         await sleep(40);
         const emptyNoticeVisible = !document.getElementById('queueFilterEmpty')?.classList.contains('hidden');
 
+        // Back to Player and verify star rating drag-left-of-first-star clears rating to 0
+        document.getElementById('btnQueue')?.click();
+        await sleep(80);
+        const starRow = document.getElementById('starRatingRow');
+        const starRect = starRow.getBoundingClientRect();
+        const startX = starRect.left + starRect.width * 0.55;
+        const centerY = starRect.top + starRect.height / 2;
+        starRow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1, clientX: startX, clientY: centerY }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: starRect.left - 12, clientY: centerY }));
+        const hoverClearedNow = starRow.getAttribute('aria-valuenow');
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientX: starRect.left - 12, clientY: centerY }));
+        await sleep(40);
+        const ratingAfterDragLeft = starRow.getAttribute('aria-valuenow');
+        const sentClearRating = (window.__mockRuntimeMessages || []).some(
+          (m) => m.type === 'EXECUTE_PLAYER_ACTION' && m.action === 'setRating' && m.value === 0
+        );
+
         return {
           initialDur,
           remainingDur,
           remainingPressed,
+          volAfterW,
+          shuffleActiveAfterF,
+          escPopPrevented: escPopEvent.defaultPrevented,
+          volPopoverClosed,
           visibleFiltered,
           matchedTitle,
           emptyNoticeVisible,
+          hoverClearedNow,
+          ratingAfterDragLeft,
+          sentClearRating,
         };
       })()`,
     });
@@ -1588,9 +1630,16 @@ async function main() {
     assert.equal(interactiveRes.customResult.initialDur, '1:35');
     assert.equal(interactiveRes.customResult.remainingDur, '-0:48');
     assert.equal(interactiveRes.customResult.remainingPressed, 'true');
+    assert.equal(interactiveRes.customResult.volAfterW, '90%');
+    assert.equal(interactiveRes.customResult.shuffleActiveAfterF, true);
+    assert.equal(interactiveRes.customResult.escPopPrevented, true, 'Escape on open popover should preventDefault to avoid dismissing toolbar flyout');
+    assert.equal(interactiveRes.customResult.volPopoverClosed, true);
     assert.equal(interactiveRes.customResult.visibleFiltered, 1);
     assert.equal(interactiveRes.customResult.matchedTitle, 'Jazz Track');
     assert.equal(interactiveRes.customResult.emptyNoticeVisible, true);
+    assert.equal(interactiveRes.customResult.hoverClearedNow, '0', 'Dragging left of first star should preview 0 stars');
+    assert.equal(interactiveRes.customResult.ratingAfterDragLeft, '0', 'Releasing left of first star should clear rating to 0');
+    assert.equal(interactiveRes.customResult.sentClearRating, true, 'Releasing left of first star should dispatch setRating(0)');
 
     // 16. Highlight unknown tracks setting renders warning row with high-contrast dark/light colors
     for (const [themeName, expectedRgb] of [

@@ -314,6 +314,9 @@ document.addEventListener('DOMContentLoaded', () => {
   let seekPercent = 0;
   let seekWrapperWidth = 0;
   let seekWrapperHeight = 20;
+  let lastWaveViewBox = '';
+  let lastCurrentTimeText = '';
+  let lastTotalDurationText = '';
   let showRemainingTime = false;
   let playbackAnchorTime = 0;
   let playbackAnchorPerf = 0;
@@ -453,12 +456,18 @@ document.addEventListener('DOMContentLoaded', () => {
    * Render current time and total/remaining duration labels
    */
   function renderTimeLabels(curTime, dur) {
-    currentTimeEl.textContent = formatTime(curTime);
-    if (showRemainingTime && dur > 0) {
-      const remaining = Math.max(0, dur - curTime);
-      totalDurationEl.textContent = `-${formatTime(remaining)}`;
-    } else {
-      totalDurationEl.textContent = formatTime(dur);
+    const nextCur = formatTime(curTime);
+    if (nextCur !== lastCurrentTimeText) {
+      lastCurrentTimeText = nextCur;
+      currentTimeEl.textContent = nextCur;
+    }
+    const nextDur =
+      showRemainingTime && dur > 0
+        ? `-${formatTime(Math.max(0, dur - curTime))}`
+        : formatTime(dur);
+    if (nextDur !== lastTotalDurationText) {
+      lastTotalDurationText = nextDur;
+      totalDurationEl.textContent = nextDur;
     }
   }
 
@@ -532,7 +541,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const h = seekWrapperHeight || seekBarWrapper.clientHeight || 22;
     if (w <= 12 || h <= 0) return;
 
-    seekWaveSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    const nextViewBox = `0 0 ${w} ${h}`;
+    if (nextViewBox !== lastWaveViewBox) {
+      lastWaveViewBox = nextViewBox;
+      seekWaveSvg.setAttribute('viewBox', nextViewBox);
+    }
 
     const cy = h / 2;
     const thumbW = 5;
@@ -819,6 +832,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  let setTabSwitcherOpen = () => {};
+  let setVolumePopoverOpen = () => {};
+  let setLaunchMenuOpen = () => {};
+
   /**
    * Render state into UI
    */
@@ -842,6 +859,15 @@ document.addEventListener('DOMContentLoaded', () => {
         pendingQueueRender = false;
         lastRenderedQueueKey = '';
         lastRenderedItemsKey = '';
+        if (queueFilterQuery || (queueFilterInput && queueFilterInput.value)) {
+          queueFilterQuery = '';
+          if (queueFilterInput) queueFilterInput.value = '';
+          if (queueFilterRow) queueFilterRow.classList.add('hidden');
+          if (btnToggleQueueFilter) {
+            btnToggleQueueFilter.classList.remove('active');
+            btnToggleQueueFilter.setAttribute('aria-expanded', 'false');
+          }
+        }
         renderQueue(null);
       }
       if (tab && isQueuePanelVisible()) {
@@ -866,6 +892,7 @@ document.addEventListener('DOMContentLoaded', () => {
       lastTimelineTimestamp = 0;
       wasActivelyPlaying = false;
       stopTimelineInterpolation();
+      setVolumePopoverOpen(false);
       playerCard.classList.add('hidden');
       emptyState.classList.remove('hidden');
 
@@ -883,6 +910,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
+    setLaunchMenuOpen(false);
     playerCard.classList.remove('hidden');
     emptyState.classList.add('hidden');
 
@@ -962,7 +990,8 @@ document.addEventListener('DOMContentLoaded', () => {
     setMetaLine(trackArtist, state.artist || (state.isPlaying ? 'Now Playing' : 'Plex Player'));
     setMetaLine(trackAlbum, state.album || '');
 
-    const isMovie = state.mediaType === 'movie';
+    const isMovie =
+      state.mediaType === 'movie' || (state.mediaType === 'video' && !state.album);
     const isEpisode = state.mediaType === 'episode';
     const canNavTitle = Boolean(state.hasMedia && (isMovie ? state.title : state.album));
     const canNavArtist = Boolean(state.hasMedia && !isMovie && state.artist);
@@ -1092,18 +1121,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!isUserAdjustingVolume && Date.now() >= volumeLockUntil) {
       const volPercent = Math.round((state.volume ?? 1) * 100);
       const isMuted = !!state.isMuted || volPercent === 0;
-      syncVolumeIcons(isMuted, volPercent);
-      btnMute.setAttribute('aria-pressed', String(isMuted));
-
-      if (isMuted) {
-        volumeSlider.value = 0;
-        volumePercent.textContent = '0%';
-        updateSliderFill(volumeSlider, 0);
-      } else {
-        volumeSlider.value = volPercent;
-        volumePercent.textContent = `${volPercent}%`;
-        updateSliderFill(volumeSlider, volPercent);
-      }
+      applyVolumeUi(volPercent, isMuted);
     }
   }
 
@@ -1165,11 +1183,15 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
-   * Compute star rating (1..10) from pointer X coordinate over starRatingRow
+   * Compute star rating (0..10) from pointer X coordinate over starRatingRow.
+   * When allowZeroLeft is enabled (during pointer drags), moving left of the 1st star returns 0 (unrated).
    */
-  function getStarValueFromPointer(event) {
+  function getStarValueFromPointer(event, { allowZeroLeft = false } = {}) {
     const rect = starRatingRow.getBoundingClientRect();
     if (rect.width <= 0) return 0;
+    if (allowZeroLeft && (ratingDidDrag ? event.clientX <= rect.left : event.clientX < rect.left)) {
+      return 0;
+    }
     const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
     if (ratingMode === 'whole_stars') {
       return Math.max(1, Math.min(5, Math.ceil(ratio * 5))) * 2;
@@ -1204,7 +1226,75 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  let isDraggingRating = false;
+  let ratingDragStartX = 0;
+  let ratingDidDrag = false;
+  let suppressNextRatingClickUntil = 0;
+
+  starRatingRow.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (!currentState?.canRate) return;
+    suppressNextRatingClickUntil = 0;
+    isDraggingRating = true;
+    ratingDragStartX = e.clientX;
+    ratingDidDrag = false;
+    try {
+      starRatingRow.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer events without active pointerId
+    }
+    const nextHover = getStarValueFromPointer(e, { allowZeroLeft: true });
+    if (nextHover !== hoverRating) {
+      hoverRating = nextHover;
+      renderRating(currentState);
+    }
+  });
+
+  const handleRatingPointerMove = (e) => {
+    if (!isDraggingRating) return;
+    if (!ratingDidDrag && Math.abs(e.clientX - ratingDragStartX) >= 3) {
+      ratingDidDrag = true;
+    }
+    const nextHover = getStarValueFromPointer(e, { allowZeroLeft: true });
+    if (nextHover !== hoverRating) {
+      hoverRating = nextHover;
+      renderRating(currentState);
+    }
+  };
+
+  const endRatingDrag = (e, commit) => {
+    if (!isDraggingRating) return;
+    isDraggingRating = false;
+    if (e && Number.isFinite(e.pointerId)) {
+      try {
+        if (starRatingRow.hasPointerCapture?.(e.pointerId)) {
+          starRatingRow.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore capture release errors
+      }
+    }
+    const didDrag = ratingDidDrag;
+    ratingDidDrag = false;
+    hoverRating = null;
+    if (commit && e) {
+      const picked = getStarValueFromPointer(e, { allowZeroLeft: true });
+      const current = currentState?.userRating || 0;
+      const nextRating = !didDrag && picked === current ? 0 : picked;
+      suppressNextRatingClickUntil = performance.now() + 100;
+      commitRating(nextRating);
+    } else {
+      renderRating(currentState);
+    }
+  };
+
+  window.addEventListener('pointermove', handleRatingPointerMove);
+  window.addEventListener('pointerup', (e) => endRatingDrag(e, true));
+  window.addEventListener('pointercancel', (e) => endRatingDrag(e, false));
+  window.addEventListener('blur', () => endRatingDrag(null, false));
+
   starRatingRow.addEventListener('mousemove', (e) => {
+    if (isDraggingRating) return;
     const nextHover = getStarValueFromPointer(e);
     if (nextHover !== hoverRating) {
       hoverRating = nextHover;
@@ -1213,11 +1303,16 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   starRatingRow.addEventListener('mouseleave', () => {
+    if (isDraggingRating) return;
     hoverRating = null;
     renderRating(currentState);
   });
 
   starRatingRow.addEventListener('click', (e) => {
+    if (performance.now() <= suppressNextRatingClickUntil) {
+      suppressNextRatingClickUntil = 0;
+      return;
+    }
     const picked = getStarValueFromPointer(e);
     const current = currentState?.userRating || 0;
     const nextRating = picked === current ? 0 : picked;
@@ -1338,11 +1433,31 @@ document.addEventListener('DOMContentLoaded', () => {
     await dispatchAndRefresh('playPause', 160);
   });
 
+  const triggerToggleShuffle = () => {
+    if (currentState && currentState.hasMedia) {
+      currentState.isShuffle = !currentState.isShuffle;
+      btnShuffle.classList.toggle('active', currentState.isShuffle);
+      btnShuffle.setAttribute('aria-pressed', String(currentState.isShuffle));
+    }
+    return dispatchAndRefresh('toggleShuffle', 200);
+  };
+
+  const triggerToggleMute = () => {
+    if (currentState) {
+      const volPercent = Math.round((currentState.volume ?? 1) * 100);
+      const nextMuted = !currentState.isMuted;
+      currentState.isMuted = nextMuted;
+      volumeLockUntil = Date.now() + 450;
+      applyVolumeUi(volPercent, nextMuted || volPercent === 0);
+    }
+    return dispatchAndRefresh('toggleMute', 150);
+  };
+
   btnNext.addEventListener('click', () => dispatchAndRefresh('next', 250));
   btnPrev.addEventListener('click', () => dispatchAndRefresh('previous', 250));
-  btnShuffle.addEventListener('click', () => dispatchAndRefresh('toggleShuffle', 200));
+  btnShuffle.addEventListener('click', triggerToggleShuffle);
   btnRepeat.addEventListener('click', () => dispatchAndRefresh('toggleRepeat', 200));
-  btnMute.addEventListener('click', () => dispatchAndRefresh('toggleMute', 150));
+  btnMute.addEventListener('click', triggerToggleMute);
 
   // Throttled Volume Slider with drag guard & post-release lock
   function scheduleVolumeSend(val) {
@@ -1390,15 +1505,29 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function applyVolumeUi(volPercent, isMuted) {
+    const clamped = Math.max(0, Math.min(100, Math.round(volPercent)));
+    const showMuted = Boolean(isMuted) || clamped === 0;
+    syncVolumeIcons(showMuted, clamped);
+    btnMute.setAttribute('aria-pressed', String(showMuted));
+
+    const displayVal = showMuted ? 0 : clamped;
+    volumeSlider.value = displayVal;
+    volumePercent.textContent = `${displayVal}%`;
+    updateSliderFill(volumeSlider, displayVal);
+  }
+
   volumeSlider.addEventListener('input', () => {
     if (isPointerAdjustingVolume) {
       isUserAdjustingVolume = true;
     }
     volumeLockUntil = Date.now() + 450;
     const val = parseInt(volumeSlider.value, 10);
-    volumePercent.textContent = `${val}%`;
-    updateSliderFill(volumeSlider, val);
-    syncVolumeIcons(val === 0, val);
+    if (currentState) {
+      currentState.volume = val / 100;
+      if (val > 0) currentState.isMuted = false;
+    }
+    applyVolumeUi(val, val === 0);
     scheduleVolumeSend(val);
   });
 
@@ -1429,10 +1558,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
     try {
       const normalized = normalizeServerInput(detectedTab.url);
+      if (chrome.storage?.session?.set) {
+        await chrome.storage.session
+          .set({
+            pendingQuickConnectServer: {
+              ...normalized,
+              timestamp: Date.now()
+            }
+          })
+          .catch(() => {});
+      }
       const granted = await chrome.permissions.request({
         origins: [normalized.pattern]
       });
 
+      await chrome.storage?.session?.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
       if (granted) {
         await saveCustomServer(normalized);
         await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
@@ -1441,13 +1581,12 @@ document.addEventListener('DOMContentLoaded', () => {
         await refreshActiveTab();
       }
     } catch (err) {
+      await chrome.storage?.session?.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
       console.warn('[Playkeys Popup] Quick grant error:', err);
     }
   });
 
   // Header & Bottom Popovers Mutual Exclusion Helpers
-  let setTabSwitcherOpen = () => {};
-  let setVolumePopoverOpen = () => {};
 
   /**
    * Bind shared popover behavior: toggle, optional menu arrow/home/end keyboard nav, Tab/Escape/outside-click close
@@ -1516,6 +1655,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !popover.classList.contains('hidden')) {
+        e.preventDefault();
+        e.stopPropagation();
         const wasFocusedInside = container.contains(document.activeElement);
         setOpen(false);
         if (wasFocusedInside) {
@@ -1666,8 +1807,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
   bindMetaNavigation(
     trackTitle,
-    () => (currentState?.mediaType === 'movie' ? 'navigateMovie' : 'navigateAlbum'),
-    () => (currentState?.mediaType === 'movie' ? currentState?.title || '' : currentState?.album || '')
+    () =>
+      currentState?.mediaType === 'movie' ||
+      (currentState?.mediaType === 'video' && !currentState?.album)
+        ? 'navigateMovie'
+        : 'navigateAlbum',
+    () =>
+      currentState?.mediaType === 'movie' ||
+      (currentState?.mediaType === 'video' && !currentState?.album)
+        ? currentState?.title || ''
+        : currentState?.album || ''
   );
   bindMetaNavigation(trackArtist, 'navigateArtist', () => currentState?.artist || '');
   bindMetaNavigation(trackAlbum, 'navigateAlbum', () => currentState?.album || '');
@@ -1756,8 +1905,6 @@ document.addEventListener('DOMContentLoaded', () => {
       window.close();
     }
   }
-
-  let setLaunchMenuOpen = () => {};
 
   function renderLaunchServers() {
     if (!openPlexWebBtn) return;
@@ -2269,9 +2416,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (queueFilterQuery) applyQueueFilter();
         if (cursor < queue.items.length) {
           requestAnimationFrame(appendNextChunk);
-        } else if (isInitialRender) {
-          const activeRow = queueList.querySelector('.queue-item.active');
-          if (activeRow) activeRow.scrollIntoView({ block: 'nearest' });
+        } else if (isInitialRender || itemsChanged) {
+          syncScrollPosition();
         }
       };
       requestAnimationFrame(appendNextChunk);
@@ -2415,6 +2561,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     queueFilterInput.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         queueFilterQuery = '';
         queueFilterInput.value = '';
@@ -2442,6 +2589,20 @@ document.addEventListener('DOMContentLoaded', () => {
   btnLoadQueue.addEventListener('click', () => loadQueue(true));
 
   // Customizable WASD-Centered In-Focus Popup Shortcuts
+  const optimisticVolumeBy = (deltaPercent) => {
+    if (currentState) {
+      const basePercent = Math.round((currentState.volume ?? 1) * 100);
+      const nextPercent = Math.max(0, Math.min(100, basePercent + deltaPercent));
+      currentState.volume = nextPercent / 100;
+      if (nextPercent > 0) {
+        currentState.isMuted = false;
+      }
+      volumeLockUntil = Date.now() + 450;
+      applyVolumeUi(nextPercent, nextPercent === 0);
+    }
+    const action = deltaPercent >= 0 ? 'volumeUp' : 'volumeDown';
+    dispatchAndRefresh(action, 160, Math.abs(deltaPercent) / 100);
+  };
   const optimisticSeekBy = (deltaSeconds) => {
     const dur = currentState?.duration || 0;
     if (dur > 0 && currentState) {
@@ -2465,7 +2626,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.addEventListener('keydown', (e) => {
     if (!activeTab) return;
-    const target = e.target;
+    const target = e.target instanceof Element ? e.target : null;
     if (
       target &&
       (target.tagName === 'TEXTAREA' ||
@@ -2516,16 +2677,16 @@ document.addEventListener('DOMContentLoaded', () => {
           dispatchAndRefresh('previous', 250);
           break;
         case 'volumeUp':
-          dispatchAndRefresh('volumeUp', 120, volumeStepPercent / 100);
+          optimisticVolumeBy(volumeStepPercent);
           break;
         case 'volumeDown':
-          dispatchAndRefresh('volumeDown', 120, volumeStepPercent / 100);
+          optimisticVolumeBy(-volumeStepPercent);
           break;
         case 'toggleMute':
-          dispatchAndRefresh('toggleMute', 150);
+          triggerToggleMute();
           break;
         case 'toggleShuffle':
-          dispatchAndRefresh('toggleShuffle', 200);
+          triggerToggleShuffle();
           break;
         case 'toggleRepeat':
           dispatchAndRefresh('toggleRepeat', 200);

@@ -23,6 +23,7 @@ import {
 } from './shortcuts.js';
 import {
   backfillLegacyServers,
+  getUrlOriginSafe,
   normalizeServerInput
 } from './servers.js';
 
@@ -245,6 +246,7 @@ export function parseAndMigrateImport(rawText) {
   }
 
   const candidateOrigins = new Set();
+  const seenServerKeys = new Set();
   const validServerIds = new Set(['builtin']);
   if (Array.isArray(src.customServers) || Array.isArray(src.customOrigins)) {
     const rawServers = Array.isArray(src.customServers)
@@ -257,6 +259,9 @@ export function parseAndMigrateImport(rawText) {
       try {
         const norm = normalizeServerInput(candidateUrl);
         if (norm.pattern === 'https://app.plex.tv/*') continue;
+        const dedupKey = getUrlOriginSafe(norm.displayUrl) || norm.pattern;
+        if (seenServerKeys.has(dedupKey)) continue;
+        seenServerKeys.add(dedupKey);
         candidateOrigins.add(norm.pattern);
         const id =
           typeof entry.id === 'string' && entry.id

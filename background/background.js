@@ -8,7 +8,8 @@ import {
   backfillLegacyServers,
   getPatternPermissionMap,
   isDefaultPlexUrl,
-  matchesConfiguredServer
+  matchesConfiguredServer,
+  saveCustomServer
 } from '../shared/servers.js';
 import {
   DEFAULT_SEEK_STEP,
@@ -244,8 +245,59 @@ if (chrome.storage?.onChanged) {
   });
 }
 
+async function syncCustomOriginsAndTabs() {
+  await ensureSessionLoaded();
+  invalidateCustomOriginsCache();
+  await updateDynamicContentScripts();
+  try {
+    const [allTabs, config] = await Promise.all([
+      chrome.tabs.query({}),
+      getServerRoutingConfig()
+    ]);
+    let stateChanged = false;
+    for (const t of allTabs) {
+      if (!t.id || !t.url) continue;
+      if (!isConfiguredPlexUrlWithConfig(t.url, config)) {
+        if (clearTabState(t.id, { clearPinned: true })) {
+          stateChanged = true;
+        }
+        chrome.tabs.sendMessage(t.id, { action: 'disableIfUnauthorized' }).catch(() => {});
+      }
+    }
+    if (stateChanged) {
+      await persistSessionState();
+    }
+  } catch (err) {
+    console.warn('[Playkeys Background] Tab deactivation sync notice:', err);
+  }
+  await injectIntoAllOpenPlexTabs();
+  await refreshGlobalBadge({ immediateIdle: true });
+}
+
 if (chrome.permissions?.onAdded) {
-  chrome.permissions.onAdded.addListener(invalidateCustomOriginsCache);
+  chrome.permissions.onAdded.addListener(async (permissions) => {
+    invalidateCustomOriginsCache();
+    const addedOrigins = Array.isArray(permissions?.origins) ? permissions.origins : [];
+    if (addedOrigins.length === 0 || !chrome.storage?.session) return;
+
+    try {
+      const stored = await chrome.storage.session.get({ pendingQuickConnectServer: null });
+      const pending = stored?.pendingQuickConnectServer;
+      if (!pending || !pending.pattern) return;
+      if (Date.now() - (Number(pending.timestamp) || 0) > 120000) {
+        await chrome.storage.session.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
+        return;
+      }
+      if (!addedOrigins.includes(pending.pattern)) return;
+
+      await chrome.storage.session.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
+      await saveCustomServer(pending);
+      await syncCustomOriginsAndTabs();
+      notifyExtensionViewsTabsChanged();
+    } catch (err) {
+      console.warn('[Playkeys Background] Quick connect completion notice:', err);
+    }
+  });
 }
 if (chrome.permissions?.onRemoved) {
   chrome.permissions.onRemoved.addListener(invalidateCustomOriginsCache);
@@ -588,14 +640,14 @@ async function refreshGlobalBadge({ immediateIdle = false } = {}) {
  * Ensure both main-world bridge and isolated content script are running in the target tab (deduplicated)
  */
 async function ensureScriptsInjected(tabId) {
-  if (!tabId) return;
+  if (!tabId) return null;
   if (injectingTabs.has(tabId)) {
     return injectingTabs.get(tabId);
   }
 
   const job = (async () => {
     try {
-      await chrome.tabs.sendMessage(tabId, { action: 'getState' });
+      return await chrome.tabs.sendMessage(tabId, { action: 'getState' });
     } catch {
       try {
         await chrome.scripting.executeScript({
@@ -613,6 +665,7 @@ async function ensureScriptsInjected(tabId) {
         console.warn('[Playkeys Background] Auto-inject notice for tab', tabId, err.message);
       }
     }
+    return null;
   })().finally(() => {
     injectingTabs.delete(tabId);
   });
@@ -627,10 +680,11 @@ async function ensureScriptsInjected(tabId) {
 async function injectIntoAllOpenPlexTabs() {
   try {
     const [tabs, config] = await Promise.all([chrome.tabs.query({}), getServerRoutingConfig()]);
-    for (const tab of tabs) {
-      if (tab.id && !tab.discarded && isConfiguredPlexUrlWithConfig(tab.url, config)) {
-        await ensureScriptsInjected(tab.id);
-      }
+    const targets = tabs.filter(
+      (tab) => tab.id && !tab.discarded && isConfiguredPlexUrlWithConfig(tab.url, config)
+    );
+    if (targets.length > 0) {
+      await Promise.allSettled(targets.map((tab) => ensureScriptsInjected(tab.id)));
     }
   } catch (err) {
     console.warn('[Playkeys Background] Batch injection notice:', err);
@@ -652,7 +706,12 @@ async function getLastFocusedNormalWindowId() {
  */
 async function discoverBestPlexTab(prequeriedTabs = null) {
   const cachedBest = await findBestCachedPlexTab();
-  if (cachedBest) return cachedBest;
+  if (
+    cachedBest &&
+    (pinnedPlexTabId === cachedBest.id || tabStates.get(cachedBest.id)?.isPlaying)
+  ) {
+    return cachedBest;
+  }
 
   const [tabs, config] = await Promise.all([
     prequeriedTabs || chrome.tabs.query({}),
@@ -664,23 +723,40 @@ async function discoverBestPlexTab(prequeriedTabs = null) {
 
   if (plexTabs.length === 0) return null;
 
-  await Promise.allSettled(
-    plexTabs.map(async (tab) => {
-      await ensureScriptsInjected(tab.id);
-      try {
-        const state = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
-        if (state) {
-          tabStates.set(tab.id, state);
-        }
-      } catch {
-        // Ignore unready tab
-      }
-    })
-  );
-  await persistSessionState();
+  const tabsToProbe = cachedBest
+    ? plexTabs.filter((tab) => !tabStates.has(tab.id) || (tab.audible && !tabStates.get(tab.id)?.isPlaying))
+    : plexTabs;
 
-  const probedBest = await findBestCachedPlexTab();
-  if (probedBest) return probedBest;
+  if (tabsToProbe.length > 0) {
+    let anyUpdated = false;
+    await Promise.allSettled(
+      tabsToProbe.map(async (tab) => {
+        const existingState = await ensureScriptsInjected(tab.id);
+        if (existingState) {
+          tabStates.set(tab.id, existingState);
+          anyUpdated = true;
+          return;
+        }
+        try {
+          const state = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
+          if (state) {
+            tabStates.set(tab.id, state);
+            anyUpdated = true;
+          }
+        } catch {
+          // Ignore unready tab
+        }
+      })
+    );
+    if (anyUpdated) {
+      await persistSessionState();
+    }
+
+    const probedBest = await findBestCachedPlexTab();
+    if (probedBest) return probedBest;
+  }
+
+  if (cachedBest) return cachedBest;
 
   const focusedWinId = await getLastFocusedNormalWindowId();
   return (
@@ -950,7 +1026,7 @@ async function openOrFocusPopoutWindow({ width, height } = {}) {
   }
 
   const requestedWidth = Number(savedBounds?.width) || Number(width) || 386;
-  const requestedHeight = Number(savedBounds?.height) || Number(height) || 619;
+  const requestedHeight = Number(savedBounds?.height) || Number(height) || 588;
   const createOpts = {
     url: popoutUrl,
     type: 'popup',
@@ -1350,32 +1426,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'SYNC_CUSTOM_ORIGINS': {
       if (!isExtensionPageSender(sender)) return;
       (async () => {
-        await ensureSessionLoaded();
-        invalidateCustomOriginsCache();
-        await updateDynamicContentScripts();
-        try {
-          const [allTabs, config] = await Promise.all([
-            chrome.tabs.query({}),
-            getServerRoutingConfig()
-          ]);
-          let stateChanged = false;
-          for (const t of allTabs) {
-            if (!t.id || !t.url) continue;
-            if (!isConfiguredPlexUrlWithConfig(t.url, config)) {
-              if (clearTabState(t.id, { clearPinned: true })) {
-                stateChanged = true;
-              }
-              chrome.tabs.sendMessage(t.id, { action: 'disableIfUnauthorized' }).catch(() => {});
-            }
-          }
-          if (stateChanged) {
-            await persistSessionState();
-          }
-        } catch (err) {
-          console.warn('[Playkeys Background] Tab deactivation sync notice:', err);
-        }
-        await injectIntoAllOpenPlexTabs();
-        await refreshGlobalBadge({ immediateIdle: true });
+        await syncCustomOriginsAndTabs();
         sendResponse({ success: true });
       })();
       return true;
@@ -1480,7 +1531,17 @@ chrome.windows?.onFocusChanged?.addListener(async (windowId) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (!changeInfo.url && changeInfo.status !== 'complete') return;
+  if (!changeInfo.url && changeInfo.status !== 'complete' && changeInfo.discarded !== true) return;
+
+  if (changeInfo.discarded === true) {
+    await ensureSessionLoaded();
+    if (clearTabState(tabId, { clearPinned: true })) {
+      await persistSessionState();
+      await refreshGlobalBadge({ immediateIdle: true });
+      notifyExtensionViewsTabsChanged();
+    }
+    return;
+  }
 
   if (changeInfo.url) {
     await ensureSessionLoaded();
@@ -1492,9 +1553,19 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     }
   }
 
-  if (changeInfo.status === 'complete' && tab?.url && /^https?:\/\//i.test(tab.url)) {
+  if (changeInfo.status === 'complete' && tab?.url && !tab.discarded && /^https?:\/\//i.test(tab.url)) {
     if (await isConfiguredPlexUrl(tab.url)) {
-      await ensureScriptsInjected(tabId);
+      await ensureSessionLoaded();
+      const wasTracked = tabStates.has(tabId);
+      const state = await ensureScriptsInjected(tabId);
+      if (state && !wasTracked) {
+        tabStates.set(tabId, state);
+        await persistSessionState();
+        await refreshGlobalBadge();
+      }
+      if (!wasTracked) {
+        notifyExtensionViewsTabsChanged();
+      }
     }
   }
 });

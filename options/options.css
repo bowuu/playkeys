@@ -1,6 +1,7 @@
 /* Playkeys Options Page Stylesheet - Sleek Dark Aesthetic */
 
 :root {
+  color-scheme: dark;
   --bg-dark: #0f1013;
   --bg-sidebar: #15161a;
   --bg-card: #1b1d22;
@@ -1182,6 +1183,11 @@ kbd {
   border-style: dashed;
   background: rgba(27, 29, 34, 0.72);
   transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.advanced-details:not([open]):hover {
+  border-color: var(--border-active);
+  background: var(--bg-card);
 }
 
 .advanced-details[open] {

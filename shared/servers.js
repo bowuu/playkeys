@@ -148,6 +148,15 @@ export function matchesConfiguredServer(url, server) {
   }
 }
 
+export function getUrlOriginSafe(urlStr) {
+  if (!urlStr) return '';
+  try {
+    return new URL(urlStr).origin;
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Save or update a custom server entry in chrome.storage.sync.
  * @param {{ pattern: string, displayName: string, displayUrl: string }} normalized
@@ -162,11 +171,15 @@ export async function saveCustomServer(normalized) {
     origins.push(normalized.pattern);
   }
 
-  const existingIndex = servers.findIndex((s) =>
-    s.displayUrl && normalized.displayUrl
-      ? s.displayUrl === normalized.displayUrl
-      : s.pattern === normalized.pattern
-  );
+  const normOrigin = getUrlOriginSafe(normalized.displayUrl);
+  const existingIndex = servers.findIndex((s) => {
+    if (s.displayUrl && normalized.displayUrl) {
+      if (s.displayUrl === normalized.displayUrl) return true;
+      const srvOrigin = getUrlOriginSafe(s.displayUrl);
+      return Boolean(srvOrigin && normOrigin && srvOrigin === normOrigin);
+    }
+    return s.pattern === normalized.pattern;
+  });
   if (existingIndex !== -1) {
     const existing = servers[existingIndex];
     const updatedServer = {
