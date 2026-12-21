@@ -205,10 +205,12 @@ function buildChromeMockScript(scenario) {
       customServers: scenario.customServers || [],
       customOrigins: scenario.customOrigins || [],
       builtinServerEnabled: true,
+      builtinServerName: scenario.builtinServerName || '',
       defaultLaunchServerId: 'builtin',
       popupShortcuts: {},
     },
     hasTab: scenario.hasTab !== false,
+    activeTabUrl: scenario.activeTabUrl || 'https://app.plex.tv/desktop/#!/',
     unconfiguredTab: scenario.unconfiguredTab || null,
     canRate: scenario.canRate !== false,
     userRating: scenario.userRating ?? 0,
@@ -222,10 +224,15 @@ function buildChromeMockScript(scenario) {
     samplingRate: scenario.samplingRate ?? 0,
     channels: scenario.channels ?? 0,
     videoHeight: scenario.videoHeight ?? 0,
+    title: scenario.title ?? 'Rock Track',
+    artist: scenario.artist ?? 'Artist Name',
+    album: scenario.album ?? 'Album Name',
     mediaType: scenario.mediaType ?? '',
     pinnedTabId: scenario.pinnedTabId ?? null,
     artworkUrl: scenario.artworkUrl ?? SAMPLE_ARTWORK_URL,
     queueTitles: scenario.queueTitles || null,
+    queueCount: scenario.queueCount ?? 10,
+    queueSelectedItemId: scenario.queueSelectedItemId ?? 1001,
     localStorage: scenario.localStorage || {},
     themeCache: scenario.themeCache || null,
   });
@@ -241,12 +248,14 @@ function buildChromeMockScript(scenario) {
     } catch {}
 
     const activeTab = CFG.hasTab
-      ? { id: 101, url: 'https://app.plex.tv/desktop/#!/', title: 'Plex', active: true }
+      ? { id: 101, url: CFG.activeTabUrl, title: 'Plex', active: true }
       : null;
 
-    const queueItems = Array.from({ length: 10 }, (_, idx) => ({
+    const queueCount = Math.max(1, CFG.queueCount || 10);
+    const defaultQueueTitles = ['Pop Track', 'Rock Track', 'Country Track', 'Latin Track', 'EDM Track', 'House Track', 'Metal Track', 'Jazz Track', 'Classical Track', 'Ambient Track'];
+    const queueItems = Array.from({ length: queueCount }, (_, idx) => ({
       playQueueItemID: 1000 + idx,
-      title: (CFG.queueTitles && CFG.queueTitles[idx]) ?? ['Pop Track', 'Rock Track', 'Country Track', 'Latin Track', 'EDM Track', 'House Track', 'Metal Track', 'Jazz Track', 'Classical Track', 'Ambient Track'][idx],
+      title: (CFG.queueTitles && CFG.queueTitles[idx]) ?? defaultQueueTitles[idx] ?? ('Queue Track ' + (idx + 1)),
       artist: 'Artist Name',
       album: 'Album Name',
       duration: 95 + idx * 4,
@@ -258,9 +267,9 @@ function buildChromeMockScript(scenario) {
       isPlaying: CFG.isPlaying,
       isPaused: CFG.hasMedia && !CFG.isPlaying,
       mediaType: CFG.mediaType,
-      title: CFG.hasMedia ? 'Rock Track' : '',
-      artist: CFG.hasMedia ? 'Artist Name' : '',
-      album: CFG.hasMedia ? 'Album Name' : '',
+      title: CFG.hasMedia ? CFG.title : '',
+      artist: CFG.hasMedia ? CFG.artist : '',
+      album: CFG.hasMedia ? CFG.album : '',
       artworkUrl: CFG.hasMedia ? CFG.artworkUrl : '',
       duration: CFG.hasMedia ? 95 : 0,
       currentTime: CFG.hasMedia ? 47 : 0,
@@ -398,7 +407,7 @@ function buildChromeMockScript(scenario) {
                 queue: {
                   playQueueID: 1,
                   playQueueTitle: 'Play Queue',
-                  selectedItemID: 1001,
+                  selectedItemID: CFG.queueSelectedItemId ?? 1001,
                   totalCount: queueItems.length,
                   shuffled: false,
                   items: queueItems,
@@ -529,8 +538,15 @@ async function runScenario(cdp, baseUrl, scenario) {
           const art = document.querySelector('.artwork-wrapper')?.getBoundingClientRect();
           const header = document.querySelector('.header')?.getBoundingClientRect();
           const title = document.getElementById('trackTitle')?.getBoundingClientRect();
+          const album = document.getElementById('trackAlbum');
+          const albumRect = album?.getBoundingClientRect();
           const rating = document.getElementById('ratingSection');
           const ratingRect = rating?.getBoundingClientRect();
+          const pillRow = document.getElementById('qualityPillRow');
+          const pillRect = pillRow && !pillRow.classList.contains('hidden') ? pillRow.getBoundingClientRect() : null;
+          const feedbackBottomRect = pillRect || (rating && !rating.classList.contains('hidden') ? ratingRect : null);
+          const timeline = document.querySelector('.timeline-section');
+          const timelineRect = timeline?.getBoundingClientRect();
           const playBtn = document.getElementById('btnPlayPause')?.getBoundingClientRect();
           const btnShuffle = document.getElementById('btnShuffle')?.getBoundingClientRect();
           const transportPill = document.querySelector('.transport-pill')?.getBoundingClientRect();
@@ -556,6 +572,9 @@ async function runScenario(cdp, baseUrl, scenario) {
             artworkHeight: art ? Math.round(art.height) : 0,
             artworkTopGap: art && header ? Math.round(art.top - header.bottom) : null,
             artworkBottomGap: art && title ? Math.round(title.top - art.bottom) : null,
+            albumToStarsGap: albumRect && ratingRect && !rating?.classList.contains('hidden') ? Math.round(ratingRect.top - albumRect.bottom) : null,
+            pillToTimelineGap: feedbackBottomRect && timelineRect && getComputedStyle(timeline).display !== 'none' ? Math.round(timelineRect.top - feedbackBottomRect.bottom) : null,
+            timelineToControlsGap: timelineRect && playBtn && getComputedStyle(timeline).display !== 'none' ? Math.round(playBtn.top - timelineRect.bottom) : null,
             mediaInfoFlexDirection: (() => {
               const mib = document.querySelector('.media-info-block');
               return mib ? getComputedStyle(mib).flexDirection : '';
@@ -658,6 +677,8 @@ async function runScenario(cdp, baseUrl, scenario) {
             seekStepCount: document.querySelectorAll('#seekStepGrid .step-pill').length,
             volumeStepCount: document.querySelectorAll('#volumeStepGrid .step-pill').length,
             optionsVersion: document.querySelector('.version-tag')?.textContent || '',
+            connectionLabel: document.querySelector('#connectionBadge .status-label')?.textContent || '',
+            connectionTitle: document.getElementById('connectionBadge')?.title || '',
           };
         })()`,
       },
@@ -1027,6 +1048,9 @@ async function main() {
     assert.ok(popoutLarge.metrics.scrollHeight <= popoutLarge.metrics.clientHeight, 'Popout large overflowed vertically');
     assert.ok(popoutLarge.metrics.artworkWidth >= 340, 'Popout large artwork did not scale up');
     assert.ok(popoutLarge.metrics.artworkBottomGap <= 32, `Popout large artwork drifted from title (${popoutLarge.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutLarge.metrics.albumToStarsGap >= 8 && popoutLarge.metrics.pillToTimelineGap >= 8, `Popout large vertical gaps collapsed (${popoutLarge.metrics.albumToStarsGap}, ${popoutLarge.metrics.pillToTimelineGap})`);
+    assert.ok(Math.abs(popoutLarge.metrics.albumToStarsGap - popoutLarge.metrics.pillToTimelineGap) <= 16, `Popout large spacing unbalanced (${popoutLarge.metrics.albumToStarsGap} vs ${popoutLarge.metrics.pillToTimelineGap})`);
+    assert.ok(popoutLarge.metrics.timelineToControlsGap <= 48, `Popout large timeline-to-controls gap too big (${popoutLarge.metrics.timelineToControlsGap}px)`);
     captures.push({
       title: 'Popout (520x760)',
       meta: `art ${popoutLarge.metrics.artworkWidth}x${popoutLarge.metrics.artworkHeight}`,
@@ -1184,6 +1208,9 @@ async function main() {
     assert.equal(popoutTall.metrics.queueVisible, false, 'Tall narrow popout (< 820px wide) should keep single-column view');
     assert.ok(popoutTall.metrics.artworkWidth >= 400, 'Tall popout artwork did not scale up');
     assert.ok(popoutTall.metrics.artworkBottomGap <= 32, `Tall popout artwork drifted from title (${popoutTall.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutTall.metrics.albumToStarsGap >= 8 && popoutTall.metrics.pillToTimelineGap >= 8, `Tall popout vertical gaps collapsed (${popoutTall.metrics.albumToStarsGap}, ${popoutTall.metrics.pillToTimelineGap})`);
+    assert.ok(Math.abs(popoutTall.metrics.albumToStarsGap - popoutTall.metrics.pillToTimelineGap) <= 16, `Tall popout spacing unbalanced (${popoutTall.metrics.albumToStarsGap} vs ${popoutTall.metrics.pillToTimelineGap})`);
+    assert.ok(popoutTall.metrics.timelineToControlsGap <= 48, `Tall popout timeline-to-controls gap too big (${popoutTall.metrics.timelineToControlsGap}px)`);
     assert.ok(popoutTall.metrics.scrollHeight <= popoutTall.metrics.clientHeight, 'Tall popout overflowed vertically');
 
     // 11i. Popout Desktop Split View (1100 x 780) - Side-by-side Player + Queue
@@ -1208,6 +1235,9 @@ async function main() {
     assert.ok(popoutSplit.metrics.queuePanelRect.left >= popoutSplit.metrics.playerPanelRect.right, 'Queue panel should sit strictly right of player panel');
     assert.ok(popoutSplit.metrics.artworkWidth >= 320, `Split view artwork too small (${popoutSplit.metrics.artworkWidth})`);
     assert.ok(popoutSplit.metrics.artworkBottomGap <= 32, `Split view artwork drifted from title (${popoutSplit.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutSplit.metrics.albumToStarsGap >= 8 && popoutSplit.metrics.pillToTimelineGap >= 8, `Split view vertical gaps collapsed (${popoutSplit.metrics.albumToStarsGap}, ${popoutSplit.metrics.pillToTimelineGap})`);
+    assert.ok(Math.abs(popoutSplit.metrics.albumToStarsGap - popoutSplit.metrics.pillToTimelineGap) <= 16, `Split view spacing unbalanced (${popoutSplit.metrics.albumToStarsGap} vs ${popoutSplit.metrics.pillToTimelineGap})`);
+    assert.ok(popoutSplit.metrics.timelineToControlsGap <= 48, `Split view timeline-to-controls gap too big (${popoutSplit.metrics.timelineToControlsGap}px)`);
     assert.ok(popoutSplit.metrics.scrollHeight <= popoutSplit.metrics.clientHeight, 'Split view popout overflowed vertically');
     assert.ok(popoutSplit.metrics.scrollWidth <= popoutSplit.metrics.clientWidth, 'Split view popout overflowed horizontally');
     captures.push({
@@ -1246,6 +1276,9 @@ async function main() {
     assert.equal(popoutExpandedHidden.metrics.btnQueuePressed, 'false', 'Expanded player-only should set aria-pressed="false" on queue toggle');
     assert.ok(popoutExpandedHidden.metrics.artworkWidth > popoutSplit.metrics.artworkWidth, `Expanded player-only artwork (${popoutExpandedHidden.metrics.artworkWidth}) should grow past split artwork (${popoutSplit.metrics.artworkWidth})`);
     assert.ok(popoutExpandedHidden.metrics.artworkBottomGap <= 32, `Expanded player-only artwork drifted from title (${popoutExpandedHidden.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutExpandedHidden.metrics.albumToStarsGap >= 8 && popoutExpandedHidden.metrics.pillToTimelineGap >= 8, `Expanded player-only vertical gaps collapsed (${popoutExpandedHidden.metrics.albumToStarsGap}, ${popoutExpandedHidden.metrics.pillToTimelineGap})`);
+    assert.ok(Math.abs(popoutExpandedHidden.metrics.albumToStarsGap - popoutExpandedHidden.metrics.pillToTimelineGap) <= 16, `Expanded player-only spacing unbalanced (${popoutExpandedHidden.metrics.albumToStarsGap} vs ${popoutExpandedHidden.metrics.pillToTimelineGap})`);
+    assert.ok(popoutExpandedHidden.metrics.timelineToControlsGap <= 48, `Expanded player-only timeline-to-controls gap too big (${popoutExpandedHidden.metrics.timelineToControlsGap}px)`);
     assert.ok(popoutExpandedHidden.metrics.scrollHeight <= popoutExpandedHidden.metrics.clientHeight, 'Expanded player-only overflowed vertically');
     assert.ok(popoutExpandedHidden.metrics.scrollWidth <= popoutExpandedHidden.metrics.clientWidth, 'Expanded player-only overflowed horizontally');
     assert.deepEqual(
@@ -1296,6 +1329,242 @@ async function main() {
       popoutReopenSplit.customResult.writes.findLast((w) => 'popoutSplitQueueOpen' in (w || {})),
       { popoutSplitQueueOpen: true }
     );
+
+    // 11l. Popout Square Split View (920 x 920) & Minimum Split View (820 x 480) + Hyperlink-style Track Text Hitboxes
+    const popoutSquareSplit = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 920, height: 920 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 8,
+      title: 'Inu Hoozuki',
+      artist: 'otoha',
+      album: 'platinum anthem',
+      capture: true,
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const metaRect = document.querySelector('.meta-details').getBoundingClientRect();
+        const titleEl = document.getElementById('trackTitle');
+        const artistEl = document.getElementById('trackArtist');
+        const albumEl = document.getElementById('trackAlbum');
+        const titleRect = titleEl.getBoundingClientRect();
+        const artistRect = artistEl.getBoundingClientRect();
+        const albumRect = albumEl.getBoundingClientRect();
+        const artistInnerRect = artistEl.querySelector('.meta-scroll-inner').getBoundingClientRect();
+
+        const clickAt = (x, y) => {
+          const hit = document.elementFromPoint(x, y);
+          hit?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+          return hit;
+        };
+
+        const beforeCount = (window.__mockRuntimeMessages || []).length;
+        const leftBlankHit = clickAt(metaRect.left + 20, artistRect.top + artistRect.height / 2);
+        const rightBlankHit = clickAt(metaRect.right - 20, artistRect.top + artistRect.height / 2);
+        await sleep(30);
+        const navMsgsAfterBlank = (window.__mockRuntimeMessages || []).slice(beforeCount).filter((m) => m.type === 'EXECUTE_PLAYER_ACTION');
+
+        const padHit = clickAt(artistInnerRect.left - 3, artistRect.top + artistRect.height / 2);
+        await sleep(30);
+        const navMsgsAfterPad = (window.__mockRuntimeMessages || []).slice(beforeCount).filter((m) => m.type === 'EXECUTE_PLAYER_ACTION');
+
+        const titleCenterHit = clickAt(titleRect.left + titleRect.width / 2, titleRect.top + titleRect.height / 2);
+        await sleep(30);
+        const navMsgsAfterTitle = (window.__mockRuntimeMessages || []).slice(beforeCount).filter((m) => m.type === 'EXECUTE_PLAYER_ACTION');
+
+        return {
+          metaWidth: Math.round(metaRect.width),
+          titleWidth: Math.round(titleRect.width),
+          artistWidth: Math.round(artistRect.width),
+          albumWidth: Math.round(albumRect.width),
+          leftBlankTag: leftBlankHit?.className || '',
+          rightBlankTag: rightBlankHit?.className || '',
+          navMsgsAfterBlankCount: navMsgsAfterBlank.length,
+          padHitId: padHit?.id || padHit?.parentElement?.id || '',
+          navMsgsAfterPadAction: navMsgsAfterPad.map((m) => m.action),
+          titleCenterId: titleCenterHit?.id || titleCenterHit?.parentElement?.id || '',
+          navMsgsAfterTitleAction: navMsgsAfterTitle.map((m) => m.action),
+        };
+      })()`,
+    });
+    assert.equal(popoutSquareSplit.errors.length, 0);
+    assert.equal(popoutSquareSplit.metrics.popoutSplitActive, true);
+    assert.ok(popoutSquareSplit.metrics.artworkBottomGap <= 32, `Square split artwork drifted from title (${popoutSquareSplit.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutSquareSplit.metrics.albumToStarsGap >= 8 && popoutSquareSplit.metrics.pillToTimelineGap >= 8, `Square split vertical gaps collapsed (${popoutSquareSplit.metrics.albumToStarsGap}, ${popoutSquareSplit.metrics.pillToTimelineGap})`);
+    assert.ok(popoutSquareSplit.metrics.albumToStarsGap <= 75 && popoutSquareSplit.metrics.pillToTimelineGap <= 75, `Square split gap still oversized (${popoutSquareSplit.metrics.albumToStarsGap}, ${popoutSquareSplit.metrics.pillToTimelineGap})`);
+    assert.ok(Math.abs(popoutSquareSplit.metrics.albumToStarsGap - popoutSquareSplit.metrics.pillToTimelineGap) <= 16, `Square split spacing unbalanced (${popoutSquareSplit.metrics.albumToStarsGap} vs ${popoutSquareSplit.metrics.pillToTimelineGap})`);
+    assert.ok(popoutSquareSplit.metrics.timelineToControlsGap <= 48, `Square split timeline-to-controls gap too big (${popoutSquareSplit.metrics.timelineToControlsGap}px)`);
+    assert.ok(popoutSquareSplit.customResult.artistWidth < popoutSquareSplit.customResult.metaWidth * 0.4, `Artist hitbox too wide (${popoutSquareSplit.customResult.artistWidth} of ${popoutSquareSplit.customResult.metaWidth})`);
+    assert.ok(popoutSquareSplit.customResult.titleWidth < popoutSquareSplit.customResult.metaWidth * 0.5, `Title hitbox too wide (${popoutSquareSplit.customResult.titleWidth} of ${popoutSquareSplit.customResult.metaWidth})`);
+    assert.ok(popoutSquareSplit.customResult.albumWidth < popoutSquareSplit.customResult.metaWidth * 0.5, `Album hitbox too wide (${popoutSquareSplit.customResult.albumWidth} of ${popoutSquareSplit.customResult.metaWidth})`);
+    assert.equal(popoutSquareSplit.customResult.leftBlankTag, 'meta-details', 'Blank area left of artist text should hit meta-details container');
+    assert.equal(popoutSquareSplit.customResult.rightBlankTag, 'meta-details', 'Blank area right of artist text should hit meta-details container');
+    assert.equal(popoutSquareSplit.customResult.navMsgsAfterBlankCount, 0, 'Clicking blank area beside track text should not trigger navigation');
+    assert.equal(popoutSquareSplit.customResult.padHitId, 'trackArtist', 'Clicking within a few pixels beside text should hit trackArtist');
+    assert.deepEqual(popoutSquareSplit.customResult.navMsgsAfterPadAction, ['navigateArtist']);
+    assert.equal(popoutSquareSplit.customResult.titleCenterId, 'trackTitle');
+    assert.deepEqual(popoutSquareSplit.customResult.navMsgsAfterTitleAction, ['navigateArtist', 'navigateAlbum']);
+    captures.push({
+      title: 'Popout Square Split (920x920)',
+      meta: `a->s ${popoutSquareSplit.metrics.albumToStarsGap}px | p->tl ${popoutSquareSplit.metrics.pillToTimelineGap}px`,
+      screenshotBase64: popoutSquareSplit.screenshotBase64,
+    });
+
+    const popoutMinSplit = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 820, height: 480 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 7,
+      capture: false,
+    });
+    assert.equal(popoutMinSplit.errors.length, 0);
+    assert.equal(popoutMinSplit.metrics.popoutSplitActive, true);
+    assert.ok(popoutMinSplit.metrics.scrollHeight <= popoutMinSplit.metrics.clientHeight, 'Minimum split view (820x480) overflowed vertically');
+    assert.ok(popoutMinSplit.metrics.scrollWidth <= popoutMinSplit.metrics.clientWidth, 'Minimum split view (820x480) overflowed horizontally');
+
+    // Single-column tall popout (735 x 920): toggling Queue must NOT shift bottom playback bar or progress bar
+    const popoutSingleQueueStable = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 735, height: 920 },
+      theme: 'dark',
+      background: 'blur',
+      ratingMode: 'half_stars',
+      userRating: 5,
+      capture: true,
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const controls = document.querySelector('.single-row-controls');
+        const btnQueue = document.getElementById('btnQueue');
+        const pill = document.getElementById('qualityPillRow');
+        const timeline = document.querySelector('.timeline-section');
+        const beforeControlsTop = Math.round(controls.getBoundingClientRect().top);
+        const beforeControlsBottom = Math.round(controls.getBoundingClientRect().bottom);
+        const beforeBtnQueueTop = Math.round(btnQueue.getBoundingClientRect().top);
+        const beforeTimelineTop = Math.round(timeline.getBoundingClientRect().top);
+        const pillToTimelineGap = Math.round(timeline.getBoundingClientRect().top - pill.getBoundingClientRect().bottom);
+
+        btnQueue.click();
+        await sleep(60);
+        const queueVisible = !document.getElementById('tabQueuePanel')?.classList.contains('hidden');
+        const queueControlsTop = Math.round(controls.getBoundingClientRect().top);
+        const queueControlsBottom = Math.round(controls.getBoundingClientRect().bottom);
+        const queueBtnQueueTop = Math.round(btnQueue.getBoundingClientRect().top);
+
+        btnQueue.click();
+        await sleep(60);
+        const restoredControlsTop = Math.round(controls.getBoundingClientRect().top);
+
+        return {
+          beforeControlsTop,
+          beforeControlsBottom,
+          beforeBtnQueueTop,
+          beforeTimelineTop,
+          pillToTimelineGap,
+          queueVisible,
+          queueControlsTop,
+          queueControlsBottom,
+          queueBtnQueueTop,
+          restoredControlsTop,
+        };
+      })()`,
+    });
+    assert.equal(popoutSingleQueueStable.errors.length, 0);
+    assert.equal(popoutSingleQueueStable.metrics.popoutSplitActive, false, '735x920 should remain single-column');
+    assert.equal(popoutSingleQueueStable.customResult.queueVisible, true, 'Queue toggle should open Queue panel');
+    assert.ok(popoutSingleQueueStable.metrics.artworkBottomGap <= 32, `Single-column tall artwork drifted from title (${popoutSingleQueueStable.metrics.artworkBottomGap}px)`);
+    assert.ok(popoutSingleQueueStable.metrics.albumToStarsGap >= 8 && popoutSingleQueueStable.metrics.pillToTimelineGap >= 8, `Single-column tall vertical gaps collapsed (${popoutSingleQueueStable.metrics.albumToStarsGap}, ${popoutSingleQueueStable.metrics.pillToTimelineGap})`);
+    assert.ok(Math.abs(popoutSingleQueueStable.metrics.albumToStarsGap - popoutSingleQueueStable.metrics.pillToTimelineGap) <= 16, `Single-column tall spacing unbalanced (${popoutSingleQueueStable.metrics.albumToStarsGap} vs ${popoutSingleQueueStable.metrics.pillToTimelineGap})`);
+    assert.ok(popoutSingleQueueStable.metrics.timelineToControlsGap <= 48, `Single-column tall timeline-to-controls gap too big (${popoutSingleQueueStable.metrics.timelineToControlsGap}px)`);
+    assert.ok(
+      Math.abs(popoutSingleQueueStable.customResult.queueControlsTop - popoutSingleQueueStable.customResult.beforeControlsTop) <= 1,
+      `Bottom controls shifted on Queue open (${popoutSingleQueueStable.customResult.beforeControlsTop} -> ${popoutSingleQueueStable.customResult.queueControlsTop})`
+    );
+    assert.ok(
+      Math.abs(popoutSingleQueueStable.customResult.queueBtnQueueTop - popoutSingleQueueStable.customResult.beforeBtnQueueTop) <= 1,
+      `Queue button shifted under cursor (${popoutSingleQueueStable.customResult.beforeBtnQueueTop} -> ${popoutSingleQueueStable.customResult.queueBtnQueueTop})`
+    );
+    assert.ok(
+      Math.abs(popoutSingleQueueStable.customResult.restoredControlsTop - popoutSingleQueueStable.customResult.beforeControlsTop) <= 1,
+      `Bottom controls shifted on Queue close (${popoutSingleQueueStable.customResult.beforeControlsTop} -> ${popoutSingleQueueStable.customResult.restoredControlsTop})`
+    );
+    captures.push({
+      title: 'Popout Single Tall (735x920)',
+      meta: `a->s ${popoutSingleQueueStable.metrics.albumToStarsGap}px | p->tl ${popoutSingleQueueStable.customResult.pillToTimelineGap}px | shift ${popoutSingleQueueStable.customResult.queueControlsTop - popoutSingleQueueStable.customResult.beforeControlsTop}px`,
+      screenshotBase64: popoutSingleQueueStable.screenshotBase64,
+    });
+
+    // Overflowing metadata title still triggers marquee bounce cleanly with padding-aware overflow math
+    const longTitleRes = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'blur',
+      title: 'A Very Long Track Title That Exceeds Popup Width Cleanly',
+      artist: 'Short',
+      album: 'Album',
+      customScript: `(() => {
+        const metaRect = document.querySelector('.meta-details').getBoundingClientRect();
+        const titleEl = document.getElementById('trackTitle');
+        const artistEl = document.getElementById('trackArtist');
+        return {
+          titleBouncing: titleEl.classList.contains('is-bouncing'),
+          titleWidth: Math.round(titleEl.getBoundingClientRect().width),
+          metaWidth: Math.round(metaRect.width),
+          artistWidth: Math.round(artistEl.getBoundingClientRect().width),
+        };
+      })()`,
+    });
+    assert.equal(longTitleRes.errors.length, 0);
+    assert.equal(longTitleRes.customResult.titleBouncing, true, 'Overflowing trackTitle should still enable bouncing');
+    assert.ok(longTitleRes.customResult.titleWidth <= longTitleRes.customResult.metaWidth + 1, 'Overflowing trackTitle should stay bounded to meta-details width');
+    assert.ok(longTitleRes.customResult.artistWidth < 100, 'Short artist below long title should still keep compact hitbox');
+
+    // Paused overflowing metadata stays static with ellipsis, bounces on hover, and stops on mouseleave
+    const pausedLongTitleRes = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'blur',
+      isPlaying: false,
+      title: 'A Very Long Track Title That Exceeds Popup Width Cleanly',
+      artist: 'Short',
+      album: 'Album',
+      customScript: `(() => {
+        const titleEl = document.getElementById('trackTitle');
+        const inner = titleEl.querySelector('.meta-scroll-inner');
+        const initialBouncing = titleEl.classList.contains('is-bouncing');
+        const initialEllipsis = getComputedStyle(inner).textOverflow;
+        const initialAnims = inner.getAnimations().length;
+
+        titleEl.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
+        const hoverBouncing = titleEl.classList.contains('is-bouncing');
+        const hoverAnims = inner.getAnimations().length;
+        const hoverTime = hoverAnims ? Math.round(inner.getAnimations()[0].currentTime || 0) : -1;
+
+        titleEl.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+        const leaveBouncing = titleEl.classList.contains('is-bouncing');
+        const leaveAnims = inner.getAnimations().length;
+
+        return {
+          initialBouncing,
+          initialEllipsis,
+          initialAnims,
+          hoverBouncing,
+          hoverAnims,
+          hoverTime,
+          leaveBouncing,
+          leaveAnims,
+        };
+      })()`,
+    });
+    assert.equal(pausedLongTitleRes.errors.length, 0);
+    assert.equal(pausedLongTitleRes.customResult.initialBouncing, false, 'Paused overflowing trackTitle should not bounce initially');
+    assert.equal(pausedLongTitleRes.customResult.initialEllipsis, 'ellipsis', 'Paused overflowing trackTitle should show ellipsis');
+    assert.equal(pausedLongTitleRes.customResult.initialAnims, 0, 'Paused overflowing trackTitle should have no active animations');
+    assert.equal(pausedLongTitleRes.customResult.hoverBouncing, true, 'Paused overflowing trackTitle should bounce on hover');
+    assert.equal(pausedLongTitleRes.customResult.hoverAnims, 1, 'Hovering paused trackTitle should start bounce animation');
+    assert.ok(pausedLongTitleRes.customResult.hoverTime >= 2100, 'Hovering paused trackTitle should skip long initial dwell');
+    assert.equal(pausedLongTitleRes.customResult.leaveBouncing, false, 'Leaving paused trackTitle should stop bouncing');
+    assert.equal(pausedLongTitleRes.customResult.leaveAnims, 0, 'Leaving paused trackTitle should cancel animations');
 
     // 12. Options Page full 4-tab walkthrough, live preview updates, legacy server backfill & About links
     const optionsView = await runScenario(cdp, baseUrl, {
@@ -1386,6 +1655,39 @@ async function main() {
         await waitFor(() => document.querySelector('#customServerList .disabled-tag')?.textContent === 'Disabled');
         const legacyDisabledText = document.querySelector('#customServerList .disabled-tag')?.textContent || '';
 
+        // Rename built-in app.plex.tv (including Escape cancel, Save, and Live Preview sync)
+        document.querySelector('#builtinServerRow .btn-rename-server')?.click();
+        await waitFor(() => Boolean(document.querySelector('#builtinServerRow .server-rename-input')));
+        const builtinEscInput = document.querySelector('#builtinServerRow .server-rename-input');
+        builtinEscInput.value = 'Should Not Save';
+        builtinEscInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        await waitFor(() => !document.querySelector('#builtinServerRow .server-rename-input'));
+        const builtinNameAfterEsc = document.querySelector('#builtinServerRow .server-name')?.textContent || '';
+
+        document.querySelector('#builtinServerRow .btn-rename-server')?.click();
+        await waitFor(() => Boolean(document.querySelector('#builtinServerRow .server-rename-input')));
+        const builtinInput = document.querySelector('#builtinServerRow .server-rename-input');
+        builtinInput.value = 'Cloud Plex';
+        document.querySelector('#builtinServerRow .server-rename-form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await waitFor(() => document.querySelector('#builtinServerRow .server-name')?.textContent === 'Cloud Plex');
+        const builtinRenamedText = document.querySelector('#builtinServerRow .server-name')?.textContent || '';
+        const previewConnLabelText = document.getElementById('previewConnLabel')?.textContent || '';
+
+        // Rename custom server and reset back to default
+        document.querySelector('#customServerList .btn-rename-server')?.click();
+        await waitFor(() => Boolean(document.querySelector('#customServerList .server-rename-input')));
+        const customInput = document.querySelector('#customServerList .server-rename-input');
+        customInput.value = 'Home NAS';
+        document.querySelector('#customServerList .server-rename-form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await waitFor(() => document.querySelector('#customServerList .server-name')?.textContent === 'Home NAS');
+        const customRenamedText = document.querySelector('#customServerList .server-name')?.textContent || '';
+
+        document.querySelector('#customServerList .btn-rename-server')?.click();
+        await waitFor(() => Boolean(document.querySelector('#customServerList .server-rename-reset')));
+        document.querySelector('#customServerList .server-rename-reset')?.click();
+        await waitFor(() => (document.querySelector('#customServerList .server-name')?.textContent || '').includes('192.168.1.50'));
+        const customResetText = document.querySelector('#customServerList .server-name')?.textContent || '';
+
         document.querySelector('.nav-item[data-tab="about"]')?.click();
         await sleep(60);
         const aboutVisible = !document.getElementById('section-about')?.classList.contains('hidden');
@@ -1413,6 +1715,11 @@ async function main() {
           customServerRows,
           firstServerPattern,
           legacyDisabledText,
+          builtinNameAfterEsc,
+          builtinRenamedText,
+          previewConnLabelText,
+          customRenamedText,
+          customResetText,
           aboutVisible,
         };
       })()`,
@@ -1446,7 +1753,62 @@ async function main() {
     assert.equal(optionsView.customResult.serverCountText, '2 Servers', `Unexpected server count: ${optionsView.customResult.serverCountText}`);
     assert.ok(optionsView.customResult.firstServerPattern.includes('http://192.168.1.50/*'), 'Backfilled server pattern missing');
     assert.equal(optionsView.customResult.legacyDisabledText, 'Disabled', 'Toggling backfilled legacy server should persist Disabled state');
+    assert.equal(optionsView.customResult.builtinNameAfterEsc, 'Plex Web (app.plex.tv)', 'Escape should cancel built-in server rename without saving');
+    assert.equal(optionsView.customResult.builtinRenamedText, 'Cloud Plex', 'Built-in app.plex.tv should rename inline');
+    assert.equal(optionsView.customResult.previewConnLabelText, 'Cloud Plex', 'Live preview connection pill should reflect renamed built-in server');
+    assert.equal(optionsView.customResult.customRenamedText, 'Home NAS', 'Custom server should rename inline');
+    assert.ok(optionsView.customResult.customResetText.includes('192.168.1.50'), 'Reset should restore default custom server name');
     assert.equal(optionsView.customResult.aboutVisible, true, 'About tab should become visible when clicked');
+
+    // 12b. Flyout green connection pill renders custom server names for both app.plex.tv and custom/long URLs
+    const renamedBuiltinPopup = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'blur',
+      builtinServerName: 'Cloud Plex',
+    });
+    assert.equal(renamedBuiltinPopup.errors.length, 0);
+    assert.equal(renamedBuiltinPopup.metrics.connectionLabel, 'Cloud Plex');
+    assert.ok(renamedBuiltinPopup.metrics.connectionTitle.includes('app.plex.tv'));
+
+    const renamedCustomPopup = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'blur',
+      activeTabUrl: 'http://192.168.100.200:32400/web/index.html#!/',
+      customServers: [
+        {
+          id: 'srv_long',
+          pattern: 'http://192.168.100.200/*',
+          displayName: '192.168.100.200:32400',
+          displayUrl: 'http://192.168.100.200:32400/web',
+          customName: 'Home NAS',
+          enabled: true,
+        },
+      ],
+    });
+    assert.equal(renamedCustomPopup.errors.length, 0);
+    assert.equal(renamedCustomPopup.metrics.connectionLabel, 'Home NAS');
+    assert.ok(renamedCustomPopup.metrics.connectionTitle.includes('192.168.100.200:32400'));
+    assert.ok(renamedCustomPopup.metrics.headerOptionsRect.right <= renamedCustomPopup.metrics.bodyWidth, 'Header options button clipped with custom server pill');
+
+    const longCustomPopup = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'blur',
+      activeTabUrl: 'http://192.168.100.200:32400/web/index.html#!/',
+      customServers: [
+        {
+          id: 'srv_very_long',
+          pattern: 'http://192.168.100.200/*',
+          displayName: '192.168.100.200:32400',
+          displayUrl: 'http://192.168.100.200:32400/web',
+          customName: 'My Extremely Long Plex Media Server Label',
+          enabled: true,
+        },
+      ],
+    });
+    assert.equal(longCustomPopup.errors.length, 0);
+    assert.equal(longCustomPopup.metrics.connectionLabel, 'My Extremely Long Plex Media Server Label');
+    assert.equal(longCustomPopup.metrics.headerOptionsRect.width, baseline.metrics.headerOptionsRect.width, 'Long server label should truncate inside pill without shrinking header icon buttons');
+    assert.ok(longCustomPopup.metrics.headerOptionsRect.right <= longCustomPopup.metrics.bodyWidth, 'Header options button clipped with long server pill');
 
     // Lossy Audio-only Quality Pill check (codec + bitrate only, kbps casing)
     const lossyAudioRes = await runScenario(cdp, baseUrl, {
@@ -1743,7 +2105,146 @@ async function main() {
     assert.equal(cacheAndEnrichRes.customResult.titleBefore, 'Unknown Track');
     assert.equal(cacheAndEnrichRes.customResult.titleAfter, 'Enriched Track Title', 'Queue DOM should re-render when metadata is enriched for existing playQueueItemID');
 
-    console.log('ALL 21 UI CHECKS PASSED');
+    // 18. Play Queue auto-scroll follows track changes in Dual-Pane Popout & Single-Pane Queue view unless filtering
+    const dualQueueScrollRes = await runScenario(cdp, baseUrl, {
+      popout: true,
+      viewport: { width: 1100, height: 780 },
+      theme: 'dark',
+      background: 'solid',
+      queueCount: 35,
+      queueSelectedItemId: 1001,
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const queueList = document.getElementById('queueList');
+        const isRowInView = (id) => {
+          const row = queueList?.querySelector('.queue-item[data-item-id="' + id + '"]');
+          if (!row || !queueList) return false;
+          const lr = queueList.getBoundingClientRect();
+          const rr = row.getBoundingClientRect();
+          return rr.top >= lr.top - 2 && rr.bottom <= lr.bottom + 2;
+        };
+        const emitQueue = (items, selectedItemID, totalCount = 60) => {
+          for (const fn of window.__mockRuntimeMessageListeners || []) {
+            fn(
+              {
+                type: 'PLEX_QUEUE_UPDATE',
+                queue: {
+                  playQueueID: 1,
+                  playQueueTitle: 'Play Queue',
+                  selectedItemID,
+                  totalCount,
+                  shuffled: false,
+                  items,
+                },
+              },
+              { tab: { id: 101 } }
+            );
+          }
+        };
+
+        await sleep(160);
+        const initialInView = isRowInView(1001);
+        const baseItems = Array.from({ length: 35 }, (_, idx) => ({
+          playQueueItemID: 1000 + idx,
+          title: 'Queue Track ' + (idx + 1),
+          artist: 'Artist Name',
+          album: 'Album Name',
+          duration: 120 + idx,
+          artworkUrl: '',
+        }));
+        emitQueue(baseItems, 1024);
+        await sleep(500);
+        const afterFastPathInView = isRowInView(1024);
+        const afterFastPathScrollTop = queueList.scrollTop;
+
+        const shiftedItems = Array.from({ length: 35 }, (_, idx) => ({
+          playQueueItemID: 1014 + idx,
+          title: 'Queue Track ' + (idx + 15),
+          artist: 'Artist Name',
+          album: 'Album Name',
+          duration: 120 + idx,
+          artworkUrl: '',
+        }));
+        emitQueue(shiftedItems, 1024);
+        await sleep(140);
+        const afterShiftInView = isRowInView(1024);
+
+        const filterInput = document.getElementById('queueFilterInput');
+        filterInput.value = 'Queue Track 3';
+        filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+        queueList.scrollTop = 0;
+        await sleep(40);
+        const scrollTopBeforeFilteredChange = queueList.scrollTop;
+        emitQueue(shiftedItems, 1031);
+        await sleep(160);
+        const scrollTopDuringFilter = queueList.scrollTop;
+
+        return {
+          initialInView,
+          afterFastPathInView,
+          afterFastPathScrollTop,
+          afterShiftInView,
+          scrollTopBeforeFilteredChange,
+          scrollTopDuringFilter,
+        };
+      })()`,
+    });
+    assert.equal(dualQueueScrollRes.errors.length, 0, `Dual queue scroll errors: ${dualQueueScrollRes.errors.join('; ')}`);
+    assert.equal(dualQueueScrollRes.customResult.initialInView, true);
+    assert.equal(dualQueueScrollRes.customResult.afterFastPathInView, true, 'Track switch via media key / fast path should scroll active queue row into view');
+    assert.ok(dualQueueScrollRes.customResult.afterFastPathScrollTop > 100, 'Queue container should have scrolled down to center row 1024');
+    assert.equal(dualQueueScrollRes.customResult.afterShiftInView, true, 'Shifted /playQueues window should keep active row centered in view');
+    assert.equal(dualQueueScrollRes.customResult.scrollTopDuringFilter, dualQueueScrollRes.customResult.scrollTopBeforeFilteredChange, 'Active queue filter should suppress auto-scrolling');
+
+    const singlePaneFlushScrollRes = await runScenario(cdp, baseUrl, {
+      theme: 'dark',
+      background: 'solid',
+      queueCount: 35,
+      queueSelectedItemId: 1001,
+      customScript: `(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const items = Array.from({ length: 35 }, (_, idx) => ({
+          playQueueItemID: 1000 + idx,
+          title: 'Queue Track ' + (idx + 1),
+          artist: 'Artist Name',
+          album: 'Album Name',
+          duration: 120 + idx,
+          artworkUrl: '',
+        }));
+        for (const fn of window.__mockRuntimeMessageListeners || []) {
+          fn(
+            {
+              type: 'PLEX_QUEUE_UPDATE',
+              queue: {
+                playQueueID: 1,
+                playQueueTitle: 'Play Queue',
+                selectedItemID: 1026,
+                totalCount: 35,
+                shuffled: false,
+                items,
+              },
+            },
+            { tab: { id: 101 } }
+          );
+        }
+        await sleep(40);
+        document.getElementById('btnQueue')?.click();
+        await sleep(420);
+        const queueList = document.getElementById('queueList');
+        const activeRow = queueList?.querySelector('.queue-item[data-item-id="1026"]');
+        const lr = queueList.getBoundingClientRect();
+        const rr = activeRow?.getBoundingClientRect();
+        return {
+          hasActiveRow: Boolean(activeRow && activeRow.classList.contains('active')),
+          inView: Boolean(rr && rr.top >= lr.top - 2 && rr.bottom <= lr.bottom + 2),
+        };
+      })()`,
+    });
+    assert.equal(singlePaneFlushScrollRes.errors.length, 0, `Single-pane queue flush errors: ${singlePaneFlushScrollRes.errors.join('; ')}`);
+    assert.equal(singlePaneFlushScrollRes.customResult.hasActiveRow, true);
+    assert.equal(singlePaneFlushScrollRes.customResult.inView, true, 'Switching to Single-Pane Queue tab after buffered track skip should scroll active row into view');
+
+    console.log('ALL 26 UI CHECKS PASSED');
     console.log(`- Baseline Popup: ${baseline.metrics.bodyWidth}x${baseline.metrics.bodyHeight} (art ${baseline.metrics.artworkWidth}x${baseline.metrics.artworkHeight})`);
     console.log(`- Popout Default: art ${popoutDefault.metrics.artworkWidth}x${popoutDefault.metrics.artworkHeight}, Compact: art ${popoutSmall.metrics.artworkWidth}, Large: art ${popoutLarge.metrics.artworkWidth}, Tiny: ${popoutTinySquare.metrics.artworkWidth}, Horiz: ${popoutHorizontalMini.metrics.artworkWidth}, Strip: ${popoutStrip.metrics.artworkWidth}`);
     console.log(`- Queue Height: ${queueView.metrics.bodyHeight}px | Empty Height: ${emptyView.metrics.bodyHeight}px | Banner Height: ${bannerView.metrics.bodyHeight}px`);

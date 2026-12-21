@@ -23,7 +23,7 @@
           </svg>
           <div class="brand-text">
             <h2>Playkeys</h2>
-            <span class="version-tag">for Plex Web &bull; v1.7.3</span>
+            <span class="version-tag">for Plex Web &bull; v1.8.0</span>
           </div>
         </div>
       </div>
@@ -79,7 +79,7 @@
                 <span class="preview-conn-pill">
                   <span class="preview-conn-badge">
                     <span class="preview-conn-dot"></span>
-                    <span>app.plex.tv</span>
+                    <span id="previewConnLabel" class="preview-conn-label">app.plex.tv</span>
                   </span>
                   <span class="preview-conn-chevron">
                     <svg viewBox="0 0 24 24" width="9" height="9" fill="currentColor">
@@ -243,7 +243,7 @@
                   checked
                   aria-label="Enable Plex Web (app.plex.tv)"
                 />
-                <div class="server-info">
+                <div id="builtinServerInfo" class="server-info">
                   <div class="server-name">Plex Web (app.plex.tv)</div>
                   <div class="server-pattern">https://app.plex.tv/*</div>
                 </div>

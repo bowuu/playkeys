@@ -9,7 +9,9 @@ import {
   backfillLegacyServers,
   formatHostDisplay,
   getPatternPermissionMap,
+  normalizeServerCustomName,
   normalizeServerInput,
+  resolveServerDisplayLabel,
   saveCustomServer
 } from '../shared/servers.js';
 import {
@@ -275,10 +277,20 @@ document.addEventListener('DOMContentLoaded', () => {
   let detectedTab = null;
   let availablePlexTabs = [];
   let pinnedTabId = null;
+  let serverDisplayConfig = {
+    customServers: [],
+    customOrigins: [],
+    builtinServerName: ''
+  };
   let launchableServers = [
-    { id: 'builtin', name: 'Plex Web', host: 'app.plex.tv', url: 'https://app.plex.tv/desktop' }
+    { id: 'builtin', name: 'Plex Web', hasCustomName: false, host: 'app.plex.tv', url: 'https://app.plex.tv/desktop' }
   ];
   let defaultLaunchServer = launchableServers[0];
+  let launchableServersReady = Promise.resolve();
+
+  function getServerDisplayLabel(url) {
+    return resolveServerDisplayLabel(url, serverDisplayConfig);
+  }
   let isUserScrubbing = false;
   let isPointerScrubbing = false;
   let lastPointerScrubEndAt = 0;
@@ -307,7 +319,10 @@ document.addEventListener('DOMContentLoaded', () => {
   let lastRenderedQueueKey = '';
   let lastRenderedItemsKey = '';
   let lastRenderedPlayQueueId = null;
+  let lastRenderedSelectedItemID = null;
   let lastRenderedHighlightUnknown = highlightUnknownTracks;
+  let lastAutoScrollTargetId = null;
+  let lastAutoScrollAt = 0;
   let queueRenderTaskId = 0;
   let queueLoadPromise = null;
   let queueLoadTabId = null;
@@ -751,28 +766,67 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
+   * Stop and reset any active ping-pong scroll animation on a metadata line
+   */
+  function stopMetaBounce(el) {
+    if (!el) return;
+    if (el._bounceAnim) {
+      el._bounceAnim.cancel();
+      el._bounceAnim = null;
+    }
+    el._bounceText = '';
+    el._bounceScrollDist = 0;
+    el.classList.remove('is-bouncing');
+  }
+
+  /**
    * Measure and apply constant-speed ping-pong scroll animation if a metadata line overflows
+   * while playing (or while hovered during pause).
    */
   function updateMetaBounce(el) {
     if (!el) return;
     const inner = el.querySelector('.meta-scroll-inner');
     if (!inner) return;
     const text = el.dataset.metaText || '';
+    const isPlaying = Boolean(currentState && currentState.isPlaying);
+    const isHovered = Boolean(el._metaHovered || el.matches?.(':hover'));
 
-    if (el._bounceAnim) {
-      el._bounceAnim.cancel();
-      el._bounceAnim = null;
+    if (!text || el.clientWidth <= 0 || prefersReducedMotion.matches || (!isPlaying && !isHovered)) {
+      stopMetaBounce(el);
+      return;
     }
-    el.classList.remove('is-bouncing');
 
-    if (!text || el.clientWidth <= 0 || prefersReducedMotion.matches) return;
-    const rawOverflow = Math.ceil(inner.scrollWidth - el.clientWidth);
-    if (rawOverflow <= 2) return;
+    const cs = getComputedStyle(el);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const visibleWidth = el.clientWidth - padX;
+    if (visibleWidth <= 0) {
+      stopMetaBounce(el);
+      return;
+    }
+    const rawOverflow = Math.ceil(inner.scrollWidth - visibleWidth);
+    if (rawOverflow <= 2) {
+      stopMetaBounce(el);
+      return;
+    }
 
+    if (
+      el._bounceAnim &&
+      el._bounceText === text &&
+      el._bounceScrollDist === rawOverflow &&
+      el.classList.contains('is-bouncing')
+    ) {
+      return;
+    }
+
+    stopMetaBounce(el);
     el.classList.add('is-bouncing');
-    const scrollDist = rawOverflow + 12;
+    el._bounceText = text;
+    el._bounceScrollDist = rawOverflow;
+
+    const scrollDist = rawOverflow;
     const speedPxPerSec = 32;
-    const pauseMs = 1400;
+    const pauseMs = 2400;
+    const hoverStartDelayMs = 250;
     const travelMs = Math.max(1000, Math.round((scrollDist / speedPxPerSec) * 1000));
     const totalMs = pauseMs * 2 + travelMs * 2;
 
@@ -791,6 +845,9 @@ document.addEventListener('DOMContentLoaded', () => {
           easing: 'linear'
         }
       );
+      if (!isPlaying && isHovered && 'currentTime' in el._bounceAnim) {
+        el._bounceAnim.currentTime = Math.max(0, pauseMs - hoverStartDelayMs);
+      }
     }
   }
 
@@ -798,6 +855,12 @@ document.addEventListener('DOMContentLoaded', () => {
     updateMetaBounce(trackTitle);
     updateMetaBounce(trackArtist);
     updateMetaBounce(trackAlbum);
+  }
+
+  function stopAllMetaBounces() {
+    stopMetaBounce(trackTitle);
+    stopMetaBounce(trackArtist);
+    stopMetaBounce(trackAlbum);
   }
 
   function setPillFields(pillEl, parts = []) {
@@ -833,8 +896,38 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   let setTabSwitcherOpen = () => {};
+  let refreshTabSwitcherIfOpen = () => {};
   let setVolumePopoverOpen = () => {};
   let setLaunchMenuOpen = () => {};
+
+  function renderHeaderConnection() {
+    if (!activeTab) return;
+    const hostDisplay = formatHostDisplay(activeTab.url);
+    const serverLabel = getServerDisplayLabel(activeTab.url);
+    const isPinnedTab = Boolean(pinnedTabId !== null && pinnedTabId === activeTab.id);
+
+    const canSwitchTabs = availablePlexTabs.length > 1;
+    if (connectionPillGroup) {
+      connectionPillGroup.className = `connection-pill-group connected${canSwitchTabs ? ' has-switcher' : ''}`;
+    }
+    connectionBadge.className = 'connection-badge is-focusable';
+    connectionBadge.querySelector('.status-label').textContent = serverLabel;
+    if (pinnedBadgeIcon) pinnedBadgeIcon.classList.toggle('hidden', !isPinnedTab);
+    const hostSummary = serverLabel !== hostDisplay ? `${serverLabel} (${hostDisplay})` : hostDisplay;
+    connectionBadge.title = isPinnedTab
+      ? `${hostSummary} (Pinned) — Focus active Plex tab`
+      : `${hostSummary} — Focus active Plex tab`;
+    if (btnTabSwitcher) {
+      btnTabSwitcher.classList.toggle('hidden', !canSwitchTabs);
+    }
+    if (!canSwitchTabs && tabSwitcherPopover && !tabSwitcherPopover.classList.contains('hidden')) {
+      tabSwitcherPopover.classList.add('hidden');
+      if (btnTabSwitcher) {
+        btnTabSwitcher.classList.remove('active');
+        btnTabSwitcher.setAttribute('aria-expanded', 'false');
+      }
+    }
+  }
 
   /**
    * Render state into UI
@@ -859,6 +952,10 @@ document.addEventListener('DOMContentLoaded', () => {
         pendingQueueRender = false;
         lastRenderedQueueKey = '';
         lastRenderedItemsKey = '';
+        lastRenderedPlayQueueId = null;
+        lastRenderedSelectedItemID = null;
+        lastAutoScrollTargetId = null;
+        lastAutoScrollAt = 0;
         if (queueFilterQuery || (queueFilterInput && queueFilterInput.value)) {
           queueFilterQuery = '';
           if (queueFilterInput) queueFilterInput.value = '';
@@ -892,6 +989,7 @@ document.addEventListener('DOMContentLoaded', () => {
       lastTimelineTimestamp = 0;
       wasActivelyPlaying = false;
       stopTimelineInterpolation();
+      stopAllMetaBounces();
       setVolumePopoverOpen(false);
       playerCard.classList.add('hidden');
       emptyState.classList.remove('hidden');
@@ -914,29 +1012,7 @@ document.addEventListener('DOMContentLoaded', () => {
     playerCard.classList.remove('hidden');
     emptyState.classList.add('hidden');
 
-    const hostDisplay = formatHostDisplay(tab.url);
-    const isPinnedTab = Boolean(pinnedTabId !== null && pinnedTabId === tab.id);
-
-    const canSwitchTabs = availablePlexTabs.length > 1;
-    if (connectionPillGroup) {
-      connectionPillGroup.className = `connection-pill-group connected${canSwitchTabs ? ' has-switcher' : ''}`;
-    }
-    connectionBadge.className = 'connection-badge is-focusable';
-    connectionBadge.querySelector('.status-label').textContent = hostDisplay;
-    if (pinnedBadgeIcon) pinnedBadgeIcon.classList.toggle('hidden', !isPinnedTab);
-    connectionBadge.title = isPinnedTab
-      ? `${hostDisplay} (Pinned) — Focus active Plex tab`
-      : `${hostDisplay} — Focus active Plex tab`;
-    if (btnTabSwitcher) {
-      btnTabSwitcher.classList.toggle('hidden', !canSwitchTabs);
-    }
-    if (!canSwitchTabs && tabSwitcherPopover && !tabSwitcherPopover.classList.contains('hidden')) {
-      tabSwitcherPopover.classList.add('hidden');
-      if (btnTabSwitcher) {
-        btnTabSwitcher.classList.remove('active');
-        btnTabSwitcher.setAttribute('aria-expanded', 'false');
-      }
-    }
+    renderHeaderConnection();
 
     /**
      * Update a metadata line and enable ping-pong bounce only when it overflows.
@@ -955,7 +1031,6 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       inner.textContent = nextText;
-      updateMetaBounce(el);
     };
 
     if (!state) {
@@ -965,6 +1040,7 @@ document.addEventListener('DOMContentLoaded', () => {
       setMetaLine(trackTitle, 'Plex Connected');
       setMetaLine(trackArtist, 'Waiting for media to play...');
       setMetaLine(trackAlbum, '');
+      refreshAllMetaBounces();
       setMetaNavAttrs(trackTitle, false);
       setMetaNavAttrs(trackArtist, false);
       setMetaNavAttrs(trackAlbum, false);
@@ -989,6 +1065,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setMetaLine(trackTitle, state.title || (state.hasMedia ? 'Plex Playback' : 'Idle'));
     setMetaLine(trackArtist, state.artist || (state.isPlaying ? 'Now Playing' : 'Plex Player'));
     setMetaLine(trackAlbum, state.album || '');
+    refreshAllMetaBounces();
 
     const isMovie =
       state.mediaType === 'movie' || (state.mediaType === 'video' && !state.album);
@@ -1163,7 +1240,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     };
 
-    let [response] = await Promise.all([fetchActiveTab(), popoutSplitReady]);
+    let [response] = await Promise.all([fetchActiveTab(), popoutSplitReady, launchableServersReady]);
     if (!response) {
       await new Promise((r) => setTimeout(r, 60));
       response = await fetchActiveTab();
@@ -1577,7 +1654,8 @@ document.addEventListener('DOMContentLoaded', () => {
         await saveCustomServer(normalized);
         await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
         unconfiguredBanner.classList.add('hidden');
-        await loadLaunchableServers();
+        launchableServersReady = loadLaunchableServers();
+        await launchableServersReady;
         await refreshActiveTab();
       }
     } catch (err) {
@@ -1689,14 +1767,19 @@ document.addEventListener('DOMContentLoaded', () => {
         textWrap.className = 'tab-switcher-text';
 
         const host = formatHostDisplay(t.url);
+        const serverLabel = getServerDisplayLabel(t.url);
 
         const primary = document.createElement('span');
         primary.className = 'tab-switcher-primary';
-        primary.textContent = t.trackTitle || host;
+        primary.textContent = t.trackTitle || serverLabel;
 
         const secondary = document.createElement('span');
         secondary.className = 'tab-switcher-secondary';
-        secondary.textContent = t.trackTitle ? `${host}${t.artist ? ` • ${t.artist}` : ''}` : t.title;
+        secondary.textContent = t.trackTitle
+          ? `${serverLabel}${t.artist ? ` • ${t.artist}` : ''}`
+          : serverLabel !== host
+            ? `${host} • ${t.title}`
+            : t.title;
 
         textWrap.appendChild(primary);
         textWrap.appendChild(secondary);
@@ -1739,6 +1822,12 @@ document.addEventListener('DOMContentLoaded', () => {
           await refreshActiveTab(true);
         });
         tabSwitcherPopover.appendChild(autoBtn);
+      }
+    };
+
+    refreshTabSwitcherIfOpen = () => {
+      if (!tabSwitcherPopover.classList.contains('hidden')) {
+        renderTabSwitcherList();
       }
     };
 
@@ -1834,6 +1923,7 @@ document.addEventListener('DOMContentLoaded', () => {
           detectedTab,
           plexTabs: availablePlexTabs,
           pinnedTabId,
+          serverDisplayConfig,
           ratingMode,
           progressBarStyle,
           timestamp: Date.now()
@@ -1909,7 +1999,11 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderLaunchServers() {
     if (!openPlexWebBtn) return;
     const isBuiltin = defaultLaunchServer.id === 'builtin';
-    openPlexWebBtn.textContent = isBuiltin ? 'Open Plex Web' : 'Open Custom Plex';
+    openPlexWebBtn.textContent = defaultLaunchServer.hasCustomName
+      ? `Open ${defaultLaunchServer.name}`
+      : isBuiltin
+        ? 'Open Plex Web'
+        : 'Open Custom Plex';
     openPlexWebBtn.title = `Open ${defaultLaunchServer.url}`;
 
     const hasMenu = launchableServers.length > 1;
@@ -1961,9 +2055,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function loadLaunchableServers() {
-    const builtin = {
+    const fallbackBuiltin = {
       id: 'builtin',
       name: 'Plex Web',
+      hasCustomName: false,
       host: 'app.plex.tv',
       url: 'https://app.plex.tv/desktop'
     };
@@ -1973,10 +2068,23 @@ document.addEventListener('DOMContentLoaded', () => {
         customServers: [],
         customOrigins: [],
         builtinServerEnabled: true,
+        builtinServerName: '',
         defaultLaunchServerId: 'builtin'
       });
+      serverDisplayConfig = {
+        customServers: Array.isArray(data.customServers) ? data.customServers : [],
+        customOrigins: Array.isArray(data.customOrigins) ? data.customOrigins : [],
+        builtinServerName: normalizeServerCustomName(data.builtinServerName)
+      };
+
+      const builtinCustomName = serverDisplayConfig.builtinServerName;
+      const builtin = {
+        ...fallbackBuiltin,
+        name: builtinCustomName || 'Plex Web',
+        hasCustomName: Boolean(builtinCustomName)
+      };
       const builtinEnabled = data.builtinServerEnabled !== false;
-      const customList = backfillLegacyServers(data.customServers, data.customOrigins);
+      const customList = backfillLegacyServers(serverDisplayConfig.customServers, serverDisplayConfig.customOrigins);
       const enabledServers = customList.filter((srv) => srv?.pattern && srv.enabled !== false);
       const permMap = await getPatternPermissionMap(enabledServers);
       const authorized = [];
@@ -1985,24 +2093,30 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!permMap.get(srv.pattern)) continue;
         const launchUrl = srv.displayUrl || srv.pattern.replace(/\*$/, '');
         if (!/^https?:\/\//i.test(launchUrl)) continue;
+        const customName = normalizeServerCustomName(srv.customName);
         authorized.push({
           id: srv.id || srv.pattern,
-          name: srv.displayName || formatHostDisplay(launchUrl),
+          name: customName || srv.displayName || formatHostDisplay(launchUrl),
+          hasCustomName: Boolean(customName),
           host: formatHostDisplay(launchUrl),
           url: launchUrl
         });
       }
 
       const combined = builtinEnabled ? [builtin, ...authorized] : authorized;
-      launchableServers = combined.length > 0 ? combined : [builtin];
+      launchableServers = combined.length > 0 ? combined : [fallbackBuiltin];
       defaultLaunchServer =
         launchableServers.find((s) => s.id === data.defaultLaunchServerId) || launchableServers[0];
     } catch {
-      launchableServers = [builtin];
-      defaultLaunchServer = builtin;
+      launchableServers = [fallbackBuiltin];
+      defaultLaunchServer = fallbackBuiltin;
     }
 
     renderLaunchServers();
+    if (activeTab) {
+      renderHeaderConnection();
+      refreshTabSwitcherIfOpen();
+    }
   }
 
   openPlexWebBtn.addEventListener('click', () => {
@@ -2284,6 +2398,40 @@ document.addEventListener('DOMContentLoaded', () => {
   /**
    * Render Play Queue list into the Queue tab (updates active row in-place when items unchanged)
    */
+  function normalizeQueueItemId(itemId) {
+    return itemId !== null && itemId !== undefined ? String(itemId) : null;
+  }
+
+  function scrollActiveQueueRowIntoView({
+    smooth = true,
+    block = 'center',
+    clearFilter = false,
+  } = {}) {
+    if (!queueList) return null;
+    const activeRow = queueList.querySelector('.queue-item.active');
+    if (!activeRow) return null;
+
+    if (activeRow.classList.contains('hidden')) {
+      if (!clearFilter) return null;
+      if (queueFilterInput) {
+        queueFilterQuery = '';
+        queueFilterInput.value = '';
+      }
+      applyQueueFilter();
+    }
+
+    const useSmooth = smooth && !prefersReducedMotion.matches;
+    if (useSmooth) {
+      lastAutoScrollTargetId = activeRow.dataset.itemId || null;
+      lastAutoScrollAt = Date.now();
+    }
+    activeRow.scrollIntoView({
+      block,
+      behavior: useSmooth ? 'smooth' : 'auto',
+    });
+    return activeRow;
+  }
+
   function renderQueue(queue) {
     pendingQueueRender = false;
     currentQueue = queue || null;
@@ -2300,6 +2448,9 @@ document.addEventListener('DOMContentLoaded', () => {
       lastRenderedQueueKey = '';
       lastRenderedItemsKey = '';
       lastRenderedPlayQueueId = null;
+      lastRenderedSelectedItemID = null;
+      lastAutoScrollTargetId = null;
+      lastAutoScrollAt = 0;
       return;
     }
 
@@ -2324,6 +2475,10 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
+    const nextSelectedId = normalizeQueueItemId(queue.selectedItemID);
+    const selectionChanged = nextSelectedId !== lastRenderedSelectedItemID;
+    const isFiltering = Boolean(queueFilterQuery.trim());
+
     // Fast path: items didn't change, only the selected track changed — toggle active class in-place
     if (
       lastRenderedItemsKey &&
@@ -2333,19 +2488,16 @@ document.addEventListener('DOMContentLoaded', () => {
       queueList.children.length > 0
     ) {
       lastRenderedQueueKey = renderKey;
-      const targetId =
-        queue.selectedItemID !== null && queue.selectedItemID !== undefined
-          ? String(queue.selectedItemID)
-          : null;
+      lastRenderedSelectedItemID = nextSelectedId;
       queueList.querySelectorAll('.queue-item.active').forEach((el) => {
-        if (el.dataset.itemId !== targetId) {
+        if (el.dataset.itemId !== nextSelectedId) {
           el.classList.remove('active');
           el.removeAttribute('aria-current');
         }
       });
-      if (targetId) {
+      if (nextSelectedId) {
         const nextActive = queueList.querySelector(
-          `.queue-item[data-item-id="${CSS.escape(targetId)}"]`
+          `.queue-item[data-item-id="${CSS.escape(nextSelectedId)}"]`
         );
         if (nextActive) {
           nextActive.classList.add('active');
@@ -2353,27 +2505,50 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
       if (queueFilterQuery) applyQueueFilter();
+      if (selectionChanged && !isFiltering) {
+        scrollActiveQueueRowIntoView({ block: 'center', smooth: true });
+      }
       return;
     }
 
     const isInitialRender = !lastRenderedQueueKey;
+    const isNewPlayQueue = lastRenderedPlayQueueId !== null && queue.playQueueID !== lastRenderedPlayQueueId;
     const itemsChanged = Boolean(lastRenderedItemsKey) && lastRenderedItemsKey !== itemsKey;
     const prevScrollTop = queueList.scrollTop;
     const prevTargetEl =
-      itemsChanged && queue.selectedItemID !== null
-        ? queueList.querySelector(`[data-item-id="${CSS.escape(String(queue.selectedItemID))}"]`)
+      itemsChanged && nextSelectedId !== null
+        ? queueList.querySelector(`[data-item-id="${CSS.escape(nextSelectedId)}"]`)
         : null;
     const prevVisualOffset = prevTargetEl ? prevTargetEl.offsetTop - prevScrollTop : null;
+    let prevTargetInView = false;
+    if (prevTargetEl && queueList.clientHeight > 0) {
+      const listRect = queueList.getBoundingClientRect();
+      const rowRect = prevTargetEl.getBoundingClientRect();
+      if (listRect.height > 0) {
+        prevTargetInView = rowRect.bottom >= listRect.top && rowRect.top <= listRect.bottom;
+      } else {
+        prevTargetInView =
+          prevVisualOffset !== null && prevVisualOffset >= 0 && prevVisualOffset <= queueList.clientHeight;
+      }
+    }
+    const isContinuingAutoScroll =
+      !selectionChanged &&
+      !isFiltering &&
+      nextSelectedId !== null &&
+      lastAutoScrollTargetId === nextSelectedId &&
+      Date.now() - lastAutoScrollAt < 700;
+
     lastRenderedQueueKey = renderKey;
     lastRenderedItemsKey = itemsKey;
     lastRenderedPlayQueueId = queue.playQueueID;
     lastRenderedHighlightUnknown = highlightUnknownTracks;
+    lastRenderedSelectedItemID = nextSelectedId;
     const taskId = ++queueRenderTaskId;
 
     queueList.innerHTML = '';
 
     const CHUNK_SIZE = 120;
-    const shouldChunk = queue.items.length > CHUNK_SIZE && !queueFilterQuery.trim();
+    const shouldChunk = queue.items.length > CHUNK_SIZE && !isFiltering;
     const initialCount = shouldChunk ? CHUNK_SIZE : queue.items.length;
 
     const appendRange = (start, end) => {
@@ -2389,15 +2564,31 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const syncScrollPosition = () => {
       const activeRow = queueList.querySelector('.queue-item.active');
-      if (isInitialRender) {
-        if (activeRow) {
-          activeRow.scrollIntoView({ block: 'nearest' });
+      if (isInitialRender || isNewPlayQueue || selectionChanged) {
+        if (activeRow && !isFiltering) {
+          if (!isInitialRender && !isNewPlayQueue && itemsChanged) {
+            queueList.scrollTop = prevScrollTop;
+          }
+          scrollActiveQueueRowIntoView({
+            block: 'center',
+            smooth: !isInitialRender && !isNewPlayQueue,
+          });
+        } else if (itemsChanged && activeRow && prevVisualOffset !== null) {
+          queueList.scrollTop = Math.max(0, activeRow.offsetTop - prevVisualOffset);
+        } else {
+          queueList.scrollTop = prevScrollTop;
         }
       } else if (itemsChanged) {
         if (activeRow && prevVisualOffset !== null) {
           queueList.scrollTop = Math.max(0, activeRow.offsetTop - prevVisualOffset);
-        } else if (activeRow) {
-          activeRow.scrollIntoView({ block: 'nearest' });
+        }
+        if (isContinuingAutoScroll && activeRow && !isFiltering) {
+          scrollActiveQueueRowIntoView({
+            block: 'center',
+            smooth: true,
+          });
+        } else if (activeRow && prevVisualOffset === null && !isFiltering) {
+          scrollActiveQueueRowIntoView({ block: 'center', smooth: false });
         }
       } else {
         queueList.scrollTop = prevScrollTop;
@@ -2407,6 +2598,7 @@ document.addEventListener('DOMContentLoaded', () => {
     syncScrollPosition();
 
     if (shouldChunk) {
+      const initialHadActive = Boolean(queueList.querySelector('.queue-item.active'));
       let cursor = initialCount;
       const appendNextChunk = () => {
         if (taskId !== queueRenderTaskId) return;
@@ -2416,7 +2608,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (queueFilterQuery) applyQueueFilter();
         if (cursor < queue.items.length) {
           requestAnimationFrame(appendNextChunk);
-        } else if (isInitialRender || itemsChanged) {
+        } else if (!initialHadActive && (isInitialRender || isNewPlayQueue || itemsChanged || selectionChanged)) {
           syncScrollPosition();
         }
       };
@@ -2521,18 +2713,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnLocateQueue) {
     btnLocateQueue.addEventListener('click', () => {
-      const activeRow = queueList?.querySelector('.queue-item.active');
-      if (activeRow) {
-        if (activeRow.classList.contains('hidden') && queueFilterInput) {
-          queueFilterQuery = '';
-          queueFilterInput.value = '';
-          applyQueueFilter();
-        }
-        activeRow.scrollIntoView({
-          block: 'center',
-          behavior: prefersReducedMotion.matches ? 'auto' : 'smooth'
-        });
-      }
+      scrollActiveQueueRowIntoView({
+        block: 'center',
+        smooth: true,
+        clearFilter: true,
+      });
     });
   }
 
@@ -2809,8 +2994,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
     }
-    if (changes.customServers || changes.defaultLaunchServerId || changes.builtinServerEnabled) {
-      loadLaunchableServers();
+    if (
+      changes.customServers ||
+      changes.customOrigins ||
+      changes.builtinServerName ||
+      changes.defaultLaunchServerId ||
+      changes.builtinServerEnabled
+    ) {
+      launchableServersReady = loadLaunchableServers();
     }
   });
 
@@ -2823,6 +3014,18 @@ document.addEventListener('DOMContentLoaded', () => {
   if (typeof prefersReducedMotion.addEventListener === 'function') {
     prefersReducedMotion.addEventListener('change', refreshAllMetaBounces);
   }
+
+  [trackTitle, trackArtist, trackAlbum].forEach((el) => {
+    if (!el) return;
+    el.addEventListener('mouseenter', () => {
+      el._metaHovered = true;
+      updateMetaBounce(el);
+    });
+    el.addEventListener('mouseleave', () => {
+      el._metaHovered = false;
+      updateMetaBounce(el);
+    });
+  });
 
   if (typeof ResizeObserver === 'function') {
     if (seekBarWrapper) {
@@ -2865,6 +3068,17 @@ document.addEventListener('DOMContentLoaded', () => {
         localStorage.removeItem(POPOUT_HANDOFF_KEY);
         const snap = JSON.parse(rawHandoff);
         if (snap && typeof snap === 'object' && Date.now() - (snap.timestamp || 0) <= POPOUT_HANDOFF_TTL_MS) {
+          if (snap.serverDisplayConfig && typeof snap.serverDisplayConfig === 'object') {
+            serverDisplayConfig = {
+              customServers: Array.isArray(snap.serverDisplayConfig.customServers)
+                ? snap.serverDisplayConfig.customServers
+                : [],
+              customOrigins: Array.isArray(snap.serverDisplayConfig.customOrigins)
+                ? snap.serverDisplayConfig.customOrigins
+                : [],
+              builtinServerName: normalizeServerCustomName(snap.serverDisplayConfig.builtinServerName)
+            };
+          }
           if (snap.ratingMode) {
             ratingMode = normalizeRatingMode(snap.ratingMode);
           }
@@ -2916,7 +3130,7 @@ document.addEventListener('DOMContentLoaded', () => {
     })
     .catch(() => {});
 
-  loadLaunchableServers();
+  launchableServersReady = loadLaunchableServers();
   setInterval(() => {
     if (!document.hidden && Date.now() >= actionRefreshLockUntil) {
       refreshActiveTab(true);

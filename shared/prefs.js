@@ -24,6 +24,7 @@ import {
 import {
   backfillLegacyServers,
   getUrlOriginSafe,
+  normalizeServerCustomName,
   normalizeServerInput
 } from './servers.js';
 
@@ -63,6 +64,7 @@ export const EXPORT_PREF_DEFAULTS = Object.freeze({
   volumeStepPercent: DEFAULT_VOLUME_STEP,
   customServers: [],
   builtinServerEnabled: true,
+  builtinServerName: '',
   defaultLaunchServerId: 'builtin'
 });
 
@@ -158,14 +160,18 @@ export function buildExportPayload(rawData = {}, now = new Date()) {
   const backfilledServers = backfillLegacyServers(rawData.customServers, rawData.customOrigins);
   const customServers = backfilledServers
     .filter((srv) => srv && typeof srv === 'object' && srv.pattern)
-    .map((srv) => ({
-      id: srv.id,
-      pattern: srv.pattern,
-      displayName: srv.displayName,
-      displayUrl: srv.displayUrl,
-      enabled: srv.enabled !== false,
-      addedAt: Number(srv.addedAt) || undefined
-    }));
+    .map((srv) => {
+      const customName = normalizeServerCustomName(srv.customName);
+      return {
+        id: srv.id,
+        pattern: srv.pattern,
+        displayName: srv.displayName,
+        displayUrl: srv.displayUrl,
+        ...(customName ? { customName } : {}),
+        enabled: srv.enabled !== false,
+        addedAt: Number(srv.addedAt) || undefined
+      };
+    });
 
   return {
     app: 'Playkeys for Plex Web',
@@ -175,6 +181,7 @@ export function buildExportPayload(rawData = {}, now = new Date()) {
       ...resolved,
       customServers,
       builtinServerEnabled: rawData.builtinServerEnabled !== false,
+      builtinServerName: normalizeServerCustomName(rawData.builtinServerName),
       defaultLaunchServerId:
         typeof rawData.defaultLaunchServerId === 'string' && rawData.defaultLaunchServerId
           ? rawData.defaultLaunchServerId
@@ -268,12 +275,14 @@ export function parseAndMigrateImport(rawText) {
             ? entry.id
             : `srv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         validServerIds.add(id);
+        const customName = normalizeServerCustomName(entry?.customName);
         validServers.push({
           id,
           pattern: norm.pattern,
           displayName: norm.displayName,
           displayUrl: norm.displayUrl,
           name: `Custom Server (${norm.displayName})`,
+          ...(customName ? { customName } : {}),
           enabled: entry.enabled !== false,
           addedAt: Number(entry.addedAt) || Date.now()
         });
@@ -287,6 +296,9 @@ export function parseAndMigrateImport(rawText) {
 
   if (typeof src.builtinServerEnabled === 'boolean') {
     nextSync.builtinServerEnabled = src.builtinServerEnabled;
+  }
+  if (typeof src.builtinServerName === 'string') {
+    nextSync.builtinServerName = normalizeServerCustomName(src.builtinServerName);
   }
   if (typeof src.defaultLaunchServerId === 'string' && src.defaultLaunchServerId) {
     if (nextSync.customServers) {

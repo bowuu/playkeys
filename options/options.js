@@ -5,8 +5,10 @@
  */
 
 import {
+  MAX_SERVER_CUSTOM_NAME_LENGTH,
   backfillLegacyServers,
   getPatternPermissionMap,
+  normalizeServerCustomName,
   normalizeServerInput,
   saveCustomServer
 } from '../shared/servers.js';
@@ -105,6 +107,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Live Preview & Backup references
   const sidebarLivePreview = document.getElementById('sidebarLivePreview');
   const livePreviewPhone = document.getElementById('livePreviewPhone');
+  const previewConnLabel = document.getElementById('previewConnLabel');
   const previewMetaLabel = document.getElementById('previewMetaLabel');
   const previewRatingRow = document.getElementById('previewRatingRow');
   const previewStars = document.getElementById('previewStars');
@@ -120,10 +123,15 @@ document.addEventListener('DOMContentLoaded', () => {
   const originNotice = document.getElementById('originNotice');
   const builtinServerRow = document.getElementById('builtinServerRow');
   const builtinServerToggle = document.getElementById('builtinServerToggle');
+  const builtinServerInfo = document.getElementById('builtinServerInfo');
   const builtinServerBadges = document.getElementById('builtinServerBadges');
   const customServerList = document.getElementById('customServerList');
   const serverCountBadge = document.getElementById('serverCountBadge');
   const btnOpenChromeShortcuts = document.getElementById('btnOpenChromeShortcuts');
+
+  let editingServerKey = null;
+  let currentBuiltinServerName = '';
+  let serverLoadSeq = 0;
 
   /**
    * Tab Navigation handler (supports URL hash & aria-current)
@@ -239,6 +247,195 @@ document.addEventListener('DOMContentLoaded', () => {
     return { nextBuiltinEnabled, nextDefaultId, enabledCustom };
   }
 
+  function createPencilSvg() {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '13');
+    svg.setAttribute('height', '13');
+    svg.setAttribute('fill', 'currentColor');
+    const path = document.createElementNS(svgNS, 'path');
+    path.setAttribute(
+      'd',
+      'M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1.003 1.003 0 0 0 0-1.42l-2.34-2.34a1.003 1.003 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.84-1.82z'
+    );
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function renderServerInfo({
+    infoEl,
+    serverKey,
+    defaultDisplayName,
+    defaultShortLabel,
+    customName,
+    patternText,
+    displayUrlText = '',
+    onSave
+  }) {
+    if (!infoEl) return;
+    infoEl.replaceChildren();
+
+    const activeCustomName = normalizeServerCustomName(customName);
+    const isEditing = editingServerKey === serverKey;
+
+    if (isEditing) {
+      const formEl = document.createElement('form');
+      formEl.className = 'server-rename-form';
+
+      const inputEl = document.createElement('input');
+      inputEl.type = 'text';
+      inputEl.className = 'server-rename-input';
+      inputEl.maxLength = MAX_SERVER_CUSTOM_NAME_LENGTH;
+      inputEl.value = activeCustomName;
+      inputEl.placeholder = `Custom name (default: ${defaultShortLabel})`;
+      inputEl.setAttribute('aria-label', `Custom name for ${defaultDisplayName}`);
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'submit';
+      saveBtn.className = 'server-rename-btn is-primary';
+      saveBtn.textContent = 'Save';
+
+      formEl.appendChild(inputEl);
+      formEl.appendChild(saveBtn);
+
+      if (activeCustomName) {
+        const resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'server-rename-btn server-rename-reset';
+        resetBtn.textContent = 'Reset';
+        resetBtn.title = `Reset to ${defaultShortLabel}`;
+        resetBtn.addEventListener('click', () => {
+          onSave('');
+        });
+        formEl.appendChild(resetBtn);
+      }
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'server-rename-btn server-rename-cancel';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', () => {
+        editingServerKey = null;
+        loadServers();
+      });
+      formEl.appendChild(cancelBtn);
+
+      formEl.addEventListener('submit', (e) => {
+        e.preventDefault();
+        onSave(inputEl.value);
+      });
+
+      inputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          editingServerKey = null;
+          loadServers();
+        }
+      });
+
+      infoEl.appendChild(formEl);
+
+      requestAnimationFrame(() => {
+        inputEl.focus();
+        inputEl.select();
+      });
+    } else {
+      const nameRowEl = document.createElement('div');
+      nameRowEl.className = 'server-name-row';
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'server-name';
+      nameEl.textContent = activeCustomName || defaultDisplayName;
+      nameEl.title = activeCustomName
+        ? `${activeCustomName} (Default: ${defaultDisplayName})`
+        : defaultDisplayName;
+
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'btn-rename-server';
+      renameBtn.title = `Rename ${activeCustomName || defaultShortLabel}`;
+      renameBtn.setAttribute('aria-label', `Rename ${activeCustomName || defaultDisplayName}`);
+      renameBtn.appendChild(createPencilSvg());
+      renameBtn.addEventListener('click', () => {
+        editingServerKey = serverKey;
+        loadServers();
+      });
+
+      nameRowEl.appendChild(nameEl);
+      nameRowEl.appendChild(renameBtn);
+      infoEl.appendChild(nameRowEl);
+    }
+
+    const patternEl = document.createElement('div');
+    patternEl.className = 'server-pattern';
+    if (displayUrlText) {
+      patternEl.appendChild(document.createTextNode(`${patternText} \u2022 `));
+      const urlSpan = document.createElement('span');
+      urlSpan.style.opacity = '0.8';
+      urlSpan.textContent = displayUrlText;
+      patternEl.appendChild(urlSpan);
+      patternEl.title = `${patternText} • ${displayUrlText}`;
+    } else {
+      patternEl.textContent = patternText;
+      patternEl.title = patternText;
+    }
+    infoEl.appendChild(patternEl);
+  }
+
+  async function saveBuiltinServerName(rawName) {
+    const nextName = normalizeServerCustomName(rawName);
+    editingServerKey = null;
+    currentBuiltinServerName = nextName;
+    try {
+      await chrome.storage.sync.set({ builtinServerName: nextName });
+      renderLivePreview();
+      showNotice(
+        nextName ? `Renamed Plex Web to "${nextName}".` : 'Reset Plex Web name to default.'
+      );
+      await loadServers();
+    } catch (err) {
+      console.error('[Playkeys Options] Rename built-in server error:', err);
+      showNotice(`Error renaming server: ${err.message}`, true);
+    }
+  }
+
+  async function saveCustomServerName(server, rawName) {
+    const nextName = normalizeServerCustomName(rawName);
+    editingServerKey = null;
+    try {
+      const data = await chrome.storage.sync.get({ customServers: [], customOrigins: [] });
+      const backfilledServers = backfillLegacyServers(data.customServers, data.customOrigins);
+      const updatedServers = backfilledServers.map((s) => {
+        const isMatch =
+          s.id === server.id ||
+          (server.pattern &&
+            s.pattern === server.pattern &&
+            (!server.displayUrl || s.displayUrl === server.displayUrl));
+        if (!isMatch) return s;
+        const nextServer = { ...s };
+        if (nextName) {
+          nextServer.customName = nextName;
+        } else {
+          delete nextServer.customName;
+        }
+        return nextServer;
+      });
+      await chrome.storage.sync.set({ customServers: updatedServers });
+      showNotice(
+        nextName
+          ? `Renamed server to "${nextName}".`
+          : `Reset ${server.displayName || 'server'} name to default.`
+      );
+      await loadServers();
+    } catch (err) {
+      console.error('[Playkeys Options] Rename custom server error:', err);
+      showNotice(`Error renaming server: ${err.message}`, true);
+    }
+  }
+
   async function toggleCustomServerEnabled(server, enabled) {
     try {
       const data = await chrome.storage.sync.get({
@@ -267,10 +464,11 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
 
+      const serverLabel = normalizeServerCustomName(server.customName) || server.displayName || server.pattern;
       if (!enabled && nextBuiltinEnabled && data.builtinServerEnabled === false) {
-        showNotice(`Disabled ${server.displayName} and re-enabled Plex Web (app.plex.tv).`);
+        showNotice(`Disabled ${serverLabel} and re-enabled Plex Web (app.plex.tv).`);
       } else {
-        showNotice(`${enabled ? 'Enabled' : 'Disabled'} ${server.displayName || server.pattern}.`);
+        showNotice(`${enabled ? 'Enabled' : 'Disabled'} ${serverLabel}.`);
       }
       await loadServers();
     } catch (err) {
@@ -321,16 +519,22 @@ document.addEventListener('DOMContentLoaded', () => {
    * Load and render configured servers
    */
   async function loadServers() {
+    const loadToken = ++serverLoadSeq;
     try {
       const data = await chrome.storage.sync.get({
         customServers: [],
         customOrigins: [],
         builtinServerEnabled: true,
+        builtinServerName: '',
         defaultLaunchServerId: 'builtin'
       });
+      if (loadToken !== serverLoadSeq) return;
       const servers = backfillLegacyServers(data.customServers, data.customOrigins);
+      const builtinCustomName = normalizeServerCustomName(data.builtinServerName);
+      currentBuiltinServerName = builtinCustomName;
 
       const permissionsById = await getPermissionsById(servers);
+      if (loadToken !== serverLoadSeq) return;
 
       const rawBuiltinEnabled = data.builtinServerEnabled !== false;
       const rawDefaultId = data.defaultLaunchServerId || 'builtin';
@@ -345,19 +549,31 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       const canDisableBuiltin = activeDefaultId !== 'builtin' && enabledCustom.length > 0;
+      const builtinLabel = builtinCustomName || 'Plex Web (app.plex.tv)';
       if (builtinServerRow) {
         builtinServerRow.classList.toggle('is-disabled', !builtinEnabled);
       }
       if (builtinServerToggle) {
         builtinServerToggle.checked = builtinEnabled;
         builtinServerToggle.disabled = builtinEnabled && !canDisableBuiltin;
+        builtinServerToggle.setAttribute('aria-label', `Enable ${builtinLabel}`);
         builtinServerToggle.title =
           builtinEnabled && !canDisableBuiltin
             ? 'Set a custom server as Default Launch before disabling app.plex.tv'
             : builtinEnabled
-              ? 'Disable Plex Web (app.plex.tv)'
-              : 'Enable Plex Web (app.plex.tv)';
+              ? `Disable ${builtinLabel}`
+              : `Enable ${builtinLabel}`;
       }
+
+      renderServerInfo({
+        infoEl: builtinServerInfo,
+        serverKey: 'builtin',
+        defaultDisplayName: 'Plex Web (app.plex.tv)',
+        defaultShortLabel: 'app.plex.tv',
+        customName: builtinCustomName,
+        patternText: 'https://app.plex.tv/*',
+        onSave: saveBuiltinServerName
+      });
 
       if (builtinServerBadges) {
         builtinServerBadges.replaceChildren();
@@ -397,6 +613,9 @@ document.addEventListener('DOMContentLoaded', () => {
       for (const server of servers) {
         const hasPermission = Boolean(permissionsById.get(server.id));
         const isEnabled = server.enabled !== false;
+        const customName = normalizeServerCustomName(server.customName);
+        const defaultDisplayName = server.name || server.displayName || '';
+        const serverLabel = customName || server.displayName || server.pattern || 'custom server';
 
         const itemEl = document.createElement('div');
         itemEl.className = `server-item${isEnabled ? '' : ' is-disabled'}`;
@@ -408,7 +627,7 @@ document.addEventListener('DOMContentLoaded', () => {
         toggleEl.type = 'checkbox';
         toggleEl.className = 'server-enable-checkbox';
         toggleEl.checked = isEnabled;
-        toggleEl.setAttribute('aria-label', `Enable ${server.displayName || 'custom server'}`);
+        toggleEl.setAttribute('aria-label', `Enable ${serverLabel}`);
         toggleEl.title = isEnabled ? 'Disable this server' : 'Enable this server';
         toggleEl.addEventListener('change', () => {
           toggleCustomServerEnabled(server, toggleEl.checked);
@@ -416,21 +635,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const infoEl = document.createElement('div');
         infoEl.className = 'server-info';
+        renderServerInfo({
+          infoEl,
+          serverKey: server.id,
+          defaultDisplayName,
+          defaultShortLabel: server.displayName || server.pattern || 'server',
+          customName,
+          patternText: server.pattern,
+          displayUrlText: server.displayUrl || '',
+          onSave: (nextRawName) => saveCustomServerName(server, nextRawName)
+        });
 
-        const nameEl = document.createElement('div');
-        nameEl.className = 'server-name';
-        nameEl.textContent = server.name || server.displayName || '';
-
-        const patternEl = document.createElement('div');
-        patternEl.className = 'server-pattern';
-        patternEl.appendChild(document.createTextNode(`${server.pattern} \u2022 `));
-        const urlSpan = document.createElement('span');
-        urlSpan.style.opacity = '0.8';
-        urlSpan.textContent = server.displayUrl || '';
-        patternEl.appendChild(urlSpan);
-
-        infoEl.appendChild(nameEl);
-        infoEl.appendChild(patternEl);
         mainEl.appendChild(toggleEl);
         mainEl.appendChild(infoEl);
 
@@ -473,7 +688,7 @@ document.addEventListener('DOMContentLoaded', () => {
         removeBtn.className = 'btn-remove';
         removeBtn.dataset.id = server.id || '';
         removeBtn.title = 'Remove server and revoke permission';
-        removeBtn.setAttribute('aria-label', `Remove ${server.displayName || 'server'}`);
+        removeBtn.setAttribute('aria-label', `Remove ${serverLabel}`);
 
         const svgNS = 'http://www.w3.org/2000/svg';
         const svg = document.createElementNS(svgNS, 'svg');
@@ -555,7 +770,8 @@ document.addEventListener('DOMContentLoaded', () => {
    * Remove Server & Revoke Dynamic Permissions
    */
   async function removeServer(server) {
-    const confirmed = confirm(`Are you sure you want to remove "${server.name}" and revoke its origin permissions?`);
+    const serverLabel = normalizeServerCustomName(server.customName) || server.name;
+    const confirmed = confirm(`Are you sure you want to remove "${serverLabel}" and revoke its origin permissions?`);
     if (!confirmed) return;
 
     try {
@@ -598,7 +814,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
 
-      showNotice(`Removed ${server.displayName} and revoked origin access.`);
+      showNotice(`Removed ${normalizeServerCustomName(server.customName) || server.displayName} and revoked origin access.`);
       await loadServers();
     } catch (err) {
       console.error('[Playkeys Options] Remove error:', err);
@@ -736,6 +952,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (previewMetaLabel) {
       previewMetaLabel.textContent = `${THEME_LABELS[currentTheme] || 'Dark'} • ${BG_LABELS[currentBackground] || 'Blur'}`;
+    }
+
+    if (previewConnLabel) {
+      previewConnLabel.textContent = currentBuiltinServerName || 'app.plex.tv';
     }
 
     if (previewRatingRow && previewStars && previewThumbs) {
@@ -904,6 +1124,7 @@ document.addEventListener('DOMContentLoaded', () => {
       currentPopupShortcuts = prefs.popupShortcuts;
       currentSeekStep = prefs.seekStepSeconds;
       currentVolumeStep = prefs.volumeStepPercent;
+      currentBuiltinServerName = normalizeServerCustomName(data.builtinServerName);
       syncCustomAccentDisplay(customHex);
       applyAccentToRoot(accentId, customHex, 'dark');
       syncThemeCache();
@@ -1430,9 +1651,16 @@ document.addEventListener('DOMContentLoaded', () => {
       changes.customServers ||
       changes.customOrigins ||
       changes.builtinServerEnabled ||
+      changes.builtinServerName ||
       changes.defaultLaunchServerId
     ) {
-      loadServers();
+      if (changes.builtinServerName) {
+        currentBuiltinServerName = normalizeServerCustomName(changes.builtinServerName.newValue);
+        renderLivePreview();
+      }
+      if (!editingServerKey) {
+        loadServers();
+      }
     }
     if (
       !listeningShortcutActionId &&

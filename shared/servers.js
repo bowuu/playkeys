@@ -4,6 +4,21 @@
  * and persists custom server configurations in chrome.storage.sync.
  */
 
+export const MAX_SERVER_CUSTOM_NAME_LENGTH = 48;
+
+/**
+ * Normalize an optional user-supplied server nickname.
+ * Collapses whitespace, strips control chars, and enforces max display length.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizeServerCustomName(raw) {
+  if (typeof raw !== 'string') return '';
+  const collapsed = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (!collapsed) return '';
+  return collapsed.slice(0, MAX_SERVER_CUSTOM_NAME_LENGTH).trim();
+}
+
 /**
  * Format a server or tab URL into a compact host[:port] label.
  * @param {string} urlStr
@@ -158,8 +173,45 @@ export function getUrlOriginSafe(urlStr) {
 }
 
 /**
+ * Resolve the user-facing display label for a Plex tab URL, honoring custom server names
+ * for both the built-in app.plex.tv origin and custom servers, with host[:port] fallback.
+ * @param {string} urlStr
+ * @param {{ customServers?: Array<object>, customOrigins?: Array<string>, builtinServerName?: string }} [config]
+ * @returns {string}
+ */
+export function resolveServerDisplayLabel(urlStr, config = {}) {
+  const hostFallback = formatHostDisplay(urlStr);
+  if (!urlStr) return hostFallback;
+
+  if (isDefaultPlexUrl(urlStr)) {
+    return normalizeServerCustomName(config?.builtinServerName) || hostFallback;
+  }
+
+  const servers = backfillLegacyServers(config?.customServers, config?.customOrigins);
+  let bestMatch = null;
+  let bestScore = -1;
+
+  for (const srv of servers) {
+    if (!matchesConfiguredServer(urlStr, srv)) continue;
+    let score = 0;
+    if (srv.displayUrl && urlStr.startsWith(srv.displayUrl)) {
+      score = srv.displayUrl.length;
+    } else if (srv.displayUrl) {
+      score = 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestMatch = srv;
+    }
+  }
+
+  const customName = normalizeServerCustomName(bestMatch?.customName);
+  return customName || hostFallback;
+}
+
+/**
  * Save or update a custom server entry in chrome.storage.sync.
- * @param {{ pattern: string, displayName: string, displayUrl: string }} normalized
+ * @param {{ pattern: string, displayName: string, displayUrl: string, customName?: string }} normalized
  * @returns {Promise<{ added: boolean, updated: boolean, server: object }>}
  */
 export async function saveCustomServer(normalized) {
@@ -182,6 +234,10 @@ export async function saveCustomServer(normalized) {
   });
   if (existingIndex !== -1) {
     const existing = servers[existingIndex];
+    const nextCustomName =
+      normalized.customName !== undefined
+        ? normalizeServerCustomName(normalized.customName)
+        : normalizeServerCustomName(existing.customName);
     const updatedServer = {
       ...existing,
       pattern: normalized.pattern,
@@ -190,17 +246,24 @@ export async function saveCustomServer(normalized) {
       name: `Custom Server (${normalized.displayName})`,
       enabled: true
     };
+    if (nextCustomName) {
+      updatedServer.customName = nextCustomName;
+    } else {
+      delete updatedServer.customName;
+    }
     servers[existingIndex] = updatedServer;
     await chrome.storage.sync.set({ customServers: servers, customOrigins: origins });
     return { added: false, updated: true, server: updatedServer };
   }
 
+  const initialCustomName = normalizeServerCustomName(normalized.customName);
   const newServer = {
     id: `srv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     pattern: normalized.pattern,
     displayName: normalized.displayName,
     displayUrl: normalized.displayUrl,
     name: `Custom Server (${normalized.displayName})`,
+    ...(initialCustomName ? { customName: initialCustomName } : {}),
     enabled: true,
     addedAt: Date.now()
   };

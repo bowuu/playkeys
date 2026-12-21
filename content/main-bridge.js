@@ -6,7 +6,7 @@
  */
 
 (() => {
-  const BRIDGE_VERSION = 15;
+  const BRIDGE_VERSION = 17;
   const postTargetOrigin =
     window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
 
@@ -38,6 +38,13 @@
   };
   let lastReportedMeta = null;
   let queueRefreshTimer = null;
+  let trackActionEpoch = 0;
+  let queueFetchEpoch = 0;
+  let activeQueueFetchSeq = 0;
+  let timelineDispatchSeq = 0;
+  let lastHandledTimelineSeq = 0;
+  let pendingTrackTransition = null;
+  let recentSelectionTransition = null;
 
   /**
    * Hook window.navigator.mediaSession.setActionHandler once
@@ -127,7 +134,7 @@
       const avp = state?.ui?.audioVideoPlayer;
       const pq = avp?.playQueue;
       const server = avp?.serverEntityID ? state?.entities?.servers?.[avp.serverEntityID] : null;
-      const serverOrigin = server?.uri || queueStore.serverOrigin || '';
+      const serverOrigin = queueStore.serverOrigin || server?.uri || '';
       const token = server?.accessToken || queueStore.token || '';
       if (serverOrigin) queueStore.serverOrigin = serverOrigin;
       if (token) queueStore.token = token;
@@ -728,6 +735,14 @@
   }
 
   /**
+   * Convert Plex millisecond duration to floored whole seconds to match HTML5 player and Plex Web formatting.
+   */
+  function durationMsToSeconds(durationMs) {
+    const ms = Number(durationMs);
+    return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
+  }
+
+  /**
    * Shared item normalization for both Plex /playQueues JSON and Redux state entities
    */
   function normalizeQueueItem({
@@ -751,12 +766,10 @@
       streamList.find((s) => Number(s.streamType) === 1) ||
       null;
 
+    const durationMs = Number(meta?.duration) || Number(media?.duration) || 0;
     let bitrate = Number(media?.bitrate) || Number(audioStream?.bitrate) || 0;
-    if (!bitrate && part?.size) {
-      const durationMs = Number(meta?.duration) || Number(media?.duration) || 0;
-      if (durationMs > 0) {
-        bitrate = Math.round((Number(part.size) * 8) / durationMs);
-      }
+    if (!bitrate && part?.size && durationMs > 0) {
+      bitrate = Math.round((Number(part.size) * 8) / durationMs);
     }
 
     const audioCodecRaw =
@@ -780,7 +793,7 @@
         ? meta?.originalTitle || meta?.grandparentTitle || ''
         : meta?.grandparentTitle || '',
       album: meta?.parentTitle || '',
-      duration: Math.round((Number(meta?.duration) || 0) / 1000),
+      duration: durationMsToSeconds(durationMs),
       artworkUrl: buildQueueArtworkUrl(thumbPath, serverOrigin, token),
       audioCodec: audioCodecRaw ? String(audioCodecRaw).toUpperCase() : prevItem?.audioCodec || '',
       videoCodec: videoCodecRaw ? String(videoCodecRaw).toUpperCase() : prevItem?.videoCodec || '',
@@ -895,7 +908,135 @@
     };
   }
 
-  function reconcileQueueWithRedux(normalized, { requireMatchingQueueId = false } = {}) {
+  function getQueueItemById(queue, itemId) {
+    const idNum = Number(itemId);
+    if (!queue || !Array.isArray(queue.items) || !Number.isFinite(idNum) || idNum <= 0) {
+      return null;
+    }
+    return queue.items.find((it) => Number(it.playQueueItemID) === idNum) || null;
+  }
+
+  function recordSelectionTransition(nextId, prevId, source) {
+    const nextNum = Number(nextId) || null;
+    const prevNum = Number(prevId) || null;
+    if (nextNum && prevNum && nextNum !== prevNum) {
+      recentSelectionTransition = {
+        itemId: nextNum,
+        prevItemId: prevNum,
+        source,
+        at: Date.now()
+      };
+    }
+    if (pendingTrackTransition && nextNum && nextNum !== pendingTrackTransition.prevSelectedId) {
+      pendingTrackTransition = null;
+    }
+  }
+
+  function beginTrackCommandTransition(prevSelectedId) {
+    trackActionEpoch += 1;
+    queueFetchEpoch += 1;
+    clearTimeout(queueRefreshTimer);
+    recentSelectionTransition = null;
+    const prevIdNum = Number(prevSelectedId) || null;
+    const prevItem = getQueueItemById(queueStore.queue, prevIdNum);
+    pendingTrackTransition = {
+      prevSelectedId: prevIdNum,
+      prevTitle:
+        (prevItem?.title && prevItem.title !== 'Unknown Track' ? prevItem.title : '') ||
+        (window.navigator?.mediaSession?.metadata?.title || ''),
+      actionEpoch: trackActionEpoch,
+      expiresAt: Date.now() + 1500
+    };
+  }
+
+  function resolveReconciledSelection(
+    resolvedQueue,
+    { reduxQueue = null, normalized = null, existingQueue = null, preserveExistingSelection = false } = {}
+  ) {
+    if (!resolvedQueue || !Array.isArray(resolvedQueue.items) || resolvedQueue.items.length === 0) {
+      return resolvedQueue;
+    }
+    if (pendingQueueSelection && Date.now() < pendingQueueSelection.expiresAt) {
+      return applyPendingSelection(resolvedQueue);
+    }
+
+    const qId = resolvedQueue.playQueueID || null;
+    const sameExisting =
+      existingQueue &&
+      (!qId || !existingQueue.playQueueID || existingQueue.playQueueID === qId)
+        ? existingQueue
+        : null;
+    const sameRedux =
+      reduxQueue && (!qId || !reduxQueue.playQueueID || reduxQueue.playQueueID === qId)
+        ? reduxQueue
+        : null;
+
+    const existingId = Number(sameExisting?.selectedItemID) || null;
+    const reduxId = Number(sameRedux?.selectedItemID) || null;
+    const serverId = Number(normalized?.selectedItemID) || null;
+    const hasExisting = Boolean(existingId && getQueueItemById(resolvedQueue, existingId));
+    const hasRedux = Boolean(reduxId && getQueueItemById(resolvedQueue, reduxId));
+    const hasServer = Boolean(serverId && getQueueItemById(resolvedQueue, serverId));
+
+    const msTitle = (window.navigator?.mediaSession?.metadata?.title || '').trim();
+    const matchesMs = (id) => {
+      if (!msTitle || !id) return false;
+      const item = getQueueItemById(resolvedQueue, id);
+      return Boolean(item && titlesRoughlyMatch(item.title, msTitle));
+    };
+
+    let chosenId = resolvedQueue.selectedItemID;
+
+    if (preserveExistingSelection && hasExisting) {
+      chosenId = existingId;
+    } else if (
+      hasExisting &&
+      recentSelectionTransition &&
+      Date.now() - recentSelectionTransition.at < 4000 &&
+      Number(recentSelectionTransition.itemId) === existingId
+    ) {
+      const prevId = Number(recentSelectionTransition.prevItemId) || null;
+      const reduxMovedToThird = hasRedux && reduxId !== existingId && reduxId !== prevId;
+      const serverMovedToThird = hasServer && serverId !== existingId && serverId !== prevId;
+      if (reduxMovedToThird && matchesMs(reduxId)) {
+        chosenId = reduxId;
+      } else if (serverMovedToThird && matchesMs(serverId)) {
+        chosenId = serverId;
+      } else if (reduxMovedToThird && !msTitle) {
+        chosenId = reduxId;
+      } else if (serverMovedToThird && !msTitle) {
+        chosenId = serverId;
+      } else {
+        chosenId = existingId;
+      }
+    } else if (msTitle) {
+      if (!matchesMs(chosenId)) {
+        if (hasServer && matchesMs(serverId)) {
+          chosenId = serverId;
+        } else if (hasRedux && matchesMs(reduxId)) {
+          chosenId = reduxId;
+        } else if (hasExisting && matchesMs(existingId)) {
+          chosenId = existingId;
+        }
+      }
+    } else if (hasServer && hasRedux && serverId !== reduxId && existingId === reduxId) {
+      chosenId = serverId;
+    }
+
+    if (chosenId && Number(chosenId) !== Number(resolvedQueue.selectedItemID)) {
+      const idx = resolvedQueue.items.findIndex((it) => Number(it.playQueueItemID) === Number(chosenId));
+      resolvedQueue.selectedItemID = Number(chosenId);
+      if (idx !== -1) resolvedQueue.selectedOffset = idx;
+    }
+
+    return applyPendingSelection(resolvedQueue);
+  }
+
+  function reconcileQueueWithRedux(
+    normalized,
+    { requireMatchingQueueId = false, preserveExistingSelection = false } = {}
+  ) {
+    const existingQueue = queueStore.queue;
     const reduxQueue = buildQueueFromRedux();
     let resolvedQueue = normalized;
     const idsCompatible =
@@ -921,16 +1062,27 @@
       }
     }
 
-    return applyPendingSelection(resolvedQueue);
+    return resolveReconciledSelection(resolvedQueue, {
+      reduxQueue,
+      normalized,
+      existingQueue,
+      preserveExistingSelection
+    });
   }
 
   async function fetchPlayQueueFromStoredUrl() {
     if (!queueStore.lastQueueUrl) return null;
+    const fetchSeq = ++activeQueueFetchSeq;
+    const startFetchEpoch = queueFetchEpoch;
+    const startActionEpoch = trackActionEpoch;
     try {
       const fetchFn = window.__PLAYKEYS_ORIG_FETCH__ || window.fetch;
       const res = await fetchFn(queueStore.lastQueueUrl, {
         headers: { Accept: 'application/json' }
       });
+      if (fetchSeq !== activeQueueFetchSeq || startActionEpoch !== trackActionEpoch) {
+        return null;
+      }
       if (!res.ok) {
         if (res.status === 401 || res.status === 403 || res.status === 404) {
           queueStore.lastQueueUrl = '';
@@ -938,11 +1090,16 @@
         return null;
       }
       const data = await res.json();
+      if (fetchSeq !== activeQueueFetchSeq || startActionEpoch !== trackActionEpoch) {
+        return null;
+      }
       if (data?.MediaContainer) {
         const parsedUrl = new URL(queueStore.lastQueueUrl);
         const token = parsedUrl.searchParams.get('X-Plex-Token') || queueStore.token;
         const normalized = normalizeMediaContainerQueue(data.MediaContainer, parsedUrl.origin, token);
-        queueStore.queue = reconcileQueueWithRedux(normalized);
+        queueStore.queue = reconcileQueueWithRedux(normalized, {
+          preserveExistingSelection: startFetchEpoch !== queueFetchEpoch
+        });
         broadcastQueueUpdate();
         return queueStore.queue;
       }
@@ -955,18 +1112,68 @@
   function scheduleQueueRefresh(delayMs = 350) {
     clearTimeout(queueRefreshTimer);
     queueRefreshTimer = setTimeout(async () => {
+      const startActionEpoch = trackActionEpoch;
+      const startFetchEpoch = queueFetchEpoch;
       const fetched = await fetchPlayQueueFromStoredUrl();
-      if (!fetched) {
+      if (!fetched && startActionEpoch === trackActionEpoch && startFetchEpoch === queueFetchEpoch) {
         const reduxQueue = buildQueueFromRedux();
         if (reduxQueue) {
-          queueStore.queue = reduxQueue;
+          queueStore.queue = resolveReconciledSelection(
+            queueStore.queue && queueStore.queue.playQueueID === reduxQueue.playQueueID
+              ? mergeEnrichedQueue(reduxQueue, queueStore.queue)
+              : reduxQueue,
+            { reduxQueue, existingQueue: queueStore.queue }
+          );
           broadcastQueueUpdate();
         }
       }
     }, delayMs);
   }
 
-  function handleCapturedNetworkPayload(urlStr, data) {
+  let trackCommandQueueTimer = null;
+  let trackCommandSyncSeq = 0;
+
+  /**
+   * Ensure next/previous media key commands promptly sync metadata and Play Queue
+   * selection even if Plex delays emitting a /:/timeline request.
+   */
+  function scheduleTrackCommandQueueSync(prevSelectedId) {
+    const syncSeq = ++trackCommandSyncSeq;
+    clearTimeout(trackCommandQueueTimer);
+    trackCommandQueueTimer = setTimeout(() => {
+      checkAndBroadcastMetadata();
+      if (syncSeq !== trackCommandSyncSeq || window.__PLAYKEYS_BRIDGE_DISABLED__) {
+        return;
+      }
+
+      const currentSelectedId = queueStore.queue?.selectedItemID ?? null;
+      if (queueStore.queue && currentSelectedId !== prevSelectedId) {
+        return;
+      }
+
+      const reduxQueue = buildQueueFromRedux();
+      if (reduxQueue && reduxQueue.selectedItemID && reduxQueue.selectedItemID !== prevSelectedId) {
+        const merged =
+          queueStore.queue && queueStore.queue.playQueueID === reduxQueue.playQueueID
+            ? mergeEnrichedQueue(reduxQueue, queueStore.queue)
+            : reduxQueue;
+        queueStore.queue = applyPendingSelection(merged);
+        recordSelectionTransition(queueStore.queue.selectedItemID, prevSelectedId, 'trackCommand');
+        queueFetchEpoch += 1;
+        broadcastQueueUpdate();
+        if (queueStore.lastQueueUrl) {
+          scheduleQueueRefresh(250);
+        }
+        return;
+      }
+
+      if (queueStore.lastQueueUrl) {
+        scheduleQueueRefresh(150);
+      }
+    }, 200);
+  }
+
+  function handleCapturedNetworkPayload(urlStr, data, netMeta = null) {
     if (!urlStr) return;
     let parsed;
     try {
@@ -994,13 +1201,31 @@
         parsed.origin,
         queueStore.token
       );
-      queueStore.queue = reconcileQueueWithRedux(normalized, { requireMatchingQueueId: true });
+      const staleByAction =
+        netMeta && netMeta.actionEpoch !== undefined && netMeta.actionEpoch !== trackActionEpoch;
+      const staleByFetch =
+        netMeta && netMeta.fetchEpoch !== undefined && netMeta.fetchEpoch !== queueFetchEpoch;
+      queueStore.queue = reconcileQueueWithRedux(normalized, {
+        requireMatchingQueueId: true,
+        preserveExistingSelection: Boolean(staleByAction || staleByFetch)
+      });
       broadcastQueueUpdate();
       return;
     }
 
     if (/\/:\/timeline/i.test(parsed.pathname)) {
+      if (netMeta && netMeta.actionEpoch !== undefined && netMeta.actionEpoch !== trackActionEpoch) {
+        return;
+      }
+      if (netMeta && netMeta.seq !== undefined) {
+        if (netMeta.seq < lastHandledTimelineSeq) {
+          return;
+        }
+        lastHandledTimelineSeq = netMeta.seq;
+      }
+
       const pqItemId = Number(parsed.searchParams.get('playQueueItemID'));
+      const timelineState = (parsed.searchParams.get('state') || '').trim().toLowerCase();
       const containerKey = parsed.searchParams.get('containerKey') || '';
       const pqMatch = /\/playQueues\/(\d+)/i.exec(containerKey);
       if (
@@ -1020,12 +1245,46 @@
             return;
           }
         }
+        if (timelineState === 'stopped' && queueStore.queue.selectedItemID && queueStore.queue.selectedItemID !== pqItemId) {
+          return;
+        }
+        if (
+          pendingTrackTransition &&
+          Date.now() < pendingTrackTransition.expiresAt &&
+          pqItemId === pendingTrackTransition.prevSelectedId
+        ) {
+          const msTitle = (window.navigator?.mediaSession?.metadata?.title || '').trim();
+          const mediaChangedAway =
+            Boolean(msTitle && pendingTrackTransition.prevTitle) &&
+            !titlesRoughlyMatch(pendingTrackTransition.prevTitle, msTitle);
+          if (timelineState === 'stopped' || timelineState === 'paused' || mediaChangedAway) {
+            return;
+          }
+        }
+        if (
+          recentSelectionTransition &&
+          Date.now() - recentSelectionTransition.at < 2000 &&
+          pqItemId === Number(recentSelectionTransition.prevItemId) &&
+          queueStore.queue.selectedItemID === Number(recentSelectionTransition.itemId)
+        ) {
+          const msTitle = (window.navigator?.mediaSession?.metadata?.title || '').trim();
+          const currentItem = getQueueItemById(queueStore.queue, queueStore.queue.selectedItemID);
+          const incomingItem = getQueueItemById(queueStore.queue, pqItemId);
+          const currentMatchesMs = Boolean(msTitle && currentItem && titlesRoughlyMatch(currentItem.title, msTitle));
+          const incomingMatchesMs = Boolean(msTitle && incomingItem && titlesRoughlyMatch(incomingItem.title, msTitle));
+          if (timelineState === 'paused' || (currentMatchesMs && !incomingMatchesMs)) {
+            return;
+          }
+        }
         if (queueStore.queue.selectedItemID !== pqItemId) {
+          const prevId = queueStore.queue.selectedItemID;
           queueStore.queue.selectedItemID = pqItemId;
           const idx = queueStore.queue.items.findIndex((it) => it.playQueueItemID === pqItemId);
           if (idx !== -1) {
             queueStore.queue.selectedOffset = idx;
           }
+          recordSelectionTransition(pqItemId, prevId, 'timeline');
+          queueFetchEpoch += 1;
           broadcastQueueUpdate();
           scheduleQueueRefresh(350);
         }
@@ -1042,23 +1301,33 @@
     if (typeof origFetch === 'function') {
       window.__PLAYKEYS_ORIG_FETCH__ = origFetch;
       const wrappedFetch = async function (...args) {
+        const reqUrl =
+          typeof args[0] === 'string'
+            ? args[0]
+            : args[0]?.url || args[0]?.href || '';
+        const isTimelineReq = /\/:\/timeline/i.test(reqUrl);
+        const isPlayQueueReq = /\/playQueues(\/|\?|$)/i.test(reqUrl);
+        const netMeta =
+          !window.__PLAYKEYS_BRIDGE_DISABLED__ && (isTimelineReq || isPlayQueueReq)
+            ? {
+                actionEpoch: trackActionEpoch,
+                fetchEpoch: queueFetchEpoch,
+                seq: isTimelineReq ? ++timelineDispatchSeq : 0
+              }
+            : null;
         const res = await origFetch.apply(this, args);
         if (window.__PLAYKEYS_BRIDGE_DISABLED__) {
           return res;
         }
         try {
-          const reqUrl =
-            typeof args[0] === 'string'
-              ? args[0]
-              : args[0]?.url || args[0]?.href || '';
-          if (res.ok && /\/playQueues(\/|\?|$)/i.test(reqUrl)) {
+          if (res.ok && isPlayQueueReq) {
             res
               .clone()
               .json()
-              .then((data) => window.__PLAYKEYS_ON_NET_PAYLOAD__?.(reqUrl, data))
+              .then((data) => window.__PLAYKEYS_ON_NET_PAYLOAD__?.(reqUrl, data, netMeta))
               .catch(() => {});
-          } else if (/\/:\/timeline/i.test(reqUrl)) {
-            window.__PLAYKEYS_ON_NET_PAYLOAD__?.(reqUrl, null);
+          } else if (isTimelineReq) {
+            window.__PLAYKEYS_ON_NET_PAYLOAD__?.(reqUrl, null, netMeta);
           }
         } catch {
           // Never interfere with app fetch
@@ -1084,11 +1353,25 @@
     XMLHttpRequest.prototype.open = wrappedXhrOpen;
 
     const wrappedXhrSend = function (...args) {
+      if (!window.__PLAYKEYS_BRIDGE_DISABLED__) {
+        const reqUrl = this.__playkeysReqUrl || '';
+        const isTimelineReq = /\/:\/timeline/i.test(reqUrl);
+        const isPlayQueueReq = /\/playQueues(\/|\?|$)/i.test(reqUrl);
+        this.__playkeysNetMeta =
+          isTimelineReq || isPlayQueueReq
+            ? {
+                actionEpoch: trackActionEpoch,
+                fetchEpoch: queueFetchEpoch,
+                seq: isTimelineReq ? ++timelineDispatchSeq : 0
+              }
+            : null;
+      }
       if (!window.__PLAYKEYS_BRIDGE_DISABLED__ && !this.__playkeysHooked) {
         this.__playkeysHooked = true;
         this.addEventListener('load', function () {
           if (window.__PLAYKEYS_BRIDGE_DISABLED__) return;
           const reqUrl = this.__playkeysReqUrl || '';
+          const netMeta = this.__playkeysNetMeta || null;
           try {
             if (/\/playQueues(\/|\?|$)/i.test(reqUrl)) {
               let data = null;
@@ -1102,10 +1385,10 @@
                 data = JSON.parse(this.responseText);
               }
               if (data) {
-                window.__PLAYKEYS_ON_NET_PAYLOAD__?.(reqUrl, data);
+                window.__PLAYKEYS_ON_NET_PAYLOAD__?.(reqUrl, data, netMeta);
               }
             } else if (/\/:\/timeline/i.test(reqUrl)) {
-              window.__PLAYKEYS_ON_NET_PAYLOAD__?.(reqUrl, null);
+              window.__PLAYKEYS_ON_NET_PAYLOAD__?.(reqUrl, null, netMeta);
             }
           } catch {
             // Ignore parse errors
@@ -1323,14 +1606,16 @@
         links[1]?.textContent?.trim() ||
         '';
       const album = fiberItem?.parentTitle || links[2]?.textContent?.trim() || '';
-      const durationMatches = Array.from((row.textContent || '').matchAll(/\b(\d+):(\d{2})\b/g));
+      const durationMatches = Array.from(
+        (row.textContent || '').matchAll(/\b(?:(\d+):)?(\d+):(\d{2})\b/g)
+      );
       const lastDurationMatch = durationMatches.length > 0 ? durationMatches[durationMatches.length - 1] : null;
       const durationFromText = lastDurationMatch
-        ? parseInt(lastDurationMatch[1], 10) * 60 + parseInt(lastDurationMatch[2], 10)
+        ? (lastDurationMatch[1] ? parseInt(lastDurationMatch[1], 10) * 3600 : 0) +
+          parseInt(lastDurationMatch[2], 10) * 60 +
+          parseInt(lastDurationMatch[3], 10)
         : 0;
-      const duration = fiberItem?.duration
-        ? Math.round(Number(fiberItem.duration) / 1000)
-        : durationFromText;
+      const duration = durationMsToSeconds(fiberItem?.duration) || durationFromText;
 
       const pqItemId = Number(fiberItem?.playQueueItemID) || -(idx + 1);
       if (!removeBtn && selectedItemID === null) {
@@ -1419,7 +1704,7 @@
       if (!pq || !pqItems || pqItems.length === 0) return null;
 
       const server = avp?.serverEntityID ? state?.entities?.servers?.[avp.serverEntityID] : null;
-      const serverOrigin = server?.uri || queueStore.serverOrigin || '';
+      const serverOrigin = queueStore.serverOrigin || server?.uri || '';
       const token = server?.accessToken || queueStore.token || '';
       if (serverOrigin) queueStore.serverOrigin = serverOrigin;
       if (token) queueStore.token = token;
@@ -1821,6 +2106,13 @@
         return false;
       }
 
+      const prevSelectedId = queueStore.queue?.selectedItemID ?? null;
+      trackActionEpoch += 1;
+      queueFetchEpoch += 1;
+      clearTimeout(queueRefreshTimer);
+      pendingTrackTransition = null;
+      recentSelectionTransition = null;
+
       store.dispatch({
         type: 'ui/player/playQueue/playItemByIndex',
         payload: { playerType, index: targetIndex }
@@ -1837,6 +2129,7 @@
           itemId: resolvedId,
           expiresAt: Date.now() + 1500
         };
+        recordSelectionTransition(resolvedId, prevSelectedId, 'playQueueItem');
       }
 
       if (queueStore.queue && resolvedId) {
@@ -1925,6 +2218,12 @@
       matchedRow.scrollIntoView({ block: 'center' });
       await new Promise((r) => setTimeout(r, 25));
 
+      trackActionEpoch += 1;
+      queueFetchEpoch += 1;
+      clearTimeout(queueRefreshTimer);
+      pendingTrackTransition = null;
+      recentSelectionTransition = null;
+
       dispatchRealClick(targetPlayBtn);
 
       // Wait briefly for Plex's timeline/mediaSession/queue to register the switch before minimizing
@@ -1946,7 +2245,9 @@
       }
 
       if (queueStore.queue && targetId) {
+        const prevId = queueStore.queue.selectedItemID;
         queueStore.queue.selectedItemID = targetId;
+        recordSelectionTransition(targetId, prevId, 'playQueueItem');
         broadcastQueueUpdate();
       }
       scheduleQueueRefresh(350);
@@ -2085,21 +2386,30 @@
         }
 
         case 'next': {
+          const prevSelectedId = queueStore.queue?.selectedItemID ?? null;
           pendingQueueSelection = null;
+          beginTrackCommandTransition(prevSelectedId);
           handled = invokeHandler('nexttrack');
-          if (handled) setTimeout(checkAndBroadcastMetadata, 200);
+          if (handled) scheduleTrackCommandQueueSync(prevSelectedId);
           break;
         }
 
         case 'previous': {
+          const prevSelectedId = queueStore.queue?.selectedItemID ?? null;
           pendingQueueSelection = null;
+          beginTrackCommandTransition(prevSelectedId);
           handled = invokeHandler('previoustrack');
-          if (handled) setTimeout(checkAndBroadcastMetadata, 200);
+          if (handled) scheduleTrackCommandQueueSync(prevSelectedId);
           break;
         }
 
         case 'stop': {
           pendingQueueSelection = null;
+          trackActionEpoch += 1;
+          queueFetchEpoch += 1;
+          clearTimeout(queueRefreshTimer);
+          pendingTrackTransition = null;
+          recentSelectionTransition = null;
           handled = invokeHandler('stop') || invokeHandler('pause');
           if (handled) setTimeout(checkAndBroadcastMetadata, 150);
           break;
@@ -2229,8 +2539,11 @@
   window.__PLAYKEYS_MAIN_BRIDGE_CLEANUP__ = () => {
     clearInterval(metaTimerId);
     clearTimeout(queueRefreshTimer);
+    clearTimeout(trackCommandQueueTimer);
     cachedReduxStore = null;
     pendingQueueSelection = null;
+    pendingTrackTransition = null;
+    recentSelectionTransition = null;
     hiddenOverlayDepth = 0;
     const overlayStyle = document.getElementById('playkeys-hide-queue-overlay');
     if (overlayStyle) overlayStyle.remove();
