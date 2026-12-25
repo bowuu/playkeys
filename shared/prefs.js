@@ -254,13 +254,19 @@ export function parseAndMigrateImport(rawText) {
   if (src.popupShortcuts && typeof src.popupShortcuts === 'object' && !Array.isArray(src.popupShortcuts)) {
     nextSync.popupShortcuts = resolvePopupShortcuts(src.popupShortcuts);
   }
-  if (src.seekStepSeconds !== undefined && src.seekStepSeconds !== null && src.seekStepSeconds !== '') {
+  if (
+    typeof src.seekStepSeconds === 'number' ||
+    (typeof src.seekStepSeconds === 'string' && src.seekStepSeconds.trim() !== '')
+  ) {
     const num = Number(src.seekStepSeconds);
     if (SEEK_STEP_OPTIONS.includes(num)) {
       nextSync.seekStepSeconds = resolveStepOption(num, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP);
     }
   }
-  if (src.volumeStepPercent !== undefined && src.volumeStepPercent !== null && src.volumeStepPercent !== '') {
+  if (
+    typeof src.volumeStepPercent === 'number' ||
+    (typeof src.volumeStepPercent === 'string' && src.volumeStepPercent.trim() !== '')
+  ) {
     const num = Number(src.volumeStepPercent);
     if (VOLUME_STEP_OPTIONS.includes(num)) {
       nextSync.volumeStepPercent = resolveStepOption(num, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP);

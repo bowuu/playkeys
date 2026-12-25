@@ -137,28 +137,30 @@ export function formatAudioCodec(rawCodec) {
 }
 
 export function formatResolution(videoHeight) {
-  const h = Number(videoHeight) || 0;
-  if (h <= 0) return '';
+  const h = Number(videoHeight);
+  if (!Number.isFinite(h) || h <= 0) return '';
   if (h >= 4320) return '8K';
   if (h >= 2160) return '4K';
   return `${Math.round(h)}p`;
 }
 
 export function formatChannels(channels) {
-  const ch = Math.round(Number(channels) || 0);
+  const raw = Number(channels);
+  if (!Number.isFinite(raw)) return '';
+  const ch = Math.round(raw);
   if (ch <= 0) return '';
   return CHANNEL_LAYOUT_MAP[ch] || `${ch} ch`;
 }
 
 export function formatBitDepth(bitDepth) {
-  const depth = Number(bitDepth) || 0;
-  if (depth <= 0) return '';
+  const depth = Number(bitDepth);
+  if (!Number.isFinite(depth) || depth <= 0) return '';
   return `${Math.round(depth)}-bit`;
 }
 
 export function formatSamplingRate(samplingRateHz) {
-  const hz = Number(samplingRateHz) || 0;
-  if (hz <= 0) return '';
+  const hz = Number(samplingRateHz);
+  if (!Number.isFinite(hz) || hz <= 0) return '';
   if (hz >= 1000000) {
     return `${Number((hz / 1000000).toFixed(2))} MHz`;
   }
@@ -169,7 +171,9 @@ export function formatSamplingRate(samplingRateHz) {
 }
 
 export function formatBitrate(bitrateKbps) {
-  const kbps = Math.round(Number(bitrateKbps) || 0);
+  const raw = Number(bitrateKbps);
+  if (!Number.isFinite(raw)) return '';
+  const kbps = Math.round(raw);
   if (kbps <= 0) return '';
   if (kbps >= 10000) {
     return `${Number((kbps / 1000).toFixed(1))} Mbps`;

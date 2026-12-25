@@ -77,7 +77,7 @@ export function stripUrlCredentialsAndQuery(rawUrl) {
 export function normalizeServerCustomName(raw) {
   if (typeof raw !== 'string') return '';
   const cleaned = raw
-    .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069]+/g, ' ')
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
   if (!cleaned) return '';
@@ -266,7 +266,14 @@ export function resolveServerDisplayLabel(urlStr, config = {}) {
   for (const srv of servers) {
     if (!matchesConfiguredServer(urlStr, srv)) continue;
     let score = 0;
-    if (srv.displayUrl && urlStr.startsWith(srv.displayUrl)) {
+    if (
+      srv.displayUrl &&
+      (urlStr === srv.displayUrl ||
+        urlStr.startsWith(`${srv.displayUrl}/`) ||
+        urlStr.startsWith(`${srv.displayUrl}?`) ||
+        urlStr.startsWith(`${srv.displayUrl}#`) ||
+        (srv.displayUrl.endsWith('/') && urlStr.startsWith(srv.displayUrl)))
+    ) {
       score = srv.displayUrl.length;
     } else if (srv.displayUrl) {
       score = 1;
@@ -288,7 +295,9 @@ export function resolveServerDisplayLabel(urlStr, config = {}) {
  */
 export async function saveCustomServer(normalized) {
   const data = await chrome.storage.sync.get({ customServers: [], customOrigins: [] });
-  const servers = Array.isArray(data.customServers) ? [...data.customServers] : [];
+  const servers = Array.isArray(data.customServers)
+    ? data.customServers.filter((s) => s && typeof s === 'object')
+    : [];
   const origins = Array.isArray(data.customOrigins) ? [...data.customOrigins] : [];
 
   if (!origins.includes(normalized.pattern)) {
@@ -324,6 +333,12 @@ export async function saveCustomServer(normalized) {
       delete updatedServer.customName;
     }
     servers[existingIndex] = updatedServer;
+    if (
+      estimateSyncItemBytes('customServers', servers) > MAX_SYNC_ITEM_BYTES ||
+      estimateSyncItemBytes('customOrigins', origins) > MAX_SYNC_ITEM_BYTES
+    ) {
+      throw new Error('Custom server list exceeds Chrome sync storage size limit.');
+    }
     await chrome.storage.sync.set({ customServers: servers, customOrigins: origins });
     return { added: false, updated: true, server: updatedServer };
   }
@@ -391,7 +406,9 @@ export async function getPatternPermissionMap(servers) {
  * @returns {Array<object>}
  */
 export function backfillLegacyServers(customServers, customOrigins) {
-  const servers = Array.isArray(customServers) ? [...customServers] : [];
+  const servers = Array.isArray(customServers)
+    ? customServers.filter((s) => s && typeof s === 'object')
+    : [];
   const origins = Array.isArray(customOrigins) ? customOrigins : [];
   const seenPatterns = new Set(servers.map((s) => s?.pattern).filter(Boolean));
 
