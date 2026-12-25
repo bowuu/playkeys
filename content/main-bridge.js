@@ -6,7 +6,7 @@
  */
 
 (() => {
-  const BRIDGE_VERSION = 19;
+  const BRIDGE_VERSION = 20;
   const postTargetOrigin =
     window.location.origin && window.location.origin !== 'null' ? window.location.origin : '';
   let stopMetaTimer = null;
@@ -420,14 +420,11 @@
   }
 
   function broadcastMetadataPayload(meta) {
-    window.postMessage(
-      {
-        source: 'PLAYKEYS_PAGE_BRIDGE',
-        type: 'METADATA_UPDATE',
-        data: meta
-      },
-      postTargetOrigin
-    );
+    safePostFromBridge({
+      source: 'PLAYKEYS_PAGE_BRIDGE',
+      type: 'METADATA_UPDATE',
+      data: meta
+    });
   }
 
   /**
@@ -708,7 +705,9 @@
    * Execute a single serialized volume slider interaction on Plex Web
    */
   async function applyPlexVolumeStep(targetValue) {
-    const target = Math.max(0, Math.min(1, parseFloat(targetValue) || 0));
+    const parsedTarget = parseFloat(targetValue);
+    if (!Number.isFinite(parsedTarget)) return false;
+    const target = Math.max(0, Math.min(1, parsedTarget));
     const targetPercent = Math.round(target * 100);
     const slider = document.querySelector(
       '[class*="PlayerControls-volumeSlider-"], [class*="VolumeSlider-slider-"]'
@@ -827,15 +826,22 @@
     return `${serverOrigin}${thumbPath}`;
   }
 
+  function matchesStoredQueueUrl(origin, pqId) {
+    if (!queueStore.lastQueueUrl || !origin || !pqId) return false;
+    try {
+      const stored = new URL(queueStore.lastQueueUrl);
+      return stored.origin === origin && stored.pathname === `/playQueues/${pqId}`;
+    } catch {
+      return false;
+    }
+  }
+
   function broadcastQueueUpdate() {
-    window.postMessage(
-      {
-        source: 'PLAYKEYS_PAGE_BRIDGE',
-        type: 'QUEUE_UPDATE',
-        data: queueStore.queue
-      },
-      postTargetOrigin
-    );
+    safePostFromBridge({
+      source: 'PLAYKEYS_PAGE_BRIDGE',
+      type: 'QUEUE_UPDATE',
+      data: queueStore.queue
+    });
     checkAndBroadcastMetadata();
   }
 
@@ -1291,15 +1297,16 @@
     }
 
     const tokenParam = parsed.searchParams.get('X-Plex-Token');
-    if (tokenParam) {
-      if (queueStore.serverOrigin && parsed.origin !== queueStore.serverOrigin) {
-        queueStore.lastQueueUrl = '';
+    const recordOriginToken = () => {
+      if (tokenParam) {
+        if (queueStore.serverOrigin && parsed.origin !== queueStore.serverOrigin) {
+          queueStore.lastQueueUrl = '';
+        }
+        queueStore.serverOrigin = parsed.origin;
+        queueStore.token = tokenParam;
       }
-      queueStore.serverOrigin = parsed.origin;
-      queueStore.token = tokenParam;
-    }
-    const originToken =
-      tokenParam || (parsed.origin === queueStore.serverOrigin ? queueStore.token : '');
+      return tokenParam || (parsed.origin === queueStore.serverOrigin ? queueStore.token : '');
+    };
 
     if (/\/playQueues(\/|\?|$)/i.test(parsed.pathname) && data?.MediaContainer) {
       if (netMeta?.method === 'DELETE') {
@@ -1317,6 +1324,7 @@
       ) {
         return;
       }
+      const originToken = recordOriginToken();
       if (pqId) {
         queueStore.lastQueueUrl = `${parsed.origin}/playQueues/${pqId}?own=1`;
       }
@@ -1348,16 +1356,13 @@
         bridgeState.lastHandledTimelineSeq = netMeta.seq;
       }
 
+      const originToken = recordOriginToken();
       const pqItemId = Number(parsed.searchParams.get('playQueueItemID'));
       const timelineState = (parsed.searchParams.get('state') || '').trim().toLowerCase();
       const containerKey = parsed.searchParams.get('containerKey') || '';
       const pqMatch = /\/playQueues\/(\d+)/i.exec(containerKey);
-      if (
-        pqMatch &&
-        originToken &&
-        (!queueStore.lastQueueUrl || !queueStore.lastQueueUrl.includes(`/playQueues/${pqMatch[1]}`))
-      ) {
-        queueStore.lastQueueUrl = `${parsed.origin}/playQueues/${pqMatch[1]}?own=1&X-Plex-Token=${encodeURIComponent(originToken)}`;
+      if (pqMatch && originToken && !matchesStoredQueueUrl(parsed.origin, pqMatch[1])) {
+        queueStore.lastQueueUrl = `${parsed.origin}/playQueues/${pqMatch[1]}?own=1`;
         scheduleQueueRefresh(100);
       }
 
@@ -1848,11 +1853,8 @@
 
       const server = avp?.serverEntityID ? state?.entities?.servers?.[avp.serverEntityID] : null;
       const { serverOrigin, token } = syncServerCredentials(server?.uri, server?.accessToken);
-      if (pq.playQueueID && serverOrigin) {
-        const expectedPath = `/playQueues/${pq.playQueueID}`;
-        if (!queueStore.lastQueueUrl || !queueStore.lastQueueUrl.includes(expectedPath)) {
-          queueStore.lastQueueUrl = `${serverOrigin}${expectedPath}?own=1`;
-        }
+      if (pq.playQueueID && serverOrigin && !matchesStoredQueueUrl(serverOrigin, pq.playQueueID)) {
+        queueStore.lastQueueUrl = `${serverOrigin}/playQueues/${pq.playQueueID}?own=1`;
       }
 
       const pqEntities = state?.entities?.playQueueItems || {};
@@ -2283,9 +2285,8 @@
 
       const resolvedEntityId = pqItems[targetIndex];
       const resolvedId =
-        (Number.isFinite(targetId) && targetId > 0 && targetId) ||
         Number(pqEntities[resolvedEntityId]?.playQueueItemID) ||
-        null;
+        (Number.isFinite(targetId) && targetId > 0 ? targetId : null);
 
       if (resolvedId) {
         pendingQueueSelection = {

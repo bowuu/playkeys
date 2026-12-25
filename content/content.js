@@ -275,7 +275,7 @@
         'button[aria-label="Play" i]',
         'button[aria-label="Pause" i]',
         'button[aria-label="Resume" i]',
-        'button[aria-label^="Play " i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i])',
+        'button[aria-label^="Play " i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i]):not([aria-label*="Player" i]):not([aria-label*="Playback" i]):not([aria-label*="AirPlay" i])',
         'button[aria-label^="Pause " i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i])',
         'button[aria-label^="Resume " i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i])',
         '[data-testid="player-play-button"]',
@@ -289,7 +289,7 @@
         'button[data-testid="playButton"]',
         'button[data-testid="resumeButton"]',
         'button[data-testid="playerPlayButton"]',
-        '[class*="PlayerControls-"] button[aria-label*="Play" i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i])',
+        '[class*="PlayerControls-"] button[aria-label*="Play" i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i]):not([aria-label*="Player" i]):not([aria-label*="Playback" i]):not([aria-label*="AirPlay" i])',
         'button[aria-label="Play" i]',
         'button[aria-label="Resume" i]'
       ],
@@ -614,6 +614,12 @@
       }
     }
 
+    const selectedQueueId = bridgeQueue?.selectedItemID ?? null;
+    const selectedQueueItem =
+      selectedQueueId !== null && Array.isArray(bridgeQueue?.items)
+        ? bridgeQueue.items.find((it) => Number(it.playQueueItemID) === Number(selectedQueueId)) || null
+        : null;
+
     return {
       hasMedia,
       isPlaying,
@@ -641,6 +647,9 @@
       samplingRate: Number(bridgeMetadata?.samplingRate) || 0,
       channels: Number(bridgeMetadata?.channels) || 0,
       videoHeight: Number(bridgeMetadata?.videoHeight) || 0,
+      playQueueID: bridgeQueue?.playQueueID ?? null,
+      playQueueItemID: selectedQueueId,
+      ratingKey: selectedQueueItem?.ratingKey ? String(selectedQueueItem.ratingKey) : '',
       timestamp: Date.now()
     };
   }
@@ -677,6 +686,9 @@
       lastBroadcastState.samplingRate === state.samplingRate &&
       lastBroadcastState.channels === state.channels &&
       lastBroadcastState.videoHeight === state.videoHeight &&
+      lastBroadcastState.playQueueID === state.playQueueID &&
+      lastBroadcastState.playQueueItemID === state.playQueueItemID &&
+      lastBroadcastState.ratingKey === state.ratingKey &&
       lastBroadcastState.isShuffle === state.isShuffle &&
       lastBroadcastState.repeatMode === state.repeatMode &&
       lastBroadcastState.canRate === state.canRate &&
@@ -1155,15 +1167,12 @@
 
     if (request.action === 'disableIfUnauthorized') {
       teardown();
-      window.postMessage(
-        { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
-        postTargetOrigin
-      );
+      safePostToBridge({ source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' });
       sendResponse({ disabled: true });
       return;
     }
 
-    if (typeof actions[request.action] === 'function') {
+    if (Object.hasOwn(actions, request.action) && typeof actions[request.action] === 'function') {
       Promise.resolve(actions[request.action](request.value))
         .then((res) => sendResponse(res || { success: true }))
         .catch((err) => sendResponse({ success: false, error: err.message }));
