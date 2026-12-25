@@ -73,7 +73,7 @@ jobs:
             options \
             shared \
             -x '*.DS_Store' '*/Thumbs.db'
-          if unzip -Z1 "$ZIP_NAME" | grep -Eq '(^|/)(AGENTS\.md|tests/|\.github/)'; then
+          if unzip -Z1 "$ZIP_NAME" | grep -Eq '(^|/)(AGENTS\.md|[^/]*\.local\.md|tests/|\.github/)'; then
             echo "ERROR: Excluded file found in $ZIP_NAME"
             exit 1
           fi

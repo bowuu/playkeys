@@ -2757,3 +2757,436 @@ describe('Audit regression guards (v1.8.1)', () => {
     }
   });
 });
+
+describe('Audit regression guards (2026-12-25)', () => {
+  it('enforces sync quota on saveCustomServer updates, path boundaries, C1/BOM stripping, boolean import rejection, and Infinity media-formatters', async () => {
+    assert.equal(normalizeServerCustomName('Home\u0085\uFEFFNAS'), 'Home NAS');
+
+    const boundaryCfg = {
+      customServers: [
+        {
+          id: 'srv_root',
+          pattern: 'http://192.168.1.50/*',
+          displayUrl: 'http://192.168.1.50:32400',
+          customName: 'Root Plex'
+        },
+        {
+          id: 'srv_web',
+          pattern: 'http://192.168.1.50/*',
+          displayUrl: 'http://192.168.1.50:32400/web',
+          customName: 'Plex Web Local'
+        }
+      ]
+    };
+    assert.equal(resolveServerDisplayLabel('http://192.168.1.50:32400/web/index.html', boundaryCfg), 'Plex Web Local');
+    assert.equal(resolveServerDisplayLabel('http://192.168.1.50:32400/web2', boundaryCfg), 'Root Plex');
+
+    const boolImport = parseAndMigrateImport(
+      JSON.stringify({ popupTheme: 'dark', volumeStepPercent: true, seekStepSeconds: false })
+    );
+    assert.equal(boolImport.nextSync.volumeStepPercent, undefined);
+    assert.equal(boolImport.nextSync.seekStepSeconds, undefined);
+
+    assert.equal(formatResolution(Infinity), '');
+    assert.equal(formatChannels(Infinity), '');
+    assert.equal(formatBitDepth(Infinity), '');
+    assert.equal(formatSamplingRate(Infinity), '');
+    assert.equal(formatBitrate(Infinity), '');
+    assert.equal(formatBitrate(-Infinity), '');
+
+    const prevChrome = globalThis.chrome;
+    const syncState = {
+      customServers: [
+        {
+          id: 'srv_1',
+          pattern: 'http://192.168.1.50/*',
+          displayName: '192.168.1.50:32400',
+          displayUrl: 'http://192.168.1.50:32400/web',
+          customName: 'A'.repeat(40),
+          enabled: true
+        },
+        ...Array.from({ length: 24 }, (_, idx) => ({
+          id: `srv_pad_${idx}`,
+          pattern: `http://10.0.0.${idx + 1}/*`,
+          displayName: `10.0.0.${idx + 1}:32400`,
+          displayUrl: `http://10.0.0.${idx + 1}:32400/${'p'.repeat(210)}`,
+          enabled: true
+        }))
+      ],
+      customOrigins: ['http://192.168.1.50/*']
+    };
+    globalThis.chrome = {
+      storage: {
+        sync: {
+          get: async (defaults) => ({ ...defaults, ...syncState }),
+          set: async (patch) => Object.assign(syncState, patch)
+        }
+      }
+    };
+    try {
+      await assert.rejects(
+        () => saveCustomServer(normalizeServerInput(`http://192.168.1.50:32400/${'x'.repeat(1800)}`)),
+        /sync storage size limit/i
+      );
+    } finally {
+      globalThis.chrome = prevChrome;
+    }
+  });
+
+  it('sanitizes background getState snapshots, clamps queue IDs, and keeps active playing tab from paused updates', async () => {
+    const prevChrome = globalThis.chrome;
+    const extId = 'test-ext-audit-2026';
+    const messageListeners = [];
+    const sessionStore = {};
+    const mockTabs = new Map([
+      [601, { id: 601, url: 'https://app.plex.tv/desktop', title: 'Playing Tab', active: true, windowId: 1 }],
+      [602, { id: 602, url: 'https://app.plex.tv/desktop', title: 'Paused Tab', active: false, windowId: 1 }]
+    ]);
+
+    globalThis.chrome = {
+      runtime: {
+        id: extId,
+        getURL: (p = '') => `chrome-extension://${extId}/${p}`,
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        onMessage: { addListener: (fn) => messageListeners.push(fn) },
+        sendMessage: async () => {}
+      },
+      commands: { onCommand: { addListener: () => {} } },
+      permissions: {
+        contains: async () => true,
+        onAdded: { addListener: () => {} },
+        onRemoved: { addListener: () => {} }
+      },
+      storage: {
+        sync: {
+          get: async (d) => ({ ...d, customServers: [], customOrigins: [], builtinServerEnabled: true }),
+          set: async () => {}
+        },
+        session: {
+          get: async (d) => ({ ...d, ...sessionStore }),
+          set: async (patch) => Object.assign(sessionStore, patch)
+        },
+        local: { get: async (d) => ({ ...d }), set: async () => {} },
+        onChanged: { addListener: () => {} }
+      },
+      tabs: {
+        query: async () => Array.from(mockTabs.values()),
+        get: async (id) => mockTabs.get(id) || null,
+        sendMessage: async () => ({
+          hasMedia: true,
+          isPlaying: true,
+          title: 'Live Track',
+          artworkUrl: 'javascript:alert(1)',
+          playQueueID: { huge: 'obj' },
+          playQueueItemID: -2
+        }),
+        onRemoved: { addListener: () => {} },
+        onActivated: { addListener: () => {} },
+        onUpdated: { addListener: () => {} }
+      },
+      windows: {
+        getLastFocused: async () => ({ id: 1, state: 'normal' }),
+        onFocusChanged: { addListener: () => {} }
+      },
+      action: { setIcon: async () => {}, setBadgeText: async () => {}, setTitle: async () => {} },
+      scripting: { getRegisteredContentScripts: async () => [] }
+    };
+
+    try {
+      await import(`../background/background.js?audit2026=${Date.now()}`);
+      const onMessage = messageListeners[0];
+      const extSender = { id: extId, url: `chrome-extension://${extId}/popup/popup.html` };
+      const playingSender = { id: extId, frameId: 0, tab: mockTabs.get(601) };
+      const pausedSender = { id: extId, frameId: 0, tab: mockTabs.get(602) };
+
+      await new Promise((resolve) =>
+        onMessage(
+          {
+            type: 'PLEX_STATE_UPDATE',
+            state: {
+              hasMedia: true,
+              isPlaying: true,
+              title: 'Playing Song',
+              playQueueID: 'x'.repeat(100),
+              playQueueItemID: -3
+            }
+          },
+          playingSender,
+          resolve
+        )
+      );
+      assert.equal(sessionStore.lastActivePlexTabId, 601);
+      assert.equal(sessionStore.sessionTabStates['601'].playQueueID, null);
+      assert.equal(sessionStore.sessionTabStates['601'].playQueueItemID, -3);
+
+      // Paused background tab update must NOT steal lastActivePlexTabId while 601 is playing
+      await new Promise((resolve) =>
+        onMessage(
+          {
+            type: 'PLEX_STATE_UPDATE',
+            state: { hasMedia: true, isPlaying: false, isPaused: true, title: 'Paused Song' }
+          },
+          pausedSender,
+          resolve
+        )
+      );
+      assert.equal(sessionStore.lastActivePlexTabId, 601);
+
+      // forceFresh getState response is sanitized before caching in tabStates
+      const freshRes = await new Promise((resolve) =>
+        onMessage({ type: 'GET_ACTIVE_PLEX_TAB', forceFresh: true }, extSender, resolve)
+      );
+      assert.equal(freshRes.state.artworkUrl, '');
+      assert.equal(freshRes.state.playQueueID, null);
+      assert.equal(freshRes.state.playQueueItemID, -2);
+    } finally {
+      globalThis.chrome = prevChrome;
+    }
+  });
+
+  it('isolates credentials across inactive playQueues, keeps lastQueueUrl token-free, prefers entity ID on ratingKey match, and rejects NaN volume', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const posted = [];
+    const fetchHeaders = [];
+    const msgListeners = [];
+    const reduxState = {
+      ui: {
+        audioVideoPlayer: {
+          serverEntityID: 'server--A',
+          playQueue: {
+            playQueueID: 55,
+            playQueueSelectedItemID: 1001,
+            playQueueItems: ['pqi--1001', 'pqi--1002']
+          }
+        }
+      },
+      entities: {
+        servers: { 'server--A': { uri: 'http://server-a:32400', accessToken: 'TOKEN_A' } },
+        playQueueItems: {
+          'pqi--1001': { playQueueItemID: 1001, metadataItem: 'm--1' },
+          'pqi--1002': { playQueueItemID: 1002, metadataItem: 'm--2' }
+        },
+        metadataItems: {
+          'm--1': { ratingKey: '10', title: 'Track 1', type: 'track', duration: 100000 },
+          'm--2': { ratingKey: '20', title: 'Track 2', type: 'track', duration: 100000 }
+        }
+      }
+    };
+    const store = { getState: () => reduxState, dispatch: () => {} };
+    const plexEl = { __reactFiber$1: { memoizedProps: { store }, return: null, child: null, sibling: null } };
+
+    const sandbox = {
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      Promise, Date, Math, Number, Boolean, String, Array, Map, Set, Object, JSON, URL,
+      parseFloat, parseInt, encodeURIComponent,
+      navigator: { mediaSession: { metadata: null, setActionHandler: () => {} } },
+      location: { href: 'https://app.plex.tv/desktop/#!/', origin: 'https://app.plex.tv', hash: '' },
+      document: {
+        body: {},
+        getElementById: () => null,
+        querySelector: (sel) => (sel === '#plex' ? plexEl : null),
+        querySelectorAll: () => []
+      },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      Element: class { setPointerCapture() {} releasePointerCapture() {} },
+      XMLHttpRequest: class { open() {} send() {} addEventListener() {} },
+      fetch: async (url, init = {}) => {
+        fetchHeaders.push({ url, headers: init.headers || {} });
+        return {
+          ok: true,
+          clone() { return this; },
+          json: async () => ({
+            MediaContainer: {
+              playQueueID: 55,
+              playQueueSelectedItemID: 1001,
+              Metadata: [{ playQueueItemID: 1001, ratingKey: '10', title: 'Track 1' }]
+            }
+          })
+        };
+      }
+    };
+    sandbox.window = {
+      location: sandbox.location,
+      navigator: sandbox.navigator,
+      document: sandbox.document,
+      fetch: sandbox.fetch,
+      XMLHttpRequest: sandbox.XMLHttpRequest,
+      addEventListener: (ev, fn) => { if (ev === 'message') msgListeners.push(fn); },
+      removeEventListener: () => {},
+      postMessage: (msg) => posted.push(msg)
+    };
+
+    vm.runInNewContext(bridgeCode, sandbox);
+    const onMsg = msgListeners[0];
+
+    // Seed Server A token on active playQueue 55
+    await sandbox.window.__PLAYKEYS_ON_NET_PAYLOAD__(
+      'http://server-a:32400/playQueues/55?own=1&X-Plex-Token=TOKEN_A',
+      { MediaContainer: { playQueueID: 55, playQueueSelectedItemID: 1001, Metadata: [{ playQueueItemID: 1001, ratingKey: '10', title: 'Track 1', thumb: '/t/1' }] } },
+      { method: 'GET' }
+    );
+
+    // Inactive playQueue 999 on Server B with TOKEN_B must NOT overwrite Server A's token/lastQueueUrl
+    sandbox.window.__PLAYKEYS_ON_NET_PAYLOAD__(
+      'http://server-b:32400/playQueues/999?own=1&X-Plex-Token=TOKEN_B',
+      { MediaContainer: { playQueueID: 999, playQueueSelectedItemID: 999, Metadata: [{ playQueueItemID: 999, title: 'Other' }] } },
+      { method: 'GET' }
+    );
+    await onMsg({ source: sandbox.window, data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'refreshQueue', value: false, requestId: 'rq1' } });
+    assert.equal(fetchHeaders[fetchHeaders.length - 1].url.includes('server-a:32400/playQueues/55'), true);
+    assert.equal(fetchHeaders[fetchHeaders.length - 1].url.includes('TOKEN_A'), false);
+    assert.equal(fetchHeaders[fetchHeaders.length - 1].headers['X-Plex-Token'], 'TOKEN_A');
+
+    // playQueueItemViaRedux uses entity ID 1002 when stale targetId 9999 misses and ratingKey '20' matches
+    await onMsg({
+      source: sandbox.window,
+      data: {
+        source: 'PLAYKEYS_CONTENT_SCRIPT',
+        action: 'playQueueItem',
+        value: { playQueueItemID: 9999, ratingKey: '20', title: 'Track 2', index: 1 },
+        requestId: 'pq-rk'
+      }
+    });
+    const pqResp = posted.find((m) => m.requestId === 'pq-rk');
+    assert.equal(pqResp.handled, true);
+    assert.equal(pqResp.result.selectedItemID, 1002);
+
+    // setVolume(NaN) returns handled: false instead of muting to 0
+    await onMsg({
+      source: sandbox.window,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'setVolume', value: NaN, requestId: 'v-nan' }
+    });
+    assert.equal(posted.find((m) => m.requestId === 'v-nan').handled, false);
+  });
+
+  it('guards content.js prototype actions, exposes queue IDs in getState, and excludes Player/Playback/AirPlay labels', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const contentCode = fs.readFileSync(path.resolve('content/content.js'), 'utf8');
+
+    let onRuntimeMsg = null;
+    const windowListeners = new Map();
+    const clickLog = [];
+
+    const makeBtn = (label) => ({
+      tagName: 'BUTTON',
+      dataset: {},
+      className: '',
+      classList: { contains: () => false },
+      offsetParent: {},
+      offsetWidth: 32,
+      offsetHeight: 32,
+      getAttribute: (name) => (name === 'aria-label' ? label : null),
+      getClientRects: () => [{ width: 32, height: 32 }],
+      checkVisibility: () => true,
+      matches: (sel) => {
+        if (sel.includes('aria-label="Play"')) return label === 'Play';
+        if (sel.includes('aria-label^="Play "')) {
+          return /^Play /i.test(label) && !/Queue|Playlist|Autoplay|Player|Playback|AirPlay/i.test(label);
+        }
+        return false;
+      },
+      querySelector: () => null,
+      dispatchEvent: () => true,
+      click: () => clickLog.push(label),
+      focus: () => {}
+    });
+
+    const decoyButtons = [
+      makeBtn('Expand Player'),
+      makeBtn('Minimize Player'),
+      makeBtn('Playback Settings'),
+      makeBtn('AirPlay'),
+      makeBtn('Play')
+    ];
+
+    const sandbox = {
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+      setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+      Promise, Date, Math, Number, Boolean, Array, Map, Set, Object, URL,
+      Element: class {},
+      MutationObserver: class { observe() {} disconnect() {} },
+      Event: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      navigator: { mediaSession: { metadata: null } },
+      location: { href: 'https://app.plex.tv/desktop/#!/', origin: 'https://app.plex.tv' },
+      document: {
+        body: { innerText: '' },
+        documentElement: {},
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          if (sel === 'video, audio' || sel === '[class*="PlayerControls-"], [class*="PlayerContainer-"]') return [];
+          return decoyButtons;
+        }
+      },
+      chrome: {
+        runtime: {
+          id: 'test-ext',
+          onMessage: { addListener: (fn) => { onRuntimeMsg = fn; } },
+          sendMessage: async (msg) => {
+            if (msg.type === 'VERIFY_PLEX_TAB') return { authorized: true };
+            return { received: true };
+          }
+        }
+      }
+    };
+    sandbox.window = {
+      location: sandbox.location,
+      navigator: sandbox.navigator,
+      document: sandbox.document,
+      addEventListener: (ev, fn) => {
+        const list = windowListeners.get(ev) || [];
+        list.push(fn);
+        windowListeners.set(ev, list);
+      },
+      removeEventListener: () => {},
+      postMessage: () => {}
+    };
+
+    vm.runInNewContext(contentCode, sandbox);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Prototype action key must be rejected as unknown
+    const protoRes = await new Promise((resolve) => onRuntimeMsg({ action: 'toString' }, {}, resolve));
+    assert.equal(protoRes.success, false);
+    assert.match(protoRes.error, /Unknown action/i);
+
+    // QUEUE_UPDATE hydrates playQueueID, playQueueItemID, and ratingKey into getState
+    for (const fn of windowListeners.get('message') || []) {
+      fn({
+        source: sandbox.window,
+        origin: 'https://app.plex.tv',
+        data: {
+          source: 'PLAYKEYS_PAGE_BRIDGE',
+          type: 'QUEUE_UPDATE',
+          data: {
+            playQueueID: 42,
+            selectedItemID: 702,
+            items: [{ playQueueItemID: 702, ratingKey: 'rk-702', title: 'Unknown Track' }]
+          }
+        }
+      });
+    }
+    const state = await new Promise((resolve) => onRuntimeMsg({ action: 'getState' }, {}, resolve));
+    assert.equal(state.playQueueID, 42);
+    assert.equal(state.playQueueItemID, 702);
+    assert.equal(state.ratingKey, 'rk-702');
+
+    // Play button resolution skips Expand Player / Minimize Player / Playback Settings / AirPlay
+    const playRes = await new Promise((resolve) => onRuntimeMsg({ action: 'playPause' }, {}, resolve));
+    assert.equal(playRes.success, true);
+    assert.deepEqual(clickLog, ['Play']);
+  });
+});
