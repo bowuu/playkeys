@@ -131,6 +131,9 @@ document.addEventListener('DOMContentLoaded', () => {
       popoutBounceRaf = requestAnimationFrame(() => {
         popoutBounceRaf = null;
         refreshAllMetaBounces();
+        if (typeof renderQueueVirtualWindow === 'function' && isQueuePanelVisible()) {
+          renderQueueVirtualWindow(false);
+        }
       });
       clearTimeout(popoutSaveTimer);
       popoutSaveTimer = setTimeout(() => {
@@ -1227,6 +1230,7 @@ document.addEventListener('DOMContentLoaded', () => {
             renderTimeLabels(liveTime, dur);
             seekPercent = (liveTime / dur) * 100;
             seekBar.value = seekPercent;
+            seekBar.setAttribute('aria-valuetext', `${formatTime(liveTime)} of ${formatTime(dur)}`);
             updateSliderFill(seekBar, seekPercent);
           }
 
@@ -1251,10 +1255,12 @@ document.addEventListener('DOMContentLoaded', () => {
           if (dur > 0) {
             seekPercent = (curTime / dur) * 100;
             seekBar.value = seekPercent;
+            seekBar.setAttribute('aria-valuetext', `${formatTime(curTime)} of ${formatTime(dur)}`);
             updateSliderFill(seekBar, seekPercent);
           } else {
             seekPercent = 0;
             seekBar.value = 0;
+            seekBar.setAttribute('aria-valuetext', '0:00 of 0:00');
             updateSliderFill(seekBar, 0);
           }
         }
@@ -1778,7 +1784,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Quick One-Click Connect for Detected Local Server
   btnGrantDetected.addEventListener('click', async () => {
-    if (!detectedTab || !detectedTab.url) return;
+    if (!detectedTab || !detectedTab.url || btnGrantDetected.disabled) return;
+    btnGrantDetected.disabled = true;
 
     try {
       const normalized = normalizeServerInput(detectedTab.url);
@@ -1822,6 +1829,8 @@ document.addEventListener('DOMContentLoaded', () => {
       await chrome.storage?.session?.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
       showPopupToast(err?.message || 'Could not connect to detected Plex server.');
       console.warn('[Playkeys Popup] Quick grant error:', err);
+    } finally {
+      btnGrantDetected.disabled = false;
     }
   });
 
@@ -2765,10 +2774,15 @@ document.addEventListener('DOMContentLoaded', () => {
     queueEmpty.classList.add('hidden');
     queueList.classList.remove('hidden');
 
-    // Hash structural item fields excluding query tokens so we never duplicate X-Plex-Token in memory
+    // Hash structural item fields excluding X-Plex-Token so we never retain tokens in memory
     const itemsKey = queue.items
       .map((i) => {
-        const artKey = typeof i.artworkUrl === 'string' ? i.artworkUrl.split('?')[0] : '';
+        const artKey =
+          typeof i.artworkUrl === 'string'
+            ? i.artworkUrl.replace(/([?&])X-Plex-Token=[^&]*(&?)/gi, (_, sep, trailing) =>
+                trailing ? sep : ''
+              )
+            : '';
         return `${i.playQueueItemID}|${i.title || ''}|${i.artist || ''}|${i.album || ''}|${i.duration || 0}|${artKey}`;
       })
       .join('\n');
