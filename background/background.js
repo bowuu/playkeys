@@ -169,6 +169,14 @@ function sanitizeIncomingPlayerState(raw) {
       artworkUrl = '';
     }
   }
+  const clampId = (val) => {
+    if (typeof val === 'number' && Number.isSafeInteger(val)) return val;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      return trimmed && trimmed.length <= 40 ? trimmed : null;
+    }
+    return null;
+  };
   return {
     hasMedia: Boolean(raw.hasMedia),
     isPlaying: Boolean(raw.isPlaying),
@@ -197,9 +205,8 @@ function sanitizeIncomingPlayerState(raw) {
     samplingRate: Math.round(clampNum(raw.samplingRate, 0, 1e8)),
     channels: Math.round(clampNum(raw.channels, 0, 64)),
     videoHeight: Math.round(clampNum(raw.videoHeight, 0, 16384)),
-    playQueueID: raw.playQueueID !== undefined && raw.playQueueID !== null ? raw.playQueueID : null,
-    playQueueItemID:
-      raw.playQueueItemID !== undefined && raw.playQueueItemID !== null ? raw.playQueueItemID : null,
+    playQueueID: clampId(raw.playQueueID),
+    playQueueItemID: clampId(raw.playQueueItemID),
     ratingKey: clampStr(raw.ratingKey, 80)
   };
 }
@@ -215,6 +222,7 @@ function isMeaningfullySameState(prev, next) {
     prev.title === next.title &&
     prev.artist === next.artist &&
     prev.album === next.album &&
+    prev.mediaType === next.mediaType &&
     prev.artworkUrl === next.artworkUrl &&
     prev.duration === next.duration &&
     prev.volume === next.volume &&
@@ -226,8 +234,14 @@ function isMeaningfullySameState(prev, next) {
     prev.audioCodec === next.audioCodec &&
     prev.videoCodec === next.videoCodec &&
     prev.bitrate === next.bitrate &&
+    prev.audioBitrate === next.audioBitrate &&
+    prev.bitDepth === next.bitDepth &&
+    prev.samplingRate === next.samplingRate &&
+    prev.channels === next.channels &&
+    prev.videoHeight === next.videoHeight &&
     prev.playQueueID === next.playQueueID &&
     prev.playQueueItemID === next.playQueueItemID &&
+    prev.ratingKey === next.ratingKey &&
     Math.abs((prev.currentTime || 0) - (next.currentTime || 0)) < 1
   );
 }
@@ -390,7 +404,7 @@ async function runSyncCustomOriginsAndTabs() {
         if (clearTabState(t.id, { clearPinned: true })) {
           stateChanged = true;
         }
-        if (wasTracked || matchesDisabled) {
+        if (!t.discarded && (wasTracked || matchesDisabled)) {
           chrome.tabs.sendMessage(t.id, { action: 'disableIfUnauthorized' }).catch(() => {});
         }
       }
@@ -866,8 +880,8 @@ async function injectIntoAllOpenPlexTabs() {
       let updated = false;
       await Promise.allSettled(
         targets.map(async (tab) => {
-          const state = await ensureScriptsInjected(tab.id);
-          if (state && typeof state === 'object') {
+          const state = sanitizeIncomingPlayerState(await ensureScriptsInjected(tab.id));
+          if (state) {
             tabStates.set(tab.id, state);
             updated = true;
           }
@@ -922,7 +936,7 @@ async function discoverBestPlexTab(prequeriedTabs = null) {
     let anyUpdated = false;
     await Promise.allSettled(
       tabsToProbe.map(async (tab) => {
-        const existingState = await ensureScriptsInjected(tab.id);
+        const existingState = sanitizeIncomingPlayerState(await ensureScriptsInjected(tab.id));
         if (existingState) {
           tabStates.set(tab.id, existingState);
           anyUpdated = true;
@@ -1060,9 +1074,9 @@ async function executePlayerActionInternal(actionName, value = null, { targetTab
   let willStartPlayback = actionName === 'play' || actionName === 'playQueueItem';
 
   if (actionName === 'playPause') {
-    const fresh = await sendTabAction(tab.id, 'getState');
-    const state = fresh && typeof fresh.isPlaying === 'boolean' ? fresh : tabStates.get(tab.id);
-    if (fresh && typeof fresh.isPlaying === 'boolean') {
+    const fresh = sanitizeIncomingPlayerState(await sendTabAction(tab.id, 'getState'));
+    const state = fresh || tabStates.get(tab.id);
+    if (fresh) {
       tabStates.set(tab.id, fresh);
     }
     if (!state?.isPlaying) {
@@ -1097,16 +1111,17 @@ async function executePlayerActionInternal(actionName, value = null, { targetTab
     await refreshGlobalBadge({ immediateIdle: true });
   } else if ((willStartPlayback && result?.success !== false) || pausedOthers) {
     if (willStartPlayback && result?.success !== false) {
-      const updated = await sendTabAction(tab.id, 'getState');
-      if (updated && typeof updated.isPlaying === 'boolean') {
+      const updated = sanitizeIncomingPlayerState(await sendTabAction(tab.id, 'getState'));
+      if (updated) {
         tabStates.set(tab.id, updated);
       }
       lastActivePlexTabId = tab.id;
     }
     await persistSessionState();
     await refreshGlobalBadge();
-  } else if (Number.isInteger(targetTabId) && result?.success !== false) {
+  } else if (Number.isInteger(targetTabId) && result?.success !== false && lastActivePlexTabId !== tab.id) {
     lastActivePlexTabId = tab.id;
+    await persistSessionState();
   }
 
   return result;
@@ -1441,6 +1456,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   switch (message.type) {
     case 'VERIFY_PLEX_TAB': {
+      if (sender.id && sender.id !== chrome.runtime.id) return;
       if (sender.frameId && sender.frameId !== 0) {
         sendResponse({ authorized: false });
         return;
@@ -1454,6 +1470,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'PLEX_STATE_UPDATE': {
+      if (sender.id && sender.id !== chrome.runtime.id) return;
       if (sender.frameId && sender.frameId !== 0) return;
       const sanitizedState = sanitizeIncomingPlayerState(message.state);
       if (!sanitizedState) {
@@ -1471,9 +1488,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           );
           const hasDifferentPin = Boolean(pinnedPlexTabId && pinnedPlexTabId !== tabId);
           const prevActive = lastActivePlexTabId;
+          const prevActiveHasMedia = Boolean(prevActive && tabStates.get(prevActive)?.hasMedia);
           if (
             (!hasDifferentPin &&
-              (sanitizedState.isPlaying || sanitizedState.hasMedia || !anotherTabPlaying)) ||
+              (sanitizedState.isPlaying ||
+                (!anotherTabPlaying && (sanitizedState.hasMedia || !prevActiveHasMedia)))) ||
             (hasDifferentPin && !lastActivePlexTabId)
           ) {
             lastActivePlexTabId = tabId;
@@ -1493,6 +1512,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'PLEX_TAB_CLOSING': {
+      if (sender.id && sender.id !== chrome.runtime.id) return;
       if (sender.frameId && sender.frameId !== 0) return;
       (async () => {
         await ensureSessionLoaded();
@@ -1558,7 +1578,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             (state.isPlaying && Date.now() - (state.timestamp || 0) > 400)
           ) {
             try {
-              const freshState = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
+              const freshState = sanitizeIncomingPlayerState(
+                await chrome.tabs.sendMessage(tab.id, { action: 'getState' })
+              );
               if (freshState) {
                 state = freshState;
                 tabStates.set(tab.id, freshState);
@@ -1905,8 +1927,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     if (await isConfiguredPlexUrl(tab.url)) {
       await ensureSessionLoaded();
       const wasTracked = tabStates.has(tabId);
-      const state = await ensureScriptsInjected(tabId);
-      if (state && typeof state === 'object') {
+      const state = sanitizeIncomingPlayerState(await ensureScriptsInjected(tabId));
+      if (state) {
         const prev = tabStates.get(tabId);
         tabStates.set(tabId, state);
         if (!wasTracked || !isMeaningfullySameState(prev, state)) {
@@ -1939,7 +1961,10 @@ chrome.runtime.onInstalled.addListener(async () => {
   await migrateStoredSyncPrefs();
   await ensureSessionLoaded();
   let pruned = false;
-  for (const tabId of Array.from(tabStates.keys())) {
+  const idsToValidate = new Set(tabStates.keys());
+  if (lastActivePlexTabId !== null) idsToValidate.add(lastActivePlexTabId);
+  if (pinnedPlexTabId !== null) idsToValidate.add(pinnedPlexTabId);
+  for (const tabId of idsToValidate) {
     const valid = await getValidPlexTab(tabId);
     if (!valid) pruned = true;
   }
