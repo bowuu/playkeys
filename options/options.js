@@ -123,6 +123,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Server management references
   const addServerForm = document.getElementById('addServerForm');
+  const btnAddServer = document.getElementById('btnAddServer');
   const serverUrlInput = document.getElementById('serverUrlInput');
   const originNotice = document.getElementById('originNotice');
   const builtinServerRow = document.getElementById('builtinServerRow');
@@ -790,6 +791,7 @@ document.addEventListener('DOMContentLoaded', () => {
    */
   addServerForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (btnAddServer?.disabled) return;
     const rawUrl = serverUrlInput.value;
 
     let normalized;
@@ -816,6 +818,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     })();
 
+    if (btnAddServer) btnAddServer.disabled = true;
     try {
       await chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_QUICK_CONNECT' }).catch(() => {});
       const granted = await chrome.permissions.request({
@@ -851,6 +854,8 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (err) {
       console.error('[Playkeys Options] Add server failed:', err);
       showNotice(`Error adding server: ${err.message}`, true);
+    } finally {
+      if (btnAddServer) btnAddServer.disabled = false;
     }
   });
 
@@ -1204,7 +1209,16 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       if (radio.checked) prevVal = radio.value;
     });
+    return (nextVal) => {
+      prevVal = validSet.has(nextVal) ? nextVal : fallback;
+    };
   }
+
+  let syncThemePrev = () => {};
+  let syncBackgroundPrev = () => {};
+  let syncRatingModePrev = () => {};
+  let syncProgressStylePrev = () => {};
+  let syncIndicatorPrev = () => {};
 
   async function loadPreferences() {
     try {
@@ -1244,6 +1258,11 @@ document.addEventListener('DOMContentLoaded', () => {
       applyCardSelection(ratingModeGrid, ratingModeRadios, 'data-mode', mode);
       applyCardSelection(progressBarStyleGrid, progressBarStyleRadios, 'data-style', style);
       applyCardSelection(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', indicator);
+      syncThemePrev(theme);
+      syncBackgroundPrev(background);
+      syncRatingModePrev(mode);
+      syncProgressStylePrev(style);
+      syncIndicatorPrev(indicator);
       const highlightEnabled = Boolean(prefs.highlightUnknownTracks);
       if (highlightUnknownTracksToggle) {
         highlightUnknownTracksToggle.checked = highlightEnabled;
@@ -1496,25 +1515,25 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  bindCardPreference(popupThemeGrid, popupThemeRadios, 'data-theme', 'popupTheme', VALID_THEMES, DEFAULT_THEME_ID, 'Theme preference saved.', (val) => {
+  syncThemePrev = bindCardPreference(popupThemeGrid, popupThemeRadios, 'data-theme', 'popupTheme', VALID_THEMES, DEFAULT_THEME_ID, 'Theme preference saved.', (val) => {
     currentTheme = val;
     syncThemeCache();
     renderLivePreview();
   });
-  bindCardPreference(popupBackgroundGrid, popupBackgroundRadios, 'data-background', 'popupBackground', VALID_BACKGROUNDS, normalizeBackgroundStyle(), 'Background style saved.', (val) => {
+  syncBackgroundPrev = bindCardPreference(popupBackgroundGrid, popupBackgroundRadios, 'data-background', 'popupBackground', VALID_BACKGROUNDS, normalizeBackgroundStyle(), 'Background style saved.', (val) => {
     currentBackground = val;
     syncThemeCache();
     renderLivePreview();
   });
-  bindCardPreference(ratingModeGrid, ratingModeRadios, 'data-mode', 'ratingMode', VALID_RATING_MODES, DEFAULT_RATING_MODE, 'Rating preference saved.', (val) => {
+  syncRatingModePrev = bindCardPreference(ratingModeGrid, ratingModeRadios, 'data-mode', 'ratingMode', VALID_RATING_MODES, DEFAULT_RATING_MODE, 'Rating preference saved.', (val) => {
     currentRatingMode = val;
     renderLivePreview();
   });
-  bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, DEFAULT_PROGRESS_STYLE, 'Progress bar style saved.', (val) => {
+  syncProgressStylePrev = bindCardPreference(progressBarStyleGrid, progressBarStyleRadios, 'data-style', 'progressBarStyle', VALID_PROGRESS_STYLES, DEFAULT_PROGRESS_STYLE, 'Progress bar style saved.', (val) => {
     currentProgressStyle = val;
     renderLivePreview();
   });
-  bindCardPreference(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', 'toolbarIndicatorStyle', VALID_INDICATOR_STYLES, DEFAULT_INDICATOR_STYLE, 'Toolbar indicator saved.');
+  syncIndicatorPrev = bindCardPreference(toolbarIndicatorGrid, toolbarIndicatorRadios, 'data-indicator', 'toolbarIndicatorStyle', VALID_INDICATOR_STYLES, DEFAULT_INDICATOR_STYLE, 'Toolbar indicator saved.');
 
   function syncAdvancedDiagnosticsBadge(isActive) {
     if (advancedActiveBadge) {
@@ -1563,6 +1582,7 @@ document.addEventListener('DOMContentLoaded', () => {
         showPrefsToast('Settings exported.');
       } catch (err) {
         console.warn('[Playkeys Options] Export error:', err);
+        showBackupNotice('Could not export settings.', true);
       }
     });
   }
@@ -1766,6 +1786,11 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
+  const isMacPlatform =
+    navigator.userAgentData?.platform === 'macOS' ||
+    /Mac/i.test(navigator.platform || navigator.userAgent || '');
+  const formatPlatformShortcut = (binding) => formatShortcutLabel(binding, { isMac: isMacPlatform });
+
   /**
    * Render & Bind Customizable Popup Shortcuts
    */
@@ -1790,9 +1815,9 @@ document.addEventListener('DOMContentLoaded', () => {
       bindBtn.textContent = isListening
         ? 'Press key...'
         : currentBinding
-          ? formatShortcutLabel(currentBinding)
+          ? formatPlatformShortcut(currentBinding)
           : 'Unassigned';
-      bindBtn.setAttribute('aria-label', `${display.label} shortcut: ${currentBinding ? formatShortcutLabel(currentBinding) : 'Unassigned'}. Click to change.`);
+      bindBtn.setAttribute('aria-label', `${display.label} shortcut: ${currentBinding ? formatPlatformShortcut(currentBinding) : 'Unassigned'}. Click to change.`);
 
       bindBtn.dataset.actionId = action.id;
       bindBtn.addEventListener('click', (e) => {
@@ -1885,8 +1910,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (isBrowserReservedShortcut(combo)) warnings.push('may conflict with browser shortcut');
     if (/^Digit[1-5]$/.test(combo)) warnings.push('overrides 1–5 star quick rating');
     const msg = warnings.length > 0
-      ? `Bound ${formatShortcutLabel(combo)} (${warnings.join('; ')}).`
-      : `Bound ${formatShortcutLabel(combo)}.`;
+      ? `Bound ${formatPlatformShortcut(combo)} (${warnings.join('; ')}).`
+      : `Bound ${formatPlatformShortcut(combo)}.`;
     savePopupShortcuts(updated, msg, targetId);
   });
 
