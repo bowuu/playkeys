@@ -12,6 +12,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveAccentTokens } from '../shared/accents.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -191,7 +192,8 @@ class CdpClient {
   }
 }
 
-function buildChromeMockScript(scenario) {
+function buildChromeMockScript(scenario, baseUrl) {
+  const defaultArtworkUrl = baseUrl ? `${baseUrl}/options/preview-cover.jpg` : SAMPLE_ARTWORK_URL;
   const cfg = JSON.stringify({
     storage: {
       popupTheme: scenario.theme || 'dark',
@@ -229,7 +231,7 @@ function buildChromeMockScript(scenario) {
     album: scenario.album ?? 'Album Name',
     mediaType: scenario.mediaType ?? '',
     pinnedTabId: scenario.pinnedTabId ?? null,
-    artworkUrl: scenario.artworkUrl ?? SAMPLE_ARTWORK_URL,
+    artworkUrl: scenario.artworkUrl ?? defaultArtworkUrl,
     queueTitles: scenario.queueTitles || null,
     queueCount: scenario.queueCount ?? 10,
     queueSelectedItemId: scenario.queueSelectedItemId ?? 1001,
@@ -447,7 +449,7 @@ async function runScenario(cdp, baseUrl, scenario) {
 
     const { identifier } = await cdp.send(
       'Page.addScriptToEvaluateOnNewDocument',
-      { source: buildChromeMockScript(scenario) },
+      { source: buildChromeMockScript(scenario, baseUrl) },
       sessionId
     );
 
@@ -592,6 +594,11 @@ async function runScenario(cdp, baseUrl, scenario) {
             starFill: starBg ? getComputedStyle(starBg).fill : '',
             thumbColor: thumbBtn ? getComputedStyle(thumbBtn).color : '',
             seekSliderHeight: document.getElementById('seekBar') ? Math.round(document.getElementById('seekBar').getBoundingClientRect().height * 10) / 10 : 0,
+            minimalBarHeight: (() => {
+              const w = document.getElementById('seekBarWrapper');
+              if (!w || !w.classList.contains('minimal-mode')) return 0;
+              return Math.round(parseFloat(getComputedStyle(w, '::before').height || '0') * 10) / 10;
+            })(),
             waveStrokeWidth: document.getElementById('wavePlayed') ? parseFloat(getComputedStyle(document.getElementById('wavePlayed')).strokeWidth) : 0,
             playBtnBottom: playBtn ? Math.round(playBtn.bottom) : 0,
             shuffleRight: btnShuffle ? Math.round(btnShuffle.right) : 0,
@@ -975,7 +982,8 @@ async function main() {
     assert.equal(popoutDefault.metrics.resetPopoutSizeBtnVisible, false, 'Reset size button should be hidden at default popout size');
     assert.ok(popoutDefault.metrics.unpopoutRect && popoutDefault.metrics.headerOptionsRect && popoutDefault.metrics.unpopoutRect.right <= popoutDefault.metrics.headerOptionsRect.left, 'Un-popout button should sit left of settings button');
     assert.ok(popoutDefault.customResult?.messages?.some((m) => m.type === 'DOCK_POPOUT_TO_FLYOUT'), 'Expected unpopoutBtn click to send DOCK_POPOUT_TO_FLYOUT');
-    assert.ok(popoutDefault.customResult?.handoffRaw, 'Expected unpopoutBtn click to write handoff snapshot');
+    assert.ok(popoutDefault.customResult?.messages?.some((m) => m.type === 'SAVE_POPOUT_HANDOFF' && m.target === 'flyout'), 'Expected unpopoutBtn click to send SAVE_POPOUT_HANDOFF in memory');
+    assert.equal(popoutDefault.customResult?.handoffRaw, null, 'Expected handoff snapshot NOT to be written to localStorage');
     assert.ok(popoutDefault.metrics.scrollHeight <= popoutDefault.metrics.clientHeight, 'Popout default overflowed vertically');
     assert.ok(Math.abs(popoutDefault.metrics.artworkWidth - baseline.metrics.artworkWidth) <= 4, `Popout default art ${popoutDefault.metrics.artworkWidth} != popup ${baseline.metrics.artworkWidth}`);
     captures.push({
@@ -1742,7 +1750,8 @@ async function main() {
     assert.equal(optionsView.customResult.advState.advBadgeHiddenWhenDisabled, true, 'Advanced active badge should hide when diagnostic option is disabled');
     assert.equal(optionsView.customResult.pickerOpen, true, 'Custom color picker popover should open');
     assert.equal(optionsView.customResult.customHexText, '#22C55E', 'Custom hex label should update');
-    assert.equal(optionsView.customResult.previewAccentAfterCustom, '#22c55e', 'Live preview accent should update to custom hex');
+    const expectedLightGreen = resolveAccentTokens('custom', '#22c55e', 'light').accent;
+    assert.equal(optionsView.customResult.previewAccentAfterCustom, expectedLightGreen, 'Live preview accent should update to AA-adjusted custom hex');
     assert.ok(optionsView.customResult.shortcutRows >= 8, `Expected >= 8 popup shortcut rows, got ${optionsView.customResult.shortcutRows}`);
     assert.equal(optionsView.customResult.shortcutsSidebarHidden, true, 'Sidebar live preview should hide on Shortcuts tab');
     assert.equal(optionsView.customResult.listeningBeforeTab, true, 'Clicking bind button should enter listening state');
@@ -1899,7 +1908,8 @@ async function main() {
     const minimalBar = await runScenario(cdp, baseUrl, { progressStyle: 'minimal' });
     assert.equal(flatBar.metrics.seekSliderHeight, 4, 'Classic Flat height should be 4px');
     assert.equal(dotBar.metrics.seekSliderHeight, 4, 'Classic Dot height should be 4px');
-    assert.equal(minimalBar.metrics.seekSliderHeight, 7, 'Minimal Bar height should be 7px');
+    assert.equal(minimalBar.metrics.minimalBarHeight, 7, 'Minimal Bar visual track height should be 7px');
+    assert.ok(minimalBar.metrics.seekSliderHeight >= 22, `Minimal Bar hit target should be >= 22px, got ${minimalBar.metrics.seekSliderHeight}`);
     assert.equal(baseline.metrics.waveStrokeWidth, 3, 'Wave played stroke width should be 3px');
 
     // 14. Upward volume popover placement from bottom bar

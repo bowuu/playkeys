@@ -2,18 +2,25 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  MAX_SERVER_CUSTOM_NAME_LENGTH,
   normalizeServerInput,
+  normalizeServerCustomName,
+  resolveServerDisplayLabel,
   matchesOriginPattern,
   matchesConfiguredServer,
   backfillLegacyServers,
+  isSafeHttpUrl,
+  stripUrlCredentialsAndQuery,
   saveCustomServer
 } from '../shared/servers.js';
 import {
+  ACCENT_PRESETS,
   normalizeHex,
   resolveAccentTokens,
   resolveThemeName
 } from '../shared/accents.js';
 import {
+  isBrowserReservedShortcut,
   resolvePopupShortcuts,
   serializeKeyEvent,
   formatShortcutLabel,
@@ -100,9 +107,55 @@ describe('shared/servers.js', () => {
       const otherPort = await saveCustomServer(normalizeServerInput('http://192.168.1.50:8096/web'));
       assert.equal(otherPort.added, true);
       assert.equal(syncState.customServers.length, 2);
+
+      // Updating an existing server preserves customName unless overridden
+      syncState.customServers[0].customName = 'Home NAS';
+      const refreshed = await saveCustomServer(normalizeServerInput('http://192.168.1.50:32400/web/index.html'));
+      assert.equal(refreshed.updated, true);
+      assert.equal(syncState.customServers[0].customName, 'Home NAS');
     } finally {
       globalThis.chrome = prevChrome;
     }
+  });
+
+  it('normalizes custom server names and resolves built-in, custom, port-isolated, and legacy labels', () => {
+    assert.equal(normalizeServerCustomName('  Home   NAS \n '), 'Home NAS');
+    assert.equal(normalizeServerCustomName('   '), '');
+    assert.equal(normalizeServerCustomName(null), '');
+    assert.equal(
+      normalizeServerCustomName('A'.repeat(MAX_SERVER_CUSTOM_NAME_LENGTH + 15)).length,
+      MAX_SERVER_CUSTOM_NAME_LENGTH
+    );
+
+    const config = {
+      builtinServerName: 'Cloud Plex',
+      customServers: [
+        {
+          id: 'srv_1',
+          pattern: 'http://192.168.4.99/*',
+          displayUrl: 'http://192.168.4.99:32400/web/index.html',
+          customName: 'Home NAS'
+        },
+        {
+          id: 'srv_2',
+          pattern: 'http://192.168.4.99/*',
+          displayUrl: 'http://192.168.4.99:8096/web'
+        }
+      ],
+      customOrigins: ['http://10.0.0.8/*']
+    };
+
+    assert.equal(resolveServerDisplayLabel('https://app.plex.tv/desktop/#!/', config), 'Cloud Plex');
+    assert.equal(resolveServerDisplayLabel('https://app.plex.tv/desktop/#!/', {}), 'app.plex.tv');
+    assert.equal(
+      resolveServerDisplayLabel('http://192.168.4.99:32400/web/index.html#!/', config),
+      'Home NAS'
+    );
+    assert.equal(
+      resolveServerDisplayLabel('http://192.168.4.99:8096/web', config),
+      '192.168.4.99:8096'
+    );
+    assert.equal(resolveServerDisplayLabel('http://10.0.0.8:32400/web', config), '10.0.0.8:32400');
   });
 });
 
@@ -296,8 +349,9 @@ describe('shared/prefs.js', () => {
       progressBarStyle: 'squiggle',
       accentColor: 'cyan',
       highlightUnknownTracks: true,
+      builtinServerName: 'Cloud Plex',
       customServers: [
-        { id: 'srv_1', pattern: 'http://192.168.1.50/*', displayName: '192.168.1.50:32400', displayUrl: 'http://192.168.1.50:32400/web', enabled: true }
+        { id: 'srv_1', pattern: 'http://192.168.1.50/*', displayName: '192.168.1.50:32400', displayUrl: 'http://192.168.1.50:32400/web', customName: 'Home NAS', enabled: true }
       ]
     }, fixedDate);
     assert.equal(exported.schemaVersion, SETTINGS_SCHEMA_VERSION);
@@ -305,6 +359,8 @@ describe('shared/prefs.js', () => {
     assert.equal(exported.settings.progressBarStyle, 'wave');
     assert.equal(exported.settings.accentColor, 'cyan');
     assert.equal(exported.settings.highlightUnknownTracks, true);
+    assert.equal(exported.settings.builtinServerName, 'Cloud Plex');
+    assert.equal(exported.settings.customServers[0].customName, 'Home NAS');
 
     const legacyExport = buildExportPayload({
       customServers: [],
@@ -319,14 +375,17 @@ describe('shared/prefs.js', () => {
         popupBackground: 'aura',
         progressBarStyle: 'squiggle',
         highlightUnknownTracks: true,
+        builtinServerName: '  My Plex Web  ',
         retiredOptionFromFuture: 'ignored',
-        customServers: [{ id: 'srv_1', displayUrl: '192.168.1.50:32400/web' }],
+        customServers: [{ id: 'srv_1', displayUrl: '192.168.1.50:32400/web', customName: '  Living Room  ' }],
         defaultLaunchServerId: 'deleted_server_id'
       }
     }));
     assert.equal(v1Import.nextSync.popupBackground, 'blur');
     assert.equal(v1Import.nextSync.progressBarStyle, 'wave');
     assert.equal(v1Import.nextSync.highlightUnknownTracks, true);
+    assert.equal(v1Import.nextSync.builtinServerName, 'My Plex Web');
+    assert.equal(v1Import.nextSync.customServers[0].customName, 'Living Room');
     assert.equal('retiredOptionFromFuture' in v1Import.nextSync, false);
     assert.equal(v1Import.nextSync.defaultLaunchServerId, 'builtin');
     assert.deepEqual(v1Import.candidateOrigins, ['http://192.168.1.50/*']);
@@ -1444,6 +1503,467 @@ describe('content/main-bridge.js playQueueItem & Redux/DOM resilience', () => {
     const qMsg = postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE');
     assert.equal(qMsg.data.items.length, 2);
   });
+
+  it('syncs Play Queue from Redux after next/previous when /:/timeline is delayed without overriding newer /:/timeline updates', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const postedMessages = [];
+    const messageListeners = [];
+    let selectedId = 1001;
+    let currentTrackTitle = 'Song One';
+
+    const store = {
+      getState: () => ({
+        ui: {
+          audioVideoPlayer: {
+            serverEntityID: 'server--1',
+            playQueue: {
+              playQueueID: 77,
+              playQueueSelectedItemID: selectedId,
+              playQueueItems: ['pqi--1001', 'pqi--1002', 'pqi--1003']
+            }
+          }
+        },
+        entities: {
+          servers: { 'server--1': { uri: 'https://plex.example.test', accessToken: 'tok' } },
+          playQueueItems: {
+            'pqi--1001': { playQueueItemID: 1001, metadataItem: 'm--1' },
+            'pqi--1002': { playQueueItemID: 1002, metadataItem: 'm--2' },
+            'pqi--1003': { playQueueItemID: 1003, metadataItem: 'm--3' }
+          },
+          metadataItems: {
+            'm--1': { ratingKey: '1', title: 'Song One', originalTitle: 'Artist A', parentTitle: 'Album A', duration: 180000, type: 'track', media: [] },
+            'm--2': { ratingKey: '2', title: 'Song Two', originalTitle: 'Artist A', parentTitle: 'Album A', duration: 190000, type: 'track', media: [] },
+            'm--3': { ratingKey: '3', title: 'Song Three', originalTitle: 'Artist A', parentTitle: 'Album A', duration: 200000, type: 'track', media: [] }
+          }
+        }
+      }),
+      dispatch: () => {}
+    };
+
+    const plexRoot = { __reactContainer$1: { memoizedProps: { store }, child: null, sibling: null, return: null }, firstElementChild: null };
+    const mediaSessionHandlers = new Map();
+    const win = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: {
+        mediaSession: {
+          metadata: { title: currentTrackTitle, artist: 'Artist A', album: 'Album A', artwork: [] },
+          setActionHandler: (name, fn) => mediaSessionHandlers.set(name, fn)
+        }
+      },
+      addEventListener: (type, fn) => {
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedMessages.push(data)
+    };
+    const doc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: (sel) => (sel === 'video, audio' ? [{ paused: false, ended: false, readyState: 4, currentTime: 5 }] : []),
+      querySelector: (sel) => (sel === '#plex' ? plexRoot : null)
+    };
+
+    const context = {
+      window: win,
+      document: doc,
+      Element: function FakeEl() {},
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class {},
+      MouseEvent: class {},
+      XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
+      URL,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(bridgeCode, context);
+    const onMsg = messageListeners[0];
+    win.navigator.mediaSession.setActionHandler('nexttrack', () => {
+      selectedId = 1002;
+      currentTrackTitle = 'Song Two';
+      win.navigator.mediaSession.metadata.title = currentTrackTitle;
+    });
+    win.navigator.mediaSession.setActionHandler('previoustrack', () => {});
+
+    // Seed initial queue via Redux
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'refreshQueue', value: false, requestId: 'req-seed-q' }
+    });
+    assert.equal(postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE').data.selectedItemID, 1001);
+
+    // 1. Trigger 'next' when Redux advances to 1002 but no /:/timeline request arrives -> fallback syncs QUEUE_UPDATE to 1002
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'next', requestId: 'req-next-fallback' }
+    });
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE').data.selectedItemID, 1002);
+
+    // 2. Trigger 'previous' where /:/timeline arrives immediately with 1003 while Redux remains stale at 1002 -> timer must NOT revert 1003
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'previous', requestId: 'req-prev-timeline' }
+    });
+    win.__PLAYKEYS_ON_NET_PAYLOAD__('https://plex.example.test/:/timeline?playQueueItemID=1003', null);
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE').data.selectedItemID, 1003);
+    win.__PLAYKEYS_BRIDGE_DISABLED__ = true;
+  });
+
+  it('floors millisecond queue durations to whole seconds across /playQueues, Redux, and DOM fallback (matching player/Plex Web)', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const postedMessages = [];
+    const messageListeners = [];
+
+    const store = {
+      getState: () => ({
+        ui: {
+          audioVideoPlayer: {
+            serverEntityID: 'server--1',
+            playQueue: {
+              playQueueID: 88,
+              playQueueSelectedItemID: 2001,
+              playQueueItems: ['pqi--2001', 'pqi--2002', 'pqi--2003']
+            }
+          }
+        },
+        entities: {
+          servers: { 'server--1': { uri: 'https://plex.example.test', accessToken: 'tok' } },
+          playQueueItems: {
+            'pqi--2001': { playQueueItemID: 2001, metadataItem: 'm--1' },
+            'pqi--2002': { playQueueItemID: 2002, metadataItem: 'm--2' },
+            'pqi--2003': { playQueueItemID: 2003, metadataItem: 'm--3' }
+          },
+          metadataItems: {
+            'm--1': { ratingKey: '11', title: 'The Bravery', originalTitle: 'supercell', parentTitle: 'The Bravery', duration: 366750, type: 'track', media: [] },
+            'm--2': { ratingKey: '12', title: 'Half Second', originalTitle: 'Artist', parentTitle: 'Album', duration: 180500, type: 'track', media: [] },
+            'm--3': { ratingKey: '13', title: 'Media Fallback', originalTitle: 'Artist', parentTitle: 'Album', type: 'track', media: ['med--3'] }
+          },
+          media: {
+            'med--3': { duration: 245999, parts: [] }
+          }
+        }
+      }),
+      dispatch: () => {}
+    };
+
+    const makeDomRow = (title, text, fiberDurationMs = null) => {
+      const playBtn = {
+        tagName: 'BUTTON',
+        getAttribute: () => `Play ${title}`
+      };
+      const row = {
+        textContent: text,
+        querySelectorAll: (sel) => (sel === 'a' ? [{ textContent: title }] : []),
+        querySelector: (sel) => {
+          if (sel.includes('playButton')) return playBtn;
+          if (sel === 'a') return { textContent: title };
+          return null;
+        },
+        __reactFiber$row: fiberDurationMs !== null
+          ? { memoizedProps: { item: { playQueueItemID: 3001, ratingKey: '99', title, duration: fiberDurationMs } }, return: null }
+          : null
+      };
+      playBtn.parentElement = row;
+      return { row, playBtn };
+    };
+
+    const domRow1 = makeDomRow('The Bravery', 'The Bravery supercell 6:06', 366750);
+    const domRow2 = makeDomRow('Long Mix', 'Long Mix DJ 1:23:45', null);
+    const domScroller = {
+      querySelectorAll: (sel) => (sel.includes('playButton') ? [domRow1.playBtn, domRow2.playBtn] : [])
+    };
+
+    const plexRoot = { __reactContainer$1: { memoizedProps: { store }, child: null, sibling: null, return: null }, firstElementChild: null };
+    const win = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: { mediaSession: { metadata: null, setActionHandler: () => {} } },
+      addEventListener: (type, fn) => {
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedMessages.push(data)
+    };
+    const doc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      querySelector: (sel) => (sel === '#plex' ? plexRoot : null)
+    };
+
+    const context = {
+      window: win,
+      document: doc,
+      Element: function FakeEl() {},
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class {},
+      MouseEvent: class {},
+      XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
+      URL,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(bridgeCode, context);
+    const onMsg = messageListeners[0];
+
+    // 1. Redux queue path floors sub-second ms (366750 -> 366, 180500 -> 180, media fallback 245999 -> 245)
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'refreshQueue', value: false, requestId: 'req-redux-dur' }
+    });
+    const reduxResp = postedMessages.find((m) => m.requestId === 'req-redux-dur');
+    assert.deepEqual(
+      reduxResp.result.items.map((it) => it.duration),
+      [366, 180, 245]
+    );
+
+    // 2. /playQueues network JSON path also floors sub-second ms
+    win.__PLAYKEYS_ON_NET_PAYLOAD__('https://plex.example.test/playQueues/88?X-Plex-Token=tok', {
+      MediaContainer: {
+        playQueueID: 88,
+        playQueueSelectedItemID: 2001,
+        Metadata: [
+          { playQueueItemID: 2001, ratingKey: '11', title: 'The Bravery', duration: 366750, type: 'track' },
+          { playQueueItemID: 2002, ratingKey: '12', title: 'Half Second', duration: 180500, type: 'track' },
+          { playQueueItemID: 2003, ratingKey: '13', title: 'Media Fallback', duration: 245999, type: 'track' }
+        ]
+      }
+    });
+    const netQueue = postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE').data;
+    assert.deepEqual(
+      netQueue.items.map((it) => it.duration),
+      [366, 180, 245]
+    );
+
+    // 3. DOM scraping fallback floors fiberItem.duration and parses h:mm:ss text durations
+    win.__PLAYKEYS_BRIDGE_DISABLED__ = true;
+    const postedDom = [];
+    const domListeners = [];
+    const domWin = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: { mediaSession: { metadata: null, setActionHandler: () => {} } },
+      addEventListener: (type, fn) => {
+        if (type === 'message') domListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedDom.push(data)
+    };
+    const domDoc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      querySelector: (sel) => (sel.includes('AudioVideoPlayQueue-content-') ? domScroller : null)
+    };
+    const domContext = {
+      ...context,
+      window: domWin,
+      document: domDoc
+    };
+    domWin.window = domWin;
+    vm.runInNewContext(bridgeCode, domContext);
+    await domListeners[0]({
+      source: domWin,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'refreshQueue', value: false, requestId: 'req-dom-dur' }
+    });
+    const domResp = postedDom.find((m) => m.requestId === 'req-dom-dur');
+    assert.deepEqual(
+      Array.from(domResp.result.items, (it) => it.duration),
+      [366, 5025]
+    );
+    domWin.__PLAYKEYS_BRIDGE_DISABLED__ = true;
+  });
+
+  it('prevents out-of-order /:/timeline, state=stopped, and stale /playQueues refreshes from jumping selection back during prev/next switches', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const postedMessages = [];
+    const messageListeners = [];
+    let reduxSelectedId = 1003;
+    let serverSelectedId = 1003;
+    let currentTitle = 'Love Trap Muchu';
+
+    const store = {
+      getState: () => ({
+        ui: {
+          audioVideoPlayer: {
+            serverEntityID: 'server--1',
+            playQueue: {
+              playQueueID: 99,
+              playQueueSelectedItemID: reduxSelectedId,
+              playQueueItems: ['pqi--1001', 'pqi--1002', 'pqi--1003']
+            }
+          }
+        },
+        entities: {
+          servers: { 'server--1': { uri: 'https://plex.example.test', accessToken: 'tok' } },
+          playQueueItems: {
+            'pqi--1001': { playQueueItemID: 1001, metadataItem: 'm--1' },
+            'pqi--1002': { playQueueItemID: 1002, metadataItem: 'm--2' },
+            'pqi--1003': { playQueueItemID: 1003, metadataItem: 'm--3' }
+          },
+          metadataItems: {
+            'm--1': { ratingKey: '1', title: 'Madara', originalTitle: 'REIRIE', parentTitle: 'Album', duration: 197000, type: 'track' },
+            'm--2': { ratingKey: '2', title: 'Stairway Generation', originalTitle: 'Base Ball Bear', parentTitle: 'Album', duration: 214000, type: 'track' },
+            'm--3': { ratingKey: '3', title: 'Love Trap Muchu', originalTitle: 'MAISONdes', parentTitle: 'Album', duration: 205000, type: 'track' }
+          }
+        }
+      }),
+      dispatch: () => {}
+    };
+
+    const plexRoot = { __reactContainer$1: { memoizedProps: { store }, child: null, sibling: null, return: null }, firstElementChild: null };
+    const mediaSessionHandlers = new Map();
+    const deferredInFlightResolvers = [];
+
+    const win = {
+      location: { origin: 'https://app.plex.tv', hash: '' },
+      navigator: {
+        mediaSession: {
+          metadata: { title: currentTitle, artist: 'MAISONdes', album: 'Album', artwork: [] },
+          setActionHandler: (name, fn) => mediaSessionHandlers.set(name, fn)
+        }
+      },
+      fetch: (url) => {
+        if (String(url).includes('/:/timeline')) {
+          return new Promise((resolve) => {
+            deferredInFlightResolvers.push(() => resolve({ ok: true }));
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            MediaContainer: {
+              playQueueID: 99,
+              playQueueSelectedItemID: serverSelectedId,
+              playQueueSelectedItemOffset: serverSelectedId === 1002 ? 1 : 2,
+              Metadata: [
+                { playQueueItemID: 1001, ratingKey: '1', title: 'Madara', originalTitle: 'REIRIE', parentTitle: 'Album', duration: 197000, type: 'track' },
+                { playQueueItemID: 1002, ratingKey: '2', title: 'Stairway Generation', originalTitle: 'Base Ball Bear', parentTitle: 'Album', duration: 214000, type: 'track' },
+                { playQueueItemID: 1003, ratingKey: '3', title: 'Love Trap Muchu', originalTitle: 'MAISONdes', parentTitle: 'Album', duration: 205000, type: 'track' }
+              ]
+            }
+          })
+        });
+      },
+      addEventListener: (type, fn) => {
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: () => {},
+      postMessage: (data) => postedMessages.push(data)
+    };
+
+    const doc = {
+      hidden: false,
+      head: { appendChild: () => {} },
+      documentElement: { appendChild: () => {} },
+      createElement: () => ({ id: '', textContent: '', remove: () => {} }),
+      getElementById: () => null,
+      querySelectorAll: (sel) => (sel === 'video, audio' ? [{ paused: false, ended: false, readyState: 4, currentTime: 2 }] : []),
+      querySelector: (sel) => (sel === '#plex' ? plexRoot : null)
+    };
+
+    const context = {
+      window: win,
+      document: doc,
+      Element: function FakeEl() {},
+      Event: class { constructor(type) { this.type = type; } },
+      PointerEvent: class {},
+      MouseEvent: class {},
+      XMLHttpRequest: { prototype: { open: () => {}, send: () => {} } },
+      URL,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      console
+    };
+    win.window = win;
+
+    vm.runInNewContext(bridgeCode, context);
+    const onMsg = messageListeners[0];
+    win.navigator.mediaSession.setActionHandler('previoustrack', () => {
+      currentTitle = 'Stairway Generation';
+      win.navigator.mediaSession.metadata.title = currentTitle;
+    });
+    win.navigator.mediaSession.setActionHandler('nexttrack', () => {
+      reduxSelectedId = 1003;
+      serverSelectedId = 1003;
+      currentTitle = 'Love Trap Muchu';
+      win.navigator.mediaSession.metadata.title = currentTitle;
+    });
+
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'refreshQueue', value: false, requestId: 'req-seed' }
+    });
+    assert.equal(postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE').data.selectedItemID, 1003);
+
+    // Start an in-flight /:/timeline heartbeat for 1003 BEFORE pressing previous
+    const oldHeartbeatPromise = win.fetch('https://plex.example.test/:/timeline?state=playing&playQueueItemID=1003&X-Plex-Token=tok');
+
+    // Trigger previous -> transitions via /:/timeline to 1002 while Redux & server still lag at 1003
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'previous', requestId: 'req-prev' }
+    });
+    const stopOldPromise = win.fetch('https://plex.example.test/:/timeline?state=stopped&playQueueItemID=1003&X-Plex-Token=tok');
+    const playNewPromise = win.fetch('https://plex.example.test/:/timeline?state=playing&playQueueItemID=1002&X-Plex-Token=tok');
+
+    // Complete new track timeline first, then resolve stale old heartbeat & outgoing stopped timeline
+    deferredInFlightResolvers[2]();
+    await playNewPromise;
+    deferredInFlightResolvers[0]();
+    await oldHeartbeatPromise;
+    deferredInFlightResolvers[1]();
+    await stopOldPromise;
+
+    assert.equal(postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE').data.selectedItemID, 1002);
+
+    // Wait past scheduleTrackCommandQueueSync (200ms) + scheduleQueueRefresh (350ms) while Redux & server still return stale 1003
+    await new Promise((r) => setTimeout(r, 420));
+    const qUpdatesAfterPrev = postedMessages.filter((m) => m.type === 'QUEUE_UPDATE').map((m) => m.data.selectedItemID);
+    assert.equal(qUpdatesAfterPrev[qUpdatesAfterPrev.length - 1], 1002);
+    assert.equal(qUpdatesAfterPrev.slice(1).includes(1003), false, `Selection jumped back to 1003: ${JSON.stringify(qUpdatesAfterPrev)}`);
+
+    // Now switch back via 'next' (1002 -> 1003) and verify old transition lock clears cleanly
+    await onMsg({
+      source: win,
+      data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'next', requestId: 'req-next' }
+    });
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(postedMessages.findLast((m) => m.type === 'QUEUE_UPDATE').data.selectedItemID, 1003);
+    win.__PLAYKEYS_BRIDGE_DISABLED__ = true;
+  });
 });
 
 describe('content/content.js authorization, fallbacks & seek accumulation', () => {
@@ -1609,5 +2129,631 @@ describe('content/content.js authorization, fallbacks & seek accumulation', () =
     const stateAfterStop = await callAction('getState');
     assert.equal(stateAfterStop.isStopped, true);
     assert.equal(stateAfterStop.isPlaying, false);
+  });
+});
+
+describe('Audit regression guards (v1.8.0)', () => {
+  it('sanitizes whitespace, oversized, and duplicate imported server IDs in shared/prefs.js', () => {
+    const oversizedId = `id_${'x'.repeat(120)}`;
+    const parsed = parseAndMigrateImport(JSON.stringify({
+      schemaVersion: 2,
+      settings: {
+        customServers: [
+          { id: '  dup_id  ', displayUrl: 'http://192.168.1.10:32400/web' },
+          { id: 'dup_id', displayUrl: 'http://192.168.1.11:32400/web' },
+          { id: '   ', displayUrl: 'http://192.168.1.12:32400/web' },
+          { id: oversizedId, displayUrl: 'http://192.168.1.13:32400/web' }
+        ]
+      }
+    }));
+    const ids = parsed.nextSync.customServers.map((s) => s.id);
+    assert.equal(ids.length, 4);
+    assert.equal(ids[0], 'dup_id');
+    assert.notEqual(ids[1], 'dup_id');
+    assert.ok(ids[2].startsWith('srv_'));
+    assert.equal(ids[3].length, 80);
+    assert.equal(new Set(ids).size, 4);
+  });
+
+  it('keeps content.js playPause from matching Play Queue / Playlist buttons and recovers on BFCache pageshow', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const contentCode = fs.readFileSync(path.resolve('content/content.js'), 'utf8');
+
+    const sentRuntimeMsgs = [];
+    const postedWindowMsgs = [];
+    const windowListeners = new Map();
+    const clickLog = [];
+
+    const makeBtn = (label) => ({
+      tagName: 'BUTTON',
+      dataset: {},
+      className: '',
+      classList: { contains: () => false },
+      offsetParent: {},
+      offsetWidth: 32,
+      offsetHeight: 32,
+      getAttribute: (name) => (name === 'aria-label' ? label : null),
+      getClientRects: () => [{ width: 32, height: 32 }],
+      checkVisibility: () => true,
+      matches: (sel) => {
+        if (sel.includes('aria-label="Play"')) return label === 'Play';
+        if (sel.includes('aria-label^="Play "')) {
+          return /^Play /i.test(label) && !/Queue|Playlist|Autoplay/i.test(label);
+        }
+        return false;
+      },
+      querySelector: () => null,
+      dispatchEvent: () => true,
+      click: () => clickLog.push(label),
+      focus: () => {}
+    });
+
+    const playQueueBtn = makeBtn('Play Queue');
+    const playlistBtn = makeBtn('Play Playlist');
+    const realPlayBtn = makeBtn('Play');
+    let onRuntimeMsg = null;
+
+    const sandbox = {
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      Promise,
+      Date,
+      Math,
+      Number,
+      Boolean,
+      Array,
+      Map,
+      Set,
+      Object,
+      URL,
+      Element: class {},
+      MutationObserver: class { observe() {} disconnect() {} },
+      Event: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      navigator: { mediaSession: { metadata: null } },
+      location: { href: 'https://app.plex.tv/desktop/#!/', origin: 'https://app.plex.tv' },
+      document: {
+        body: { innerText: '' },
+        documentElement: {},
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          if (sel === 'video, audio' || sel === '[class*="PlayerControls-"], [class*="PlayerContainer-"]') return [];
+          return [playQueueBtn, playlistBtn, realPlayBtn];
+        }
+      },
+      chrome: {
+        runtime: {
+          id: 'test-ext',
+          onMessage: { addListener: (fn) => { onRuntimeMsg = fn; } },
+          sendMessage: async (msg) => {
+            sentRuntimeMsgs.push(msg);
+            if (msg.type === 'VERIFY_PLEX_TAB') return { authorized: true };
+            return { received: true };
+          }
+        }
+      }
+    };
+    sandbox.window = {
+      location: sandbox.location,
+      navigator: sandbox.navigator,
+      document: sandbox.document,
+      addEventListener: (ev, fn) => {
+        const list = windowListeners.get(ev) || [];
+        list.push(fn);
+        windowListeners.set(ev, list);
+      },
+      removeEventListener: (ev, fn) => {
+        windowListeners.set(ev, (windowListeners.get(ev) || []).filter((f) => f !== fn));
+      },
+      postMessage: (msg) => postedWindowMsgs.push(msg)
+    };
+    vm.runInNewContext(contentCode, sandbox);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(onRuntimeMsg);
+
+    const res = await new Promise((resolve) => onRuntimeMsg({ action: 'playPause' }, {}, resolve));
+    assert.equal(res.success, true);
+    assert.deepEqual(clickLog, ['Play']);
+
+    sentRuntimeMsgs.length = 0;
+    postedWindowMsgs.length = 0;
+    for (const fn of windowListeners.get('pageshow') || []) {
+      fn({ persisted: true });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(postedWindowMsgs.some((m) => m.action === 'syncBridge'));
+    assert.ok(sentRuntimeMsgs.some((m) => m.type === 'PLEX_STATE_UPDATE'));
+  });
+
+  it('guards main-bridge epoch sync across upgrades, cross-server token isolation, active playQueueID, and non-muted 0% volume', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const bridgeCode = fs.readFileSync(path.resolve('content/main-bridge.js'), 'utf8');
+
+    const posted = [];
+    const volClicks = [];
+    const activeMedia = {
+      paused: false,
+      ended: false,
+      muted: false,
+      readyState: 4,
+      currentTime: 5,
+      duration: 100,
+      volume: 0
+    };
+    const volBtn = {
+      getAttribute: (n) => (n === 'aria-label' ? 'Mute' : null),
+      click: () => volClicks.push('mute-clicked')
+    };
+    const slider = {
+      className: { baseVal: '' },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 10 }),
+      querySelector: () => ({ getAttribute: (n) => (n === 'aria-valuenow' ? '0' : null) }),
+      dispatchEvent: () => true,
+      setPointerCapture: () => {},
+      releasePointerCapture: () => {}
+    };
+
+    const reduxState = {
+      ui: {
+        audioVideoPlayer: {
+          serverEntityID: 'server--A',
+          playQueue: { playQueueID: 55, playQueueSelectedItemID: 101, playQueueItems: [] }
+        }
+      },
+      entities: {
+        servers: {
+          'server--A': { uri: 'http://server-a:32400', accessToken: 'TOKEN_A', machineIdentifier: 'A' },
+          'server--B': { uri: 'http://server-b:32400', accessToken: 'TOKEN_B', machineIdentifier: 'B' }
+        },
+        playQueueItems: {},
+        metadataItems: {},
+        media: {},
+        mediaParts: {},
+        mediaStreams: {}
+      }
+    };
+    const store = { getState: () => reduxState, dispatch: () => {} };
+    const plexEl = { __reactFiber$1: { memoizedProps: { store }, return: null, child: null, sibling: null } };
+
+    const msgListeners = [];
+    const origFetchCalls = [];
+    const sandbox = {
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      Promise,
+      Date,
+      Math,
+      Number,
+      Boolean,
+      String,
+      Array,
+      Map,
+      Set,
+      Object,
+      JSON,
+      URL,
+      parseFloat,
+      parseInt,
+      encodeURIComponent,
+      navigator: { mediaSession: { metadata: null, setActionHandler: () => {} } },
+      location: { href: 'https://app.plex.tv/desktop/#!/', origin: 'https://app.plex.tv', hash: '#!/server/other' },
+      document: {
+        body: {},
+        getElementById: () => null,
+        querySelector: (sel) => {
+          if (sel === '#plex') return plexEl;
+          if (sel.includes('volumeSlider')) return slider;
+          if (sel.includes('volumeButton')) return volBtn;
+          return null;
+        },
+        querySelectorAll: (sel) => (sel === 'video, audio' ? [activeMedia] : [])
+      },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      Element: class { setPointerCapture() {} releasePointerCapture() {} },
+      XMLHttpRequest: class { open() {} send() {} addEventListener() {} },
+      fetch: async (url) => {
+        origFetchCalls.push(url);
+        return {
+          ok: true,
+          clone() { return this; },
+          json: async () => ({
+            MediaContainer: {
+              playQueueID: url.includes('/playQueues/999') ? 999 : 55,
+              playQueueSelectedItemID: 101,
+              playQueueTotalCount: 1,
+              Metadata: [{ playQueueItemID: 101, ratingKey: '1', title: url.includes('/playQueues/999') ? 'WRONG QUEUE' : 'ACTIVE QUEUE' }]
+            }
+          })
+        };
+      }
+    };
+    sandbox.window = {
+      location: sandbox.location,
+      navigator: sandbox.navigator,
+      document: sandbox.document,
+      fetch: sandbox.fetch,
+      XMLHttpRequest: sandbox.XMLHttpRequest,
+      addEventListener: (ev, fn) => { if (ev === 'message') msgListeners.push(fn); },
+      removeEventListener: () => {},
+      postMessage: (msg) => posted.push(msg)
+    };
+
+    vm.runInNewContext(bridgeCode, sandbox);
+    assert.ok(sandbox.window.__PLAYKEYS_BRIDGE_STATE__);
+    const sharedState = sandbox.window.__PLAYKEYS_BRIDGE_STATE__;
+
+    // Simulate a bridged fetch capturing Server A token and active playQueue 55
+    await sandbox.window.fetch('http://server-a:32400/playQueues/55?own=1&X-Plex-Token=TOKEN_A');
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Background GET for a different queue (999) must NOT overwrite active queue 55
+    const beforeCount = posted.filter((m) => m.type === 'QUEUE_UPDATE').length;
+    await sandbox.window.fetch('http://server-a:32400/playQueues/999?own=1&X-Plex-Token=TOKEN_A');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(posted.filter((m) => m.type === 'QUEUE_UPDATE').length, beforeCount);
+
+    // Switch Redux server to B (without accessToken) -> must NOT pair Server B origin with TOKEN_A
+    reduxState.entities.servers['server--B'].accessToken = '';
+    reduxState.ui.audioVideoPlayer.serverEntityID = 'server--B';
+    sandbox.window.__PLAYKEYS_ON_NET_PAYLOAD__(
+      'http://server-b:32400/playQueues/55?own=1',
+      { MediaContainer: { playQueueID: 55, playQueueSelectedItemID: 101, Metadata: [{ playQueueItemID: 101, title: 'B Track', thumb: '/thumb/b' }] } },
+      { method: 'GET' }
+    );
+    const latestQueueMsg = [...posted].reverse().find((m) => m.type === 'QUEUE_UPDATE');
+    assert.ok(!(latestQueueMsg?.data?.items?.[0]?.artworkUrl || '').includes('TOKEN_A'));
+
+    // Re-inject with a bumped version: shared epochs stay synced
+    const bumpedCode = bridgeCode.replace(/const BRIDGE_VERSION = \d+;/, 'const BRIDGE_VERSION = 999;');
+    vm.runInNewContext(bumpedCode, sandbox);
+    assert.equal(sandbox.window.__PLAYKEYS_BRIDGE_STATE__, sharedState);
+    const prevSeq = sharedState.timelineDispatchSeq;
+    await sandbox.window.fetch('http://server-b:32400/:/timeline?playQueueItemID=101&state=playing');
+    assert.equal(sharedState.timelineDispatchSeq, prevSeq + 1);
+
+    // Non-muted video at 0% volume (aria-valuenow="0") must NOT click mute toggle button
+    const onMsg = msgListeners[msgListeners.length - 1];
+    await onMsg({ source: sandbox.window, data: { source: 'PLAYKEYS_CONTENT_SCRIPT', action: 'setVolume', value: 0.5, requestId: 'v1' } });
+    assert.equal(volClicks.length, 0);
+  });
+
+  it('persists cleared dead tabs, matches pendingUrl popouts, and clears revoked tabs on permissions.onRemoved', async () => {
+    const prevChrome = globalThis.chrome;
+    const extId = 'playkeys-reg-test';
+    const messageListeners = [];
+    const commandListeners = [];
+    const permRemovedListeners = [];
+    const sessionStore = {
+      sessionTabStates: {
+        901: { hasMedia: true, isPlaying: true, title: 'Revoked Track' },
+        902: { hasMedia: true, isPlaying: true, title: 'Dead Tab Track' }
+      },
+      lastActivePlexTabId: 901,
+      pinnedPlexTabId: 901
+    };
+    const syncStore = {
+      customServers: [{ id: 's1', pattern: 'http://192.168.1.90/*', displayUrl: 'http://192.168.1.90:32400/web', enabled: true }],
+      customOrigins: ['http://192.168.1.90/*'],
+      builtinServerEnabled: true
+    };
+    let granted = true;
+    let sessionSets = 0;
+    const windowUpdates = [];
+    const windowCreates = [];
+    const mockTabs = new Map([
+      [901, { id: 901, url: 'http://192.168.1.90:32400/web', title: 'Local Plex', discarded: false }]
+    ]);
+    const mockPopupWindows = [
+      { id: 555, state: 'normal', tabs: [{ url: '', pendingUrl: `chrome-extension://${extId}/popup/popup.html?popout=1` }] }
+    ];
+
+    globalThis.chrome = {
+      runtime: {
+        id: extId,
+        getURL: (p = '') => `chrome-extension://${extId}/${p}`,
+        getContexts: async () => [],
+        sendMessage: async () => {},
+        onMessage: { addListener: (fn) => messageListeners.push(fn) },
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} }
+      },
+      storage: {
+        onChanged: { addListener: () => {} },
+        sync: {
+          get: async (d) => ({ ...(typeof d === 'object' && d ? d : {}), ...syncStore }),
+          set: async (p) => Object.assign(syncStore, p)
+        },
+        local: { get: async () => ({}), set: async () => {} },
+        session: {
+          get: async (d) => ({ ...(typeof d === 'object' && d ? d : {}), ...sessionStore }),
+          set: async (p) => { sessionSets += 1; Object.assign(sessionStore, p); },
+          remove: async (k) => { for (const key of Array.isArray(k) ? k : [k]) delete sessionStore[key]; }
+        }
+      },
+      permissions: {
+        onAdded: { addListener: () => {} },
+        onRemoved: { addListener: (fn) => permRemovedListeners.push(fn) },
+        contains: async () => granted
+      },
+      commands: { onCommand: { addListener: (fn) => commandListeners.push(fn) } },
+      tabs: {
+        onRemoved: { addListener: () => {} },
+        onUpdated: { addListener: () => {} },
+        onActivated: { addListener: () => {} },
+        get: async (id) => mockTabs.get(id) || null,
+        query: async () => Array.from(mockTabs.values()),
+        sendMessage: async () => ({ success: true })
+      },
+      windows: {
+        WINDOW_ID_NONE: -1,
+        getAll: async (opts = {}) => (opts.windowTypes?.includes('popup') ? mockPopupWindows : []),
+        getLastFocused: async () => null,
+        create: async (opts) => { windowCreates.push(opts); return { id: 999 }; },
+        update: async (id, opts) => { windowUpdates.push({ id, opts }); },
+        remove: async () => {}
+      },
+      action: { setIcon: async () => {}, setBadgeText: async () => {}, setTitle: async () => {}, openPopup: async () => {} },
+      scripting: {
+        getRegisteredContentScripts: async () => [],
+        registerContentScripts: async () => {},
+        unregisterContentScripts: async () => {},
+        updateContentScripts: async () => {}
+      }
+    };
+
+    try {
+      await import(`../background/background.js?reg=${Date.now()}`);
+      const onMessage = messageListeners[0];
+      const onPermRemoved = permRemovedListeners[0];
+      const flyoutSender = { id: extId, url: `chrome-extension://${extId}/popup/popup.html` };
+
+      // OPEN_POPOUT_WINDOW reuses window matching pendingUrl instead of creating duplicate
+      const openRes = await new Promise((resolve) => onMessage({ type: 'OPEN_POPOUT_WINDOW' }, flyoutSender, resolve));
+      assert.equal(openRes.reused, true);
+      assert.equal(windowCreates.length, 0);
+      assert.equal(windowUpdates.length, 1);
+
+      // permissions.onRemoved clears revoked tab 901 and persists updated session state
+      granted = false;
+      const beforeSets = sessionSets;
+      await onPermRemoved({ origins: ['http://192.168.1.90/*'] });
+      assert.equal(sessionStore.sessionTabStates?.[901], undefined);
+      assert.equal(sessionStore.sessionTabStates?.[902], undefined);
+      assert.equal(sessionStore.pinnedPlexTabId, null);
+      assert.ok(sessionSets > beforeSets);
+    } finally {
+      globalThis.chrome = prevChrome;
+    }
+  });
+});
+
+describe('Audit regression guards (v1.8.1)', () => {
+  it('rejects wildcard hostnames and port 0, strips control/bidi chars safely, and fails closed on malformed displayUrl', () => {
+    assert.throws(() => normalizeServerInput('http://*/web'), /Wildcard/i);
+    assert.throws(() => normalizeServerInput('https://*/*'), /Wildcard/i);
+    assert.throws(() => normalizeServerInput('http://*.com/web'), /Wildcard/i);
+    assert.throws(() => normalizeServerInput('http://localhost:0/web'), /Port 0/i);
+
+    assert.equal(normalizeServerCustomName('foo\u0000\u0007\u001b\u202Ebar\u200Bbaz'), 'foo bar baz');
+    const emojiTrunc = normalizeServerCustomName('a'.repeat(47) + '🎵');
+    assert.equal(Array.from(emojiTrunc).length, 48);
+    assert.ok(emojiTrunc.endsWith('🎵'));
+
+    assert.equal(
+      matchesConfiguredServer('http://192.168.1.10:8080/app', {
+        pattern: 'http://192.168.1.10/*',
+        displayUrl: 'not-a-valid-url'
+      }),
+      false
+    );
+    assert.equal(matchesOriginPattern('http://host.local/a/b', 'http://host.local/*******a'), false);
+    assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+    assert.equal(isSafeHttpUrl('data:image/svg+xml,<svg/>'), false);
+    assert.equal(isSafeHttpUrl('https://app.plex.tv/photo/:/transcode?url=1'), true);
+    assert.equal(stripUrlCredentialsAndQuery('https://user:pass@plex.local:32400/web?X-Plex-Token=secret#top'), 'https://plex.local:32400/web');
+  });
+
+  it('meets WCAG AA (>= 4.5:1) contrast on all preset buttons and extreme custom accents', () => {
+    const hexToRgbLocal = (h) => ({
+      r: parseInt(h.slice(1, 3), 16),
+      g: parseInt(h.slice(3, 5), 16),
+      b: parseInt(h.slice(5, 7), 16)
+    });
+    const lum = (hex) => {
+      const { r, g, b } = hexToRgbLocal(hex);
+      const f = (c) => {
+        c /= 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const cr = (a, b) => {
+      const l1 = Math.max(lum(a), lum(b));
+      const l2 = Math.min(lum(a), lum(b));
+      return (l1 + 0.05) / (l2 + 0.05);
+    };
+
+    for (const p of ACCENT_PRESETS) {
+      for (const theme of ['dark', 'light']) {
+        const tokens = resolveAccentTokens(p.id, '#f43f5e', theme);
+        assert.ok(cr(tokens.accent, tokens.contrast) >= 4.5, `${p.id}/${theme} contrast < 4.5: ${cr(tokens.accent, tokens.contrast).toFixed(2)}`);
+      }
+    }
+    const darkBlack = resolveAccentTokens('custom', '#000000', 'dark');
+    assert.ok(cr(darkBlack.accent, '#1b1d22') >= 4.5, `custom #000000 on dark card < 4.5: ${darkBlack.accent}`);
+    assert.ok(cr(darkBlack.accent, darkBlack.contrast) >= 4.5);
+
+    const lightGreen = resolveAccentTokens('custom', '#00ff00', 'light');
+    assert.ok(cr(lightGreen.accent, '#f4f5f7') >= 4.5, `custom #00ff00 on light surface < 4.5: ${lightGreen.accent}`);
+    assert.ok(cr(lightGreen.accent, lightGreen.contrast) >= 4.5);
+  });
+
+  it('guards prototype lookups, malformed imports, sync quotas, media-format edge cases, and shortcut validation', () => {
+    assert.equal(findLegacySyncMigrations({ popupBackground: 'toString', progressBarStyle: 'constructor' }), null);
+    assert.equal(formatAudioCodec('constructor'), 'CONSTRUCTOR');
+    assert.equal(formatShortcutLabel('Shift+constructor'), 'Shift + constructor');
+
+    const malformed = parseAndMigrateImport(
+      JSON.stringify({
+        popupTheme: 'light',
+        customAccentHex: 'not-a-hex',
+        seekStepSeconds: null,
+        volumeStepPercent: 'bad',
+        customServers: [
+          { pattern: 123 },
+          { id: '__proto__', displayUrl: 'http://192.168.1.50:32400/web' }
+        ],
+        customOrigins: ['http://192.168.1.60:32400/*']
+      })
+    );
+    assert.equal(malformed.nextSync.popupTheme, 'light');
+    assert.equal(malformed.nextSync.customAccentHex, undefined);
+    assert.equal(malformed.nextSync.seekStepSeconds, undefined);
+    assert.equal(malformed.nextSync.volumeStepPercent, undefined);
+    assert.equal(malformed.nextSync.customServers.length, 2);
+    assert.notEqual(malformed.nextSync.customServers[0].id, '__proto__');
+
+    assert.throws(() => parseAndMigrateImport('{"settings":null,"popupTheme":"dark"}'), /Invalid settings/i);
+
+    assert.equal(isLosslessAudioCodec('truehd'), true);
+    assert.equal(isLosslessAudioCodec('dts-hd ma'), true);
+    const pill = buildQualityPillParts({
+      hasMedia: true,
+      videoCodec: '   ',
+      audioCodec: 'flac',
+      bitDepth: 24,
+      samplingRate: 96000,
+      bitrate: -1,
+      audioBitrate: 1500
+    });
+    assert.deepEqual(pill.leftParts, ['24-bit', '96 kHz']);
+    assert.deepEqual(pill.rightParts, ['FLAC', '1500 kbps']);
+
+    assert.equal(serializeKeyEvent({ code: 'KeyA', isComposing: true }), null);
+    assert.equal(serializeKeyEvent({ code: 'KeyA', keyCode: 229 }), null);
+    assert.equal(isBrowserReservedShortcut('Ctrl+KeyW'), true);
+    const dedup = resolvePopupShortcuts({ playPause: 'KeyX', next: 'KeyX', previous: 'not valid!!' });
+    assert.equal(dedup.playPause, 'KeyX');
+    assert.equal(dedup.next, '');
+    assert.equal(dedup.previous, '');
+  });
+
+  it('handles in-memory handoff snapshots, strips X-Plex-Token from session storage, and rejects dead explicit targetTabId', async () => {
+    const prevChrome = globalThis.chrome;
+    const extId = 'test-ext-v181';
+    const messageListeners = [];
+    let sessionStore = {};
+    const sentToTabs = [];
+
+    globalThis.chrome = {
+      runtime: {
+        id: extId,
+        getURL: (p = '') => `chrome-extension://${extId}/${p}`,
+        onInstalled: { addListener: () => {} },
+        onStartup: { addListener: () => {} },
+        onMessage: { addListener: (fn) => messageListeners.push(fn) },
+        sendMessage: async () => {}
+      },
+      commands: { onCommand: { addListener: () => {} } },
+      permissions: {
+        contains: async () => true,
+        onAdded: { addListener: () => {} },
+        onRemoved: { addListener: () => {} }
+      },
+      storage: {
+        sync: {
+          get: async (d) => ({ ...d, customServers: [], customOrigins: [], builtinServerEnabled: true }),
+          set: async () => {}
+        },
+        session: {
+          get: async (d) => ({ ...d, ...sessionStore }),
+          set: async (patch) => {
+            sessionStore = { ...sessionStore, ...patch };
+          }
+        },
+        local: { get: async (d) => ({ ...d }), set: async () => {} },
+        onChanged: { addListener: () => {} }
+      },
+      tabs: {
+        query: async () => [{ id: 501, url: 'https://app.plex.tv/desktop', title: 'Plex', active: true, windowId: 1 }],
+        get: async (id) => (id === 501 ? { id: 501, url: 'https://app.plex.tv/desktop', title: 'Plex' } : null),
+        sendMessage: async (id, msg) => {
+          sentToTabs.push({ id, msg });
+          return { success: true };
+        },
+        onRemoved: { addListener: () => {} },
+        onActivated: { addListener: () => {} },
+        onUpdated: { addListener: () => {} }
+      },
+      windows: {
+        getLastFocused: async () => ({ id: 1, state: 'normal' }),
+        onFocusChanged: { addListener: () => {} }
+      },
+      action: { setIcon: async () => {}, setBadgeText: async () => {}, setTitle: async () => {} },
+      scripting: { getRegisteredContentScripts: async () => [] }
+    };
+
+    try {
+      await import(`../background/background.js?v181=${Date.now()}`);
+      const onMessage = messageListeners[0];
+      const extSender = { id: extId, url: `chrome-extension://${extId}/popup/popup.html` };
+      const plexSender = { id: extId, frameId: 0, tab: { id: 501, url: 'https://app.plex.tv/desktop' } };
+
+      await new Promise((resolve) =>
+        onMessage(
+          {
+            type: 'PLEX_STATE_UPDATE',
+            state: {
+              hasMedia: true,
+              isPlaying: true,
+              title: 'Song',
+              artworkUrl: 'https://plex.local:32400/photo?url=1&X-Plex-Token=SECRET123'
+            }
+          },
+          plexSender,
+          resolve
+        )
+      );
+      const savedArt = sessionStore.sessionTabStates?.['501']?.artworkUrl || '';
+      assert.equal(savedArt.includes('SECRET123'), false, `X-Plex-Token leaked into session storage: ${savedArt}`);
+
+      // Explicit dead targetTabId must NOT fall back to tab 501
+      const deadRes = await new Promise((resolve) =>
+        onMessage({ type: 'EXECUTE_PLAYER_ACTION', action: 'stop', tabId: 9999 }, extSender, resolve)
+      );
+      assert.equal(deadRes.success, false);
+      assert.equal(sentToTabs.some((t) => t.id === 501 && t.msg.action === 'stop'), false);
+
+      // In-memory handoff is target-scoped and consumed once
+      await new Promise((resolve) =>
+        onMessage({ type: 'SAVE_POPOUT_HANDOFF', target: 'popout', snapshot: { marker: 42 } }, extSender, resolve)
+      );
+      const wrongTarget = await new Promise((resolve) =>
+        onMessage({ type: 'TAKE_POPOUT_HANDOFF', target: 'flyout' }, extSender, resolve)
+      );
+      assert.equal(wrongTarget.snapshot, null);
+      const rightTarget = await new Promise((resolve) =>
+        onMessage({ type: 'TAKE_POPOUT_HANDOFF', target: 'popout' }, extSender, resolve)
+      );
+      assert.deepEqual(rightTarget.snapshot, { marker: 42 });
+      const secondTake = await new Promise((resolve) =>
+        onMessage({ type: 'TAKE_POPOUT_HANDOFF', target: 'popout' }, extSender, resolve)
+      );
+      assert.equal(secondTake.snapshot, null);
+    } finally {
+      globalThis.chrome = prevChrome;
+    }
   });
 });

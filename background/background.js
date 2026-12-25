@@ -38,13 +38,25 @@ const LEGACY_DYNAMIC_SCRIPT_ID = 'playkeys-custom-origins';
 // Serialized promise chains & locks to avoid concurrent update races
 let badgeQueue = Promise.resolve();
 let dynamicScriptsQueue = Promise.resolve();
+let sessionPersistQueue = Promise.resolve();
+let actionQueue = Promise.resolve();
 const injectingTabs = new Map();
+
+// Ephemeral in-memory flyout <-> popout handoff snapshot (never persisted to disk)
+const POPOUT_HANDOFF_TTL_MS = 5000;
+let inMemoryPopoutHandoff = null;
+
+// Single-flight coalescing for syncCustomOriginsAndTabs()
+let syncOriginsPromise = null;
+let syncOriginsDirty = false;
+const QUICK_CONNECT_TTL_MS = 25000;
 
 // Cached preferences & toolbar state signature
 let toolbarIndicatorStyle = null; // 'icon' | 'badge' | 'off'
 let cachedSeekStepSeconds = null;
 let cachedVolumeStepPercent = null;
-let lastToolbarSignature = '';
+let lastVisualSignature = '';
+let lastToolbarTitle = '';
 let lastRenderedVisualState = 'idle';
 let pendingIdleTimer = null;
 let immediateIdleUntil = 0;
@@ -107,10 +119,10 @@ async function ensureSessionLoaded() {
           pinnedPlexTabId = data.pinnedPlexTabId;
         }
       }
+      sessionLoaded = true;
     } catch (err) {
       console.warn('[Playkeys Background] Session load error:', err);
     } finally {
-      sessionLoaded = true;
       sessionLoadPromise = null;
     }
   })();
@@ -119,23 +131,128 @@ async function ensureSessionLoaded() {
 }
 
 /**
- * Persist session state to chrome.storage.session
+ * Strip X-Plex-Token query parameters from artworkUrl before persisting to session storage.
  */
-async function persistSessionState() {
+function sanitizeStateForSession(state) {
+  if (!state || typeof state !== 'object') return state;
+  if (typeof state.artworkUrl !== 'string' || !state.artworkUrl) return state;
   try {
-    if (!chrome.storage.session) return;
-    const serialized = {};
-    for (const [tabId, state] of tabStates.entries()) {
-      serialized[String(tabId)] = state;
+    const parsed = new URL(state.artworkUrl);
+    if (parsed.searchParams.has('X-Plex-Token')) {
+      parsed.searchParams.delete('X-Plex-Token');
+      return { ...state, artworkUrl: parsed.toString() };
     }
-    await chrome.storage.session.set({
-      sessionTabStates: serialized,
-      lastActivePlexTabId,
-      pinnedPlexTabId
-    });
-  } catch (err) {
-    console.warn('[Playkeys Background] Session persist error:', err);
+  } catch {
+    return { ...state, artworkUrl: '' };
   }
+  return state;
+}
+
+/**
+ * Whitelist, clamp lengths, and validate URLs for incoming PLEX_STATE_UPDATE payloads.
+ */
+function sanitizeIncomingPlayerState(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const clampStr = (val, max = 300) => (typeof val === 'string' ? val.slice(0, max) : '');
+  const clampNum = (val, min = 0, max = 1e9) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : 0;
+  };
+  let artworkUrl = '';
+  if (typeof raw.artworkUrl === 'string' && raw.artworkUrl.trim()) {
+    try {
+      const parsed = new URL(raw.artworkUrl.trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        artworkUrl = parsed.toString().slice(0, 2048);
+      }
+    } catch {
+      artworkUrl = '';
+    }
+  }
+  return {
+    hasMedia: Boolean(raw.hasMedia),
+    isPlaying: Boolean(raw.isPlaying),
+    isPaused: Boolean(raw.isPaused),
+    isEnded: Boolean(raw.isEnded),
+    isStopped: Boolean(raw.isStopped),
+    title: clampStr(raw.title, 300),
+    artist: clampStr(raw.artist, 300),
+    album: clampStr(raw.album, 300),
+    mediaType: clampStr(raw.mediaType, 40),
+    artworkUrl,
+    duration: clampNum(raw.duration, 0, 86400 * 7),
+    currentTime: clampNum(raw.currentTime, 0, 86400 * 7),
+    timestamp: clampNum(raw.timestamp, 0, Number.MAX_SAFE_INTEGER) || Date.now(),
+    volume: clampNum(raw.volume, 0, 1),
+    isMuted: Boolean(raw.isMuted),
+    isShuffle: Boolean(raw.isShuffle),
+    repeatMode: ['off', 'one', 'all'].includes(raw.repeatMode) ? raw.repeatMode : 'off',
+    canRate: Boolean(raw.canRate),
+    userRating: Math.round(clampNum(raw.userRating, 0, 10)),
+    audioCodec: clampStr(raw.audioCodec, 40),
+    videoCodec: clampStr(raw.videoCodec, 40),
+    bitrate: clampNum(raw.bitrate, 0, 1e7),
+    audioBitrate: clampNum(raw.audioBitrate, 0, 1e7),
+    bitDepth: Math.round(clampNum(raw.bitDepth, 0, 128)),
+    samplingRate: Math.round(clampNum(raw.samplingRate, 0, 1e8)),
+    channels: Math.round(clampNum(raw.channels, 0, 64)),
+    videoHeight: Math.round(clampNum(raw.videoHeight, 0, 16384)),
+    playQueueID: raw.playQueueID !== undefined && raw.playQueueID !== null ? raw.playQueueID : null,
+    playQueueItemID:
+      raw.playQueueItemID !== undefined && raw.playQueueItemID !== null ? raw.playQueueItemID : null,
+    ratingKey: clampStr(raw.ratingKey, 80)
+  };
+}
+
+function isMeaningfullySameState(prev, next) {
+  if (!prev || !next) return false;
+  return (
+    prev.hasMedia === next.hasMedia &&
+    prev.isPlaying === next.isPlaying &&
+    prev.isPaused === next.isPaused &&
+    prev.isEnded === next.isEnded &&
+    prev.isStopped === next.isStopped &&
+    prev.title === next.title &&
+    prev.artist === next.artist &&
+    prev.album === next.album &&
+    prev.artworkUrl === next.artworkUrl &&
+    prev.duration === next.duration &&
+    prev.volume === next.volume &&
+    prev.isMuted === next.isMuted &&
+    prev.isShuffle === next.isShuffle &&
+    prev.repeatMode === next.repeatMode &&
+    prev.canRate === next.canRate &&
+    prev.userRating === next.userRating &&
+    prev.audioCodec === next.audioCodec &&
+    prev.videoCodec === next.videoCodec &&
+    prev.bitrate === next.bitrate &&
+    prev.playQueueID === next.playQueueID &&
+    prev.playQueueItemID === next.playQueueItemID &&
+    Math.abs((prev.currentTime || 0) - (next.currentTime || 0)) < 1
+  );
+}
+
+/**
+ * Persist session state to chrome.storage.session (serialized, stripping X-Plex-Token)
+ */
+function persistSessionState() {
+  sessionPersistQueue = sessionPersistQueue
+    .then(async () => {
+      if (!chrome.storage.session) return;
+      const serialized = {};
+      for (const [tabId, state] of tabStates.entries()) {
+        serialized[String(tabId)] = sanitizeStateForSession(state);
+      }
+      await chrome.storage.session.set({
+        sessionTabStates: serialized,
+        lastActivePlexTabId,
+        pinnedPlexTabId
+      });
+    })
+    .catch((err) => {
+      console.warn('[Playkeys Background] Session persist error:', err);
+    });
+  return sessionPersistQueue;
 }
 
 /**
@@ -160,8 +277,10 @@ let cachedCustomServers = null;
 let cachedAllGrantedServers = null;
 let cachedBuiltinServerEnabled = null;
 let routingConfigPromise = null;
+let cacheGen = 0;
 
 function invalidateCustomOriginsCache() {
+  cacheGen += 1;
   cachedCustomOrigins = null;
   cachedCustomServers = null;
   cachedAllGrantedServers = null;
@@ -171,13 +290,16 @@ function invalidateCustomOriginsCache() {
 
 async function getBuiltinServerEnabled() {
   if (cachedBuiltinServerEnabled !== null) return cachedBuiltinServerEnabled;
+  const myGen = cacheGen;
   try {
     const data = await chrome.storage.sync.get({ builtinServerEnabled: true });
-    cachedBuiltinServerEnabled = data.builtinServerEnabled !== false;
+    const value = data.builtinServerEnabled !== false;
+    if (myGen === cacheGen) cachedBuiltinServerEnabled = value;
+    return value;
   } catch {
-    cachedBuiltinServerEnabled = true;
+    if (myGen === cacheGen) cachedBuiltinServerEnabled = true;
+    return true;
   }
-  return cachedBuiltinServerEnabled;
 }
 
 async function getToolbarIndicatorStyle() {
@@ -221,11 +343,12 @@ if (chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
     if (changes.customOrigins || changes.customServers || changes.builtinServerEnabled) {
-      invalidateCustomOriginsCache();
+      syncCustomOriginsAndTabs().then(() => notifyExtensionViewsTabsChanged());
     }
     if (changes.toolbarIndicatorStyle) {
       toolbarIndicatorStyle = normalizeIndicatorStyle(changes.toolbarIndicatorStyle.newValue);
-      lastToolbarSignature = '';
+      lastVisualSignature = '';
+      lastToolbarTitle = '';
       refreshGlobalBadge();
     }
     if (changes.seekStepSeconds) {
@@ -245,8 +368,12 @@ if (chrome.storage?.onChanged) {
   });
 }
 
-async function syncCustomOriginsAndTabs() {
+async function runSyncCustomOriginsAndTabs() {
   await ensureSessionLoaded();
+  const prevTrackedIds = new Set(tabStates.keys());
+  if (lastActivePlexTabId) prevTrackedIds.add(lastActivePlexTabId);
+  if (pinnedPlexTabId) prevTrackedIds.add(pinnedPlexTabId);
+
   invalidateCustomOriginsCache();
   await updateDynamicContentScripts();
   try {
@@ -258,10 +385,14 @@ async function syncCustomOriginsAndTabs() {
     for (const t of allTabs) {
       if (!t.id || !t.url) continue;
       if (!isConfiguredPlexUrlWithConfig(t.url, config)) {
+        const wasTracked = prevTrackedIds.has(t.id);
+        const matchesDisabled = isKnownDisabledPlexUrlWithConfig(t.url, config);
         if (clearTabState(t.id, { clearPinned: true })) {
           stateChanged = true;
         }
-        chrome.tabs.sendMessage(t.id, { action: 'disableIfUnauthorized' }).catch(() => {});
+        if (wasTracked || matchesDisabled) {
+          chrome.tabs.sendMessage(t.id, { action: 'disableIfUnauthorized' }).catch(() => {});
+        }
       }
     }
     if (stateChanged) {
@@ -274,6 +405,22 @@ async function syncCustomOriginsAndTabs() {
   await refreshGlobalBadge({ immediateIdle: true });
 }
 
+function syncCustomOriginsAndTabs() {
+  if (syncOriginsPromise) {
+    syncOriginsDirty = true;
+    return syncOriginsPromise;
+  }
+  syncOriginsPromise = (async () => {
+    do {
+      syncOriginsDirty = false;
+      await runSyncCustomOriginsAndTabs();
+    } while (syncOriginsDirty);
+  })().finally(() => {
+    syncOriginsPromise = null;
+  });
+  return syncOriginsPromise;
+}
+
 if (chrome.permissions?.onAdded) {
   chrome.permissions.onAdded.addListener(async (permissions) => {
     invalidateCustomOriginsCache();
@@ -284,7 +431,7 @@ if (chrome.permissions?.onAdded) {
       const stored = await chrome.storage.session.get({ pendingQuickConnectServer: null });
       const pending = stored?.pendingQuickConnectServer;
       if (!pending || !pending.pattern) return;
-      if (Date.now() - (Number(pending.timestamp) || 0) > 120000) {
+      if (Date.now() - (Number(pending.timestamp) || 0) > QUICK_CONNECT_TTL_MS) {
         await chrome.storage.session.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
         return;
       }
@@ -300,7 +447,10 @@ if (chrome.permissions?.onAdded) {
   });
 }
 if (chrome.permissions?.onRemoved) {
-  chrome.permissions.onRemoved.addListener(invalidateCustomOriginsCache);
+  chrome.permissions.onRemoved.addListener(async () => {
+    await syncCustomOriginsAndTabs();
+    notifyExtensionViewsTabsChanged();
+  });
 }
 
 /**
@@ -308,6 +458,7 @@ if (chrome.permissions?.onRemoved) {
  */
 async function getAllGrantedCustomServers() {
   if (cachedAllGrantedServers !== null) return cachedAllGrantedServers;
+  const myGen = cacheGen;
 
   try {
     const data = await chrome.storage.sync.get({ customServers: [], customOrigins: [] });
@@ -319,7 +470,7 @@ async function getAllGrantedCustomServers() {
 
     const permMap = await getPatternPermissionMap(serverList);
     const granted = serverList.filter((srv) => srv?.pattern && permMap.get(srv.pattern));
-    cachedAllGrantedServers = granted;
+    if (myGen === cacheGen) cachedAllGrantedServers = granted;
     return granted;
   } catch (err) {
     console.warn('[Playkeys Background] Storage access error:', err);
@@ -332,9 +483,11 @@ async function getAllGrantedCustomServers() {
  */
 async function getGrantedCustomServers() {
   if (cachedCustomServers !== null) return cachedCustomServers;
+  const myGen = cacheGen;
   const allGranted = await getAllGrantedCustomServers();
-  cachedCustomServers = allGranted.filter((srv) => srv.enabled !== false);
-  return cachedCustomServers;
+  const enabled = allGranted.filter((srv) => srv.enabled !== false);
+  if (myGen === cacheGen) cachedCustomServers = enabled;
+  return enabled;
 }
 
 /**
@@ -342,10 +495,12 @@ async function getGrantedCustomServers() {
  */
 async function getGrantedCustomOrigins() {
   if (cachedCustomOrigins !== null) return cachedCustomOrigins;
+  const myGen = cacheGen;
 
   const grantedServers = await getGrantedCustomServers();
-  cachedCustomOrigins = Array.from(new Set(grantedServers.map((s) => s.pattern)));
-  return cachedCustomOrigins;
+  const origins = Array.from(new Set(grantedServers.map((s) => s.pattern)));
+  if (myGen === cacheGen) cachedCustomOrigins = origins;
+  return origins;
 }
 
 /**
@@ -365,19 +520,25 @@ async function getServerRoutingConfig() {
   }
   if (routingConfigPromise) return routingConfigPromise;
 
-  routingConfigPromise = (async () => {
+  const myGen = cacheGen;
+  const job = (async () => {
     const [builtinEnabled, allGrantedServers] = await Promise.all([
       getBuiltinServerEnabled(),
       getAllGrantedCustomServers()
     ]);
     const enabledCustomServers = allGrantedServers.filter((srv) => srv.enabled !== false);
-    cachedCustomServers = enabledCustomServers;
+    if (myGen === cacheGen) {
+      cachedCustomServers = enabledCustomServers;
+    }
     return { builtinEnabled, enabledCustomServers, allGrantedServers };
   })().finally(() => {
-    routingConfigPromise = null;
+    if (routingConfigPromise === job) {
+      routingConfigPromise = null;
+    }
   });
 
-  return routingConfigPromise;
+  routingConfigPromise = job;
+  return job;
 }
 
 function isConfiguredPlexUrlWithConfig(url, config) {
@@ -431,46 +592,48 @@ function enqueueBadgeUpdate(task) {
 }
 
 /**
- * Commit toolbar state icon (or optional legacy corner badge) with deduplication
+ * Commit toolbar state icon (or optional legacy corner badge) with visual/title separation
  */
 async function commitToolbarIndicator(style, visualState, title) {
-  const signature = `${style}|${visualState}|${title}`;
-  if (signature === lastToolbarSignature) return;
-  lastToolbarSignature = signature;
-  lastRenderedVisualState = visualState;
+  const visualSignature = `${style}|${visualState}`;
+  const needsVisualUpdate = visualSignature !== lastVisualSignature;
+  const needsTitleUpdate = title !== lastToolbarTitle;
+  if (!needsVisualUpdate && !needsTitleUpdate) return;
 
-  if (style === 'icon') {
-    await chrome.action.setBadgeText({ text: '' });
-    await chrome.action.setIcon({ path: STATE_ICONS[visualState] });
-    await chrome.action.setTitle({ title });
-    return;
-  }
-
-  if (style === 'off') {
-    await chrome.action.setBadgeText({ text: '' });
-    await chrome.action.setIcon({ path: STATE_ICONS.idle });
-    await chrome.action.setTitle({ title });
-    return;
-  }
-
-  // Legacy 'badge' mode
-  await chrome.action.setIcon({ path: STATE_ICONS.idle });
-  if (visualState === 'idle') {
-    await chrome.action.setBadgeText({ text: '' });
-  } else if (visualState === 'playing') {
-    await chrome.action.setBadgeText({ text: '▶' });
-    await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.PLAY_BG });
-    if (chrome.action.setBadgeTextColor) {
-      await chrome.action.setBadgeTextColor({ color: BADGE_COLORS.PLAY_TEXT });
+  if (needsVisualUpdate) {
+    if (style === 'icon') {
+      await chrome.action.setBadgeText({ text: '' });
+      await chrome.action.setIcon({ path: STATE_ICONS[visualState] });
+    } else if (style === 'off') {
+      await chrome.action.setBadgeText({ text: '' });
+      await chrome.action.setIcon({ path: STATE_ICONS.idle });
+    } else {
+      // Legacy 'badge' mode
+      await chrome.action.setIcon({ path: STATE_ICONS.idle });
+      if (visualState === 'idle') {
+        await chrome.action.setBadgeText({ text: '' });
+      } else if (visualState === 'playing') {
+        await chrome.action.setBadgeText({ text: '▶' });
+        await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.PLAY_BG });
+        if (chrome.action.setBadgeTextColor) {
+          await chrome.action.setBadgeTextColor({ color: BADGE_COLORS.PLAY_TEXT });
+        }
+      } else {
+        await chrome.action.setBadgeText({ text: '\u0964\u0964' });
+        await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.PAUSE_BG });
+        if (chrome.action.setBadgeTextColor) {
+          await chrome.action.setBadgeTextColor({ color: BADGE_COLORS.PAUSE_TEXT });
+        }
+      }
     }
-  } else {
-    await chrome.action.setBadgeText({ text: '\u0964\u0964' });
-    await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.PAUSE_BG });
-    if (chrome.action.setBadgeTextColor) {
-      await chrome.action.setBadgeTextColor({ color: BADGE_COLORS.PAUSE_TEXT });
-    }
+    lastVisualSignature = visualSignature;
+    lastRenderedVisualState = visualState;
   }
-  await chrome.action.setTitle({ title });
+
+  if (needsTitleUpdate) {
+    await chrome.action.setTitle({ title });
+    lastToolbarTitle = title;
+  }
 }
 
 /**
@@ -558,12 +721,18 @@ async function findBestCachedPlexTab() {
     orderedIds.sort((a, b) => (a === lastActivePlexTabId ? -1 : b === lastActivePlexTabId ? 1 : 0));
   }
 
+  let dirty = false;
+
   // Priority 1: Playing tab
   for (const tabId of orderedIds) {
     const state = tabStates.get(tabId);
     if (state?.isPlaying) {
       const tab = await getValidPlexTab(tabId);
-      if (tab) return tab;
+      if (tab) {
+        if (dirty) await persistSessionState();
+        return tab;
+      }
+      if (!tabStates.has(tabId)) dirty = true;
     }
   }
 
@@ -572,16 +741,25 @@ async function findBestCachedPlexTab() {
     const state = tabStates.get(tabId);
     if (state?.hasMedia && !state?.isEnded) {
       const tab = await getValidPlexTab(tabId);
-      if (tab) return tab;
+      if (tab) {
+        if (dirty) await persistSessionState();
+        return tab;
+      }
+      if (!tabStates.has(tabId)) dirty = true;
     }
   }
 
   // Priority 3: Last active Plex tab
   if (lastActivePlexTabId) {
     const tab = await getValidPlexTab(lastActivePlexTabId);
-    if (tab) return tab;
+    if (tab) {
+      if (dirty) await persistSessionState();
+      return tab;
+    }
+    if (!tabStates.has(lastActivePlexTabId)) dirty = true;
   }
 
+  if (dirty) await persistSessionState();
   return null;
 }
 
@@ -626,7 +804,7 @@ async function refreshGlobalBadge({ immediateIdle = false } = {}) {
 
     const [tabs, config] = await Promise.all([chrome.tabs.query({}), getServerRoutingConfig()]);
     for (const tab of tabs) {
-      if (isConfiguredPlexUrlWithConfig(tab.url, config)) {
+      if (!tab.discarded && isConfiguredPlexUrlWithConfig(tab.url, config)) {
         await applyToolbarIndicator(tabStates.get(tab.id) || null, 'Playkeys', { immediateIdle });
         return;
       }
@@ -661,6 +839,7 @@ async function ensureScriptsInjected(tabId) {
           world: 'ISOLATED'
         });
         await new Promise((r) => setTimeout(r, 120));
+        return await chrome.tabs.sendMessage(tabId, { action: 'getState' }).catch(() => null);
       } catch (err) {
         console.warn('[Playkeys Background] Auto-inject notice for tab', tabId, err.message);
       }
@@ -684,7 +863,19 @@ async function injectIntoAllOpenPlexTabs() {
       (tab) => tab.id && !tab.discarded && isConfiguredPlexUrlWithConfig(tab.url, config)
     );
     if (targets.length > 0) {
-      await Promise.allSettled(targets.map((tab) => ensureScriptsInjected(tab.id)));
+      let updated = false;
+      await Promise.allSettled(
+        targets.map(async (tab) => {
+          const state = await ensureScriptsInjected(tab.id);
+          if (state && typeof state === 'object') {
+            tabStates.set(tab.id, state);
+            updated = true;
+          }
+        })
+      );
+      if (updated) {
+        await persistSessionState();
+      }
     }
   } catch (err) {
     console.warn('[Playkeys Background] Batch injection notice:', err);
@@ -735,16 +926,6 @@ async function discoverBestPlexTab(prequeriedTabs = null) {
         if (existingState) {
           tabStates.set(tab.id, existingState);
           anyUpdated = true;
-          return;
-        }
-        try {
-          const state = await chrome.tabs.sendMessage(tab.id, { action: 'getState' });
-          if (state) {
-            tabStates.set(tab.id, state);
-            anyUpdated = true;
-          }
-        } catch {
-          // Ignore unready tab
         }
       })
     );
@@ -833,9 +1014,12 @@ async function pauseOtherPlayingPlexTabs(targetTabId) {
 
   if (playingOthers.length === 0) return false;
 
+  let anyPaused = false;
   await Promise.allSettled(
     playingOthers.map(async (otherId) => {
-      await sendTabAction(otherId, 'pause');
+      const pauseRes = await sendTabAction(otherId, 'pause');
+      if (pauseRes?.success === false) return;
+      anyPaused = true;
       const prev = tabStates.get(otherId);
       if (prev) {
         tabStates.set(otherId, {
@@ -848,25 +1032,28 @@ async function pauseOtherPlayingPlexTabs(targetTabId) {
     })
   );
 
-  return true;
+  return anyPaused;
 }
 
 /**
- * Send an action command to the active (or targeted) Plex tab
+ * Send an action command to the active (or targeted) Plex tab.
+ * Playback lifecycle actions are serialized to prevent concurrent toggle races.
  */
-async function dispatchPlayerAction(actionName, value = null, { targetTabId = null } = {}) {
+async function executePlayerActionInternal(actionName, value = null, { targetTabId = null } = {}) {
   await ensureSessionLoaded();
-  const tab = Number.isInteger(targetTabId)
-    ? (await getValidPlexTab(targetTabId)) || (await discoverBestPlexTab())
-    : await discoverBestPlexTab();
+  let tab = null;
+  if (Number.isInteger(targetTabId)) {
+    tab = await getValidPlexTab(targetTabId);
+    if (!tab) {
+      return { success: false, error: 'Target tab unavailable' };
+    }
+  } else {
+    tab = await discoverBestPlexTab();
+  }
 
   if (!tab) {
     console.log('[Playkeys Background] No active Plex tab found for command:', actionName);
     return { success: false, error: 'No Plex tab found' };
-  }
-
-  if (Number.isInteger(targetTabId)) {
-    lastActivePlexTabId = tab.id;
   }
 
   let effectiveAction = actionName;
@@ -889,10 +1076,8 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
   let pausedOthers = false;
   if (willStartPlayback) {
     pausedOthers = await pauseOtherPlayingPlexTabs(tab.id);
-    lastActivePlexTabId = tab.id;
     if (pausedOthers) {
       await new Promise((r) => setTimeout(r, 80));
-      lastActivePlexTabId = tab.id;
     }
   }
 
@@ -907,6 +1092,7 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
       isStopped: true,
       timestamp: Date.now()
     });
+    if (Number.isInteger(targetTabId)) lastActivePlexTabId = tab.id;
     await persistSessionState();
     await refreshGlobalBadge({ immediateIdle: true });
   } else if ((willStartPlayback && result?.success !== false) || pausedOthers) {
@@ -919,9 +1105,26 @@ async function dispatchPlayerAction(actionName, value = null, { targetTabId = nu
     }
     await persistSessionState();
     await refreshGlobalBadge();
+  } else if (Number.isInteger(targetTabId) && result?.success !== false) {
+    lastActivePlexTabId = tab.id;
   }
 
   return result;
+}
+
+function dispatchPlayerAction(actionName, value = null, options = {}) {
+  if (
+    actionName === 'playPause' ||
+    actionName === 'play' ||
+    actionName === 'pause' ||
+    actionName === 'stop' ||
+    actionName === 'playQueueItem'
+  ) {
+    const run = actionQueue.then(() => executePlayerActionInternal(actionName, value, options));
+    actionQueue = run.catch(() => {});
+    return run;
+  }
+  return executePlayerActionInternal(actionName, value, options);
 }
 
 /**
@@ -1000,8 +1203,20 @@ async function toggleToolbarPopup() {
 
 async function findExistingPopoutWindow() {
   const popoutUrl = chrome.runtime.getURL('popup/popup.html?popout=1');
+  const popoutBase = chrome.runtime.getURL('popup/popup.html');
+  const matchesPopoutTab = (t) => {
+    const candidate = t?.url || t?.pendingUrl || '';
+    if (!candidate) return false;
+    if (candidate === popoutUrl || t?.pendingUrl === popoutUrl) return true;
+    try {
+      const parsed = new URL(candidate);
+      return `${parsed.origin}${parsed.pathname}` === popoutBase && parsed.searchParams.get('popout') === '1';
+    } catch {
+      return false;
+    }
+  };
   const popups = await chrome.windows.getAll({ populate: true, windowTypes: ['popup'] });
-  return popups.find((w) => w.tabs && w.tabs.some((t) => t.url === popoutUrl)) || null;
+  return popups.find((w) => w.tabs && w.tabs.some(matchesPopoutTab)) || null;
 }
 
 async function openOrFocusPopoutWindow({ width, height } = {}) {
@@ -1033,7 +1248,14 @@ async function openOrFocusPopoutWindow({ width, height } = {}) {
     width: Math.max(200, Math.min(1600, Math.round(requestedWidth))),
     height: Math.max(140, Math.min(1200, Math.round(requestedHeight)))
   };
-  if (Number.isInteger(savedBounds?.left) && Number.isInteger(savedBounds?.top)) {
+  if (
+    Number.isInteger(savedBounds?.left) &&
+    Number.isInteger(savedBounds?.top) &&
+    savedBounds.left > -10000 &&
+    savedBounds.top > -10000 &&
+    savedBounds.left < 10000 &&
+    savedBounds.top < 10000
+  ) {
     createOpts.left = savedBounds.left;
     createOpts.top = savedBounds.top;
   }
@@ -1058,6 +1280,7 @@ async function openOrFocusPopoutWindow({ width, height } = {}) {
 async function savePopoutWindowBounds(win) {
   if (
     !win ||
+    (win.state && win.state !== 'normal') ||
     !chrome.storage?.local ||
     !Number.isFinite(win.width) ||
     !Number.isFinite(win.height) ||
@@ -1066,13 +1289,20 @@ async function savePopoutWindowBounds(win) {
   ) {
     return;
   }
+  const hasValidCoords =
+    Number.isFinite(win.left) &&
+    Number.isFinite(win.top) &&
+    win.left > -10000 &&
+    win.top > -10000 &&
+    win.left < 10000 &&
+    win.top < 10000;
   await chrome.storage.local
     .set({
       popoutBounds: {
         width: Math.round(win.width),
         height: Math.round(win.height),
-        left: Number.isFinite(win.left) ? Math.round(win.left) : null,
-        top: Number.isFinite(win.top) ? Math.round(win.top) : null
+        left: hasValidCoords ? Math.round(win.left) : null,
+        top: hasValidCoords ? Math.round(win.top) : null
       }
     })
     .catch(() => {});
@@ -1096,10 +1326,10 @@ async function dockPopoutToFlyout(senderWindowId = null) {
   if (existing) {
     await savePopoutWindowBounds(existing);
   }
-  if (targetPopoutId) {
+  const reopenedFlyout = await openToolbarPopupInBestWindow().catch(() => false);
+  if (reopenedFlyout && targetPopoutId) {
     await chrome.windows.remove(targetPopoutId).catch(() => {});
   }
-  const reopenedFlyout = await openToolbarPopupInBestWindow().catch(() => false);
   return { success: reopenedFlyout, reopenedFlyout };
 }
 
@@ -1141,7 +1371,6 @@ chrome.commands.onCommand.addListener(async (command) => {
     case 'stop_playback':
       immediateIdleUntil = Date.now() + 1200;
       await dispatchPlayerAction('stop');
-      await refreshGlobalBadge({ immediateIdle: true });
       break;
     case 'volume_up': {
       const { volumeStepPercent } = await getShortcutSteps();
@@ -1212,6 +1441,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   switch (message.type) {
     case 'VERIFY_PLEX_TAB': {
+      if (sender.frameId && sender.frameId !== 0) {
+        sendResponse({ authorized: false });
+        return;
+      }
       (async () => {
         const tabUrl = sender.tab?.url || '';
         const authorized = await isConfiguredPlexUrl(tabUrl);
@@ -1221,25 +1454,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'PLEX_STATE_UPDATE': {
+      if (sender.frameId && sender.frameId !== 0) return;
+      const sanitizedState = sanitizeIncomingPlayerState(message.state);
+      if (!sanitizedState) {
+        sendResponse({ received: false, ignored: true });
+        return;
+      }
       (async () => {
         await ensureSessionLoaded();
         const tabUrl = sender.tab?.url || '';
         if (tabId && (await isConfiguredPlexUrl(tabUrl))) {
-          tabStates.set(tabId, message.state);
+          const prev = tabStates.get(tabId);
+          tabStates.set(tabId, sanitizedState);
           const anotherTabPlaying = Array.from(tabStates.entries()).some(
             ([id, st]) => id !== tabId && st?.isPlaying
           );
           const hasDifferentPin = Boolean(pinnedPlexTabId && pinnedPlexTabId !== tabId);
+          const prevActive = lastActivePlexTabId;
           if (
             (!hasDifferentPin &&
-              (message.state?.isPlaying || message.state?.hasMedia || !anotherTabPlaying)) ||
+              (sanitizedState.isPlaying || sanitizedState.hasMedia || !anotherTabPlaying)) ||
             (hasDifferentPin && !lastActivePlexTabId)
           ) {
             lastActivePlexTabId = tabId;
           }
 
-          await persistSessionState();
-          await refreshGlobalBadge();
+          const changed = prevActive !== lastActivePlexTabId || !isMeaningfullySameState(prev, sanitizedState);
+          if (changed) {
+            await persistSessionState();
+            await refreshGlobalBadge();
+          }
           sendResponse({ received: true });
         } else {
           sendResponse({ received: false, ignored: true });
@@ -1249,14 +1493,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case 'PLEX_TAB_CLOSING': {
+      if (sender.frameId && sender.frameId !== 0) return;
       (async () => {
         await ensureSessionLoaded();
-        if (tabId) {
+        const tabUrl = sender.tab?.url || '';
+        if (tabId && (!tabUrl || (await isConfiguredPlexUrl(tabUrl)) || tabStates.has(tabId))) {
           // Preserve pinnedPlexTabId across page reloads; tabs.onRemoved / non-Plex navigation clears it
           const changed = clearTabState(tabId, { clearPinned: false });
-          await persistSessionState();
-          await refreshGlobalBadge();
-          if (changed) notifyExtensionViewsTabsChanged();
+          if (changed) {
+            await persistSessionState();
+            await refreshGlobalBadge();
+            notifyExtensionViewsTabsChanged();
+          }
         }
         sendResponse({ received: true });
       })();
@@ -1379,7 +1627,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'FOCUS_PLEX_TAB': {
       if (!isExtensionPageSender(sender)) return;
       (async () => {
-        const targetTabId = message.tabId || (await discoverBestPlexTab())?.id;
+        let targetTabId = null;
+        if (Number.isInteger(message.tabId)) {
+          const valid = await getValidPlexTab(message.tabId);
+          targetTabId = valid ? valid.id : null;
+        } else {
+          targetTabId = (await discoverBestPlexTab())?.id || null;
+        }
         if (targetTabId) {
           const ok = await focusTab(targetTabId, {
             preserveWindowOrder: Boolean(message.preserveWindowOrder)
@@ -1390,6 +1644,49 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       })();
       return true;
+    }
+
+    case 'SAVE_POPOUT_HANDOFF': {
+      if (!isExtensionPageSender(sender)) return;
+      const target = message.target === 'flyout' ? 'flyout' : 'popout';
+      inMemoryPopoutHandoff = message.snapshot && typeof message.snapshot === 'object'
+        ? { target, snapshot: message.snapshot, timestamp: Date.now() }
+        : null;
+      sendResponse({ success: true });
+      return;
+    }
+
+    case 'TAKE_POPOUT_HANDOFF': {
+      if (!isExtensionPageSender(sender)) return;
+      const target = message.target === 'flyout' ? 'flyout' : 'popout';
+      if (
+        inMemoryPopoutHandoff &&
+        Date.now() - inMemoryPopoutHandoff.timestamp > POPOUT_HANDOFF_TTL_MS
+      ) {
+        inMemoryPopoutHandoff = null;
+      }
+      if (inMemoryPopoutHandoff && inMemoryPopoutHandoff.target === target) {
+        const snapshot = inMemoryPopoutHandoff.snapshot;
+        inMemoryPopoutHandoff = null;
+        sendResponse({ snapshot });
+        return;
+      }
+      sendResponse({ snapshot: null });
+      return;
+    }
+
+    case 'CLEAR_POPOUT_HANDOFF': {
+      if (!isExtensionPageSender(sender)) return;
+      inMemoryPopoutHandoff = null;
+      sendResponse({ success: true });
+      return;
+    }
+
+    case 'CLEAR_PENDING_QUICK_CONNECT': {
+      if (!isExtensionPageSender(sender)) return;
+      chrome.storage?.session?.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
+      sendResponse({ success: true });
+      return;
     }
 
     case 'OPEN_POPOUT_WINDOW': {
@@ -1447,32 +1744,83 @@ function updateDynamicContentScripts() {
 
       try {
         const idsToCheck = [DYNAMIC_SCRIPT_MAIN_ID, DYNAMIC_SCRIPT_ISOLATED_ID, LEGACY_DYNAMIC_SCRIPT_ID];
-        const existing = await chrome.scripting.getRegisteredContentScripts({ ids: idsToCheck });
-        if (existing && existing.length > 0) {
-          await chrome.scripting.unregisterContentScripts({
-            ids: existing.map((item) => item.id)
-          });
+        const existing = (await chrome.scripting.getRegisteredContentScripts({ ids: idsToCheck })) || [];
+        const hasLegacy = existing.some((item) => item.id === LEGACY_DYNAMIC_SCRIPT_ID);
+        if (hasLegacy) {
+          await chrome.scripting.unregisterContentScripts({ ids: [LEGACY_DYNAMIC_SCRIPT_ID] });
         }
 
-        if (customOrigins.length > 0) {
-          await chrome.scripting.registerContentScripts([
-            {
-              id: DYNAMIC_SCRIPT_MAIN_ID,
-              matches: customOrigins,
-              js: ['content/main-bridge.js'],
-              world: 'MAIN',
-              runAt: 'document_start'
-            },
-            {
-              id: DYNAMIC_SCRIPT_ISOLATED_ID,
-              matches: customOrigins,
-              js: ['content/content.js'],
-              world: 'ISOLATED',
-              runAt: 'document_idle'
-            }
-          ]);
-          console.log('[Playkeys Background] Dynamic origins registered:', customOrigins);
+        const existingMain = existing.find((item) => item.id === DYNAMIC_SCRIPT_MAIN_ID);
+        const existingIso = existing.find((item) => item.id === DYNAMIC_SCRIPT_ISOLATED_ID);
+        const sortedDesired = [...customOrigins].sort();
+        const sameMatches = (entry) => {
+          if (!entry || !Array.isArray(entry.matches)) return false;
+          const sortedExisting = [...entry.matches].sort();
+          return (
+            sortedExisting.length === sortedDesired.length &&
+            sortedExisting.every((m, idx) => m === sortedDesired[idx])
+          );
+        };
+
+        if (customOrigins.length === 0) {
+          const toRemove = existing
+            .filter((item) => item.id !== LEGACY_DYNAMIC_SCRIPT_ID)
+            .map((item) => item.id);
+          if (toRemove.length > 0) {
+            await chrome.scripting.unregisterContentScripts({ ids: toRemove });
+          }
+          return;
         }
+
+        if (existingMain && existingIso) {
+          if (sameMatches(existingMain) && sameMatches(existingIso)) {
+            return;
+          }
+          if (typeof chrome.scripting.updateContentScripts === 'function') {
+            await chrome.scripting.updateContentScripts([
+              {
+                id: DYNAMIC_SCRIPT_MAIN_ID,
+                matches: customOrigins,
+                js: ['content/main-bridge.js'],
+                world: 'MAIN',
+                runAt: 'document_start'
+              },
+              {
+                id: DYNAMIC_SCRIPT_ISOLATED_ID,
+                matches: customOrigins,
+                js: ['content/content.js'],
+                world: 'ISOLATED',
+                runAt: 'document_idle'
+              }
+            ]);
+            console.log('[Playkeys Background] Dynamic origins updated:', customOrigins);
+            return;
+          }
+        }
+
+        const toUnregister = existing
+          .filter((item) => item.id !== LEGACY_DYNAMIC_SCRIPT_ID)
+          .map((item) => item.id);
+        if (toUnregister.length > 0) {
+          await chrome.scripting.unregisterContentScripts({ ids: toUnregister });
+        }
+        await chrome.scripting.registerContentScripts([
+          {
+            id: DYNAMIC_SCRIPT_MAIN_ID,
+            matches: customOrigins,
+            js: ['content/main-bridge.js'],
+            world: 'MAIN',
+            runAt: 'document_start'
+          },
+          {
+            id: DYNAMIC_SCRIPT_ISOLATED_ID,
+            matches: customOrigins,
+            js: ['content/content.js'],
+            world: 'ISOLATED',
+            runAt: 'document_idle'
+          }
+        ]);
+        console.log('[Playkeys Background] Dynamic origins registered:', customOrigins);
       } catch (err) {
         console.warn('[Playkeys Background] Dynamic script registration notice:', err);
       }
@@ -1558,10 +1906,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       await ensureSessionLoaded();
       const wasTracked = tabStates.has(tabId);
       const state = await ensureScriptsInjected(tabId);
-      if (state && !wasTracked) {
+      if (state && typeof state === 'object') {
+        const prev = tabStates.get(tabId);
         tabStates.set(tabId, state);
-        await persistSessionState();
-        await refreshGlobalBadge();
+        if (!wasTracked || !isMeaningfullySameState(prev, state)) {
+          await persistSessionState();
+          await refreshGlobalBadge();
+        }
       }
       if (!wasTracked) {
         notifyExtensionViewsTabsChanged();
@@ -1586,6 +1937,13 @@ async function migrateStoredSyncPrefs() {
 chrome.runtime.onInstalled.addListener(async () => {
   console.log('[Playkeys Background] Installed / Updated');
   await migrateStoredSyncPrefs();
+  await ensureSessionLoaded();
+  let pruned = false;
+  for (const tabId of Array.from(tabStates.keys())) {
+    const valid = await getValidPlexTab(tabId);
+    if (!valid) pruned = true;
+  }
+  if (pruned) await persistSessionState();
   await updateDynamicContentScripts();
   await injectIntoAllOpenPlexTabs();
   await refreshGlobalBadge();

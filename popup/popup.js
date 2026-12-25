@@ -9,6 +9,7 @@ import {
   backfillLegacyServers,
   formatHostDisplay,
   getPatternPermissionMap,
+  isSafeHttpUrl,
   normalizeServerCustomName,
   normalizeServerInput,
   resolveServerDisplayLabel,
@@ -23,6 +24,7 @@ import {
   persistThemeCache as persistSharedThemeCache
 } from '../shared/accents.js';
 import { buildQualityPillParts } from '../shared/media-format.js';
+import { STAR_FULL_PATH, STAR_HALF_PATH } from '../shared/ui-constants.js';
 import {
   DEFAULT_POPUP_SHORTCUTS,
   DEFAULT_SEEK_STEP,
@@ -46,11 +48,6 @@ import {
   resolveStoredPrefs
 } from '../shared/prefs.js';
 
-const STAR_FULL_PATH =
-  'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z';
-const STAR_HALF_PATH =
-  'M12 2L9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27Z';
-
 document.addEventListener('DOMContentLoaded', () => {
   // DOM References
   const playerCard = document.getElementById('playerCard');
@@ -61,8 +58,24 @@ document.addEventListener('DOMContentLoaded', () => {
   const pinnedBadgeIcon = document.getElementById('pinnedBadgeIcon');
   const btnTabSwitcher = document.getElementById('btnTabSwitcher');
   const tabSwitcherPopover = document.getElementById('tabSwitcherPopover');
+  const popupToast = document.getElementById('popupToast');
+  let popupToastTimer = null;
+
+  const showPopupToast = (message, durationMs = 3000) => {
+    if (!popupToast || !message) return;
+    popupToast.textContent = message;
+    popupToast.classList.remove('hidden');
+    clearTimeout(popupToastTimer);
+    popupToastTimer = setTimeout(() => {
+      popupToast.classList.add('hidden');
+    }, durationMs);
+  };
+
+  const sanitizeArtworkUrl = (rawUrl) => (isSafeHttpUrl(rawUrl) ? rawUrl.trim() : '');
   const FLYOUT_DEFAULT_WIDTH = 370;
   const FLYOUT_DEFAULT_HEIGHT = 550;
+  const FLYOUT_FRAME_DELTA_W = 16;
+  const FLYOUT_FRAME_DELTA_H = 38;
   const POPOUT_DEFAULT_SIZE_TOLERANCE = 6;
   const popoutBtn = document.getElementById('popoutBtn');
   const unpopoutBtn = document.getElementById('unpopoutBtn');
@@ -83,22 +96,27 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     updateResetPopoutSizeVisibility();
 
-    const savePopoutBounds = (overrideBounds = null) => {
+    let lastSavedBoundsKey = '';
+    const savePopoutBounds = async (overrideBounds = null, { checkWindowState = false } = {}) => {
       try {
         if (!chrome.storage?.local) return;
+        if (checkWindowState && chrome.windows?.getCurrent) {
+          const win = await chrome.windows.getCurrent().catch(() => null);
+          if (win?.state && win.state !== 'normal') return;
+        }
         const width = Number.isFinite(overrideBounds?.width) ? Math.round(overrideBounds.width) : window.outerWidth;
         const height = Number.isFinite(overrideBounds?.height) ? Math.round(overrideBounds.height) : window.outerHeight;
         if (width < 200 || height < 140) return;
-        chrome.storage.local
-          .set({
-            popoutBounds: {
-              width,
-              height,
-              left: Number.isFinite(window.screenX) ? Math.round(window.screenX) : null,
-              top: Number.isFinite(window.screenY) ? Math.round(window.screenY) : null
-            }
-          })
-          .catch(() => {});
+        const rawLeft = Number.isFinite(window.screenX) ? Math.round(window.screenX) : null;
+        const rawTop = Number.isFinite(window.screenY) ? Math.round(window.screenY) : null;
+        const hasValidCoords =
+          rawLeft !== null && rawTop !== null && rawLeft > -10000 && rawTop > -10000 && rawLeft < 10000 && rawTop < 10000;
+        const left = hasValidCoords ? rawLeft : null;
+        const top = hasValidCoords ? rawTop : null;
+        const key = `${width}|${height}|${left}|${top}`;
+        if (!overrideBounds && key === lastSavedBoundsKey) return;
+        lastSavedBoundsKey = key;
+        await chrome.storage.local.set({ popoutBounds: { width, height, left, top } });
       } catch {
         // Ignore storage errors
       }
@@ -106,19 +124,37 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let popoutSaveTimer = null;
     let popoutBounceRaf = null;
-    const scheduleSavePopoutBounds = () => {
+    const handlePopoutResize = () => {
       updateResetPopoutSizeVisibility();
+      if (typeof syncPopoutSplitView === 'function') syncPopoutSplitView();
       if (popoutBounceRaf !== null) cancelAnimationFrame(popoutBounceRaf);
       popoutBounceRaf = requestAnimationFrame(() => {
         popoutBounceRaf = null;
         refreshAllMetaBounces();
       });
       clearTimeout(popoutSaveTimer);
-      popoutSaveTimer = setTimeout(() => savePopoutBounds(), 250);
+      popoutSaveTimer = setTimeout(() => {
+        popoutSaveTimer = null;
+        savePopoutBounds(null, { checkWindowState: true });
+      }, 250);
     };
-    window.addEventListener('resize', scheduleSavePopoutBounds);
-    window.addEventListener('blur', () => savePopoutBounds());
-    window.addEventListener('pagehide', () => savePopoutBounds());
+    window.addEventListener('blur', () => {
+      if (popoutSaveTimer) {
+        clearTimeout(popoutSaveTimer);
+        popoutSaveTimer = null;
+        savePopoutBounds(null, { checkWindowState: true });
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (popoutSaveTimer) {
+        clearTimeout(popoutSaveTimer);
+        popoutSaveTimer = null;
+        savePopoutBounds(null, { checkWindowState: false });
+      }
+    });
+    window.addEventListener('load', () => {
+      window.addEventListener('resize', handlePopoutResize);
+    });
 
     const getPopoutFrameDelta = () => {
       const rawW =
@@ -129,8 +165,8 @@ document.addEventListener('DOMContentLoaded', () => {
         Number.isFinite(window.outerHeight) && Number.isFinite(window.innerHeight)
           ? window.outerHeight - window.innerHeight
           : NaN;
-      const frameW = Number.isFinite(rawW) && rawW >= 0 && rawW <= 48 ? rawW : 16;
-      const frameH = Number.isFinite(rawH) && rawH >= 16 && rawH <= 96 ? rawH : 38;
+      const frameW = Number.isFinite(rawW) && rawW >= 0 && rawW <= 48 ? rawW : FLYOUT_FRAME_DELTA_W;
+      const frameH = Number.isFinite(rawH) && rawH >= 16 && rawH <= 96 ? rawH : FLYOUT_FRAME_DELTA_H;
       return { frameW, frameH };
     };
 
@@ -323,7 +359,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let lastRenderedHighlightUnknown = highlightUnknownTracks;
   let lastAutoScrollTargetId = null;
   let lastAutoScrollAt = 0;
-  let queueRenderTaskId = 0;
+  let hasReceivedLiveState = false;
   let queueLoadPromise = null;
   let queueLoadTabId = null;
   let seekPercent = 0;
@@ -343,7 +379,6 @@ document.addEventListener('DOMContentLoaded', () => {
   let actionRefreshLockUntil = 0;
   let actionRefreshLockSeq = 0;
   let interpAnimId = null;
-  let lastInterpPaint = 0;
   let waveAmpFactor = 0;
   let waveTargetAmp = 0;
   let waveAnimId = null;
@@ -361,6 +396,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const slot = document.createElement('span');
       slot.className = 'star-slot';
       const svg = document.createElementNS(svgNS, 'svg');
+      svg.setAttribute('aria-hidden', 'true');
       svg.setAttribute('viewBox', '0 0 24 24');
       svg.setAttribute('width', '18');
       svg.setAttribute('height', '18');
@@ -399,7 +435,9 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
     starRatingRow.setAttribute('aria-valuenow', String(val));
-    starRatingRow.setAttribute('aria-valuetext', val > 0 ? `${formatRatingLabel(val)} stars` : 'Unrated');
+    const stars = val / 2;
+    const starsText = Number.isInteger(stars) ? String(stars) : stars.toFixed(1);
+    starRatingRow.setAttribute('aria-valuetext', val > 0 ? `${starsText} out of 5 stars` : 'Unrated');
   }
 
   /**
@@ -488,39 +526,35 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function stopTimelineInterpolation() {
     if (interpAnimId !== null) {
-      cancelAnimationFrame(interpAnimId);
+      clearInterval(interpAnimId);
       interpAnimId = null;
     }
   }
 
   function startTimelineInterpolation() {
-    if (interpAnimId !== null) return;
-    lastInterpPaint = 0;
+    if (interpAnimId !== null || prefersReducedMotion.matches) return;
 
-    const tick = (now) => {
+    const tick = () => {
       if (!currentState || !currentState.isPlaying || playbackDuration <= 0 || isUserScrubbing) {
-        interpAnimId = null;
+        stopTimelineInterpolation();
         return;
       }
 
-      if (now - lastInterpPaint >= 100) {
-        lastInterpPaint = now;
-        const elapsed = Math.max(0, (now - playbackAnchorPerf) / 1000);
-        const interpTime = Math.min(playbackDuration, playbackAnchorTime + elapsed);
-        renderTimeLabels(interpTime, playbackDuration);
+      const now = performance.now();
+      const elapsed = Math.max(0, (now - playbackAnchorPerf) / 1000);
+      const interpTime = Math.min(playbackDuration, playbackAnchorTime + elapsed);
+      renderTimeLabels(interpTime, playbackDuration);
 
-        seekPercent = (interpTime / playbackDuration) * 100;
-        seekBar.value = seekPercent;
-        updateSliderFill(seekBar, seekPercent);
-        if (progressBarStyle === 'wave') {
-          drawWaveSeek();
-        }
+      seekPercent = (interpTime / playbackDuration) * 100;
+      seekBar.value = seekPercent;
+      seekBar.setAttribute('aria-valuetext', `${formatTime(interpTime)} of ${formatTime(playbackDuration)}`);
+      updateSliderFill(seekBar, seekPercent);
+      if (progressBarStyle === 'wave') {
+        drawWaveSeek();
       }
-
-      interpAnimId = requestAnimationFrame(tick);
     };
 
-    interpAnimId = requestAnimationFrame(tick);
+    interpAnimId = setInterval(tick, 100);
   }
 
   const toggleRemainingTime = () => {
@@ -542,6 +576,10 @@ document.addEventListener('DOMContentLoaded', () => {
    */
   function updateSliderFill(slider, percent, fillColor = 'var(--accent)', emptyColor = 'var(--ui-muted)') {
     const p = Math.max(0, Math.min(100, percent));
+    if (slider === seekBar && progressBarStyle === 'minimal' && seekBarWrapper) {
+      seekBarWrapper.style.setProperty('--seek-pct', `${p}%`);
+      return;
+    }
     const dir = slider === volumeSlider ? 'to top' : 'to right';
     slider.style.background = `linear-gradient(${dir}, ${fillColor} 0%, ${fillColor} ${p}%, ${emptyColor} ${p}%, ${emptyColor} 100%)`;
   }
@@ -702,20 +740,29 @@ document.addEventListener('DOMContentLoaded', () => {
   /**
    * Toggle between Wave Bar, Classic Flat, Minimal Bar, and Classic Dot progress bar modes
    */
+  let lastAppliedProgressStyle = '';
+
   function applyProgressBarStyle(style) {
     progressBarStyle = normalizeProgressStyle(style);
     const isWave = progressBarStyle === 'wave';
     const isMinimal = progressBarStyle === 'minimal';
     const isDot = progressBarStyle === 'dot';
+    const styleChanged = lastAppliedProgressStyle !== progressBarStyle;
+    lastAppliedProgressStyle = progressBarStyle;
 
-    // Snap slider dimensions cleanly across mode switches instead of animating from wave mode's 100% hit height
-    seekBar.style.transition = 'none';
+    // Snap slider dimensions cleanly across mode switches instead of animating height
+    if (styleChanged) {
+      seekBar.style.transition = 'none';
+    }
     seekBarWrapper.classList.toggle('wave-mode', isWave);
     seekBarWrapper.classList.toggle('minimal-mode', isMinimal);
     seekBarWrapper.classList.toggle('dot-mode', isDot);
     seekWaveSvg.classList.toggle('hidden', !isWave);
-    void seekBar.offsetHeight;
-    seekBar.style.transition = '';
+    if (styleChanged) {
+      requestAnimationFrame(() => {
+        seekBar.style.transition = '';
+      });
+    }
 
     if (isWave) {
       const shouldWave = Boolean(
@@ -740,25 +787,40 @@ document.addEventListener('DOMContentLoaded', () => {
   /**
    * Update artwork only when URL changes to avoid flicker/repeated loads
    */
+  let lastArtworkFailedUrl = '';
+  let lastArtworkFailedAt = 0;
+
   function updateArtwork(artworkUrl) {
-    const nextUrl = artworkUrl || '';
+    const nextUrl = sanitizeArtworkUrl(artworkUrl);
     if (!nextUrl) {
       lastArtworkUrl = '';
+      lastArtworkFailedUrl = '';
       trackArtwork.removeAttribute('src');
       if (trackArtworkGlow) trackArtworkGlow.removeAttribute('src');
       showArtworkPlaceholder();
       return;
     }
 
-    if (nextUrl === lastArtworkUrl) return;
+    if (
+      nextUrl === lastArtworkUrl &&
+      !(nextUrl === lastArtworkFailedUrl && Date.now() - lastArtworkFailedAt >= 5000)
+    ) {
+      return;
+    }
     lastArtworkUrl = nextUrl;
+    lastArtworkFailedUrl = '';
 
     trackArtwork.onload = () => {
+      if (lastArtworkUrl !== nextUrl) return;
+      lastArtworkFailedUrl = '';
       trackArtwork.classList.remove('hidden');
       if (trackArtworkGlow) trackArtworkGlow.classList.remove('hidden');
       artworkPlaceholder.classList.add('hidden');
     };
     trackArtwork.onerror = () => {
+      if (lastArtworkUrl !== nextUrl) return;
+      lastArtworkFailedUrl = nextUrl;
+      lastArtworkFailedAt = Date.now();
       showArtworkPlaceholder();
     };
     trackArtwork.src = nextUrl;
@@ -985,17 +1047,22 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (!tab) {
+      clearTimeout(pendingVolumeTimer);
+      pendingVolumeTimer = null;
+      seekCommitAt = 0;
       lastTimelineKey = '';
       lastTimelineTimestamp = 0;
       wasActivelyPlaying = false;
       stopTimelineInterpolation();
       stopAllMetaBounces();
+      updateArtwork('');
       setVolumePopoverOpen(false);
       playerCard.classList.add('hidden');
       emptyState.classList.remove('hidden');
 
       if (connectionPillGroup) connectionPillGroup.className = 'connection-pill-group disconnected';
       connectionBadge.className = 'connection-badge';
+      connectionBadge.disabled = true;
       connectionBadge.title = 'Offline';
       connectionBadge.querySelector('.status-label').textContent = 'Offline';
       if (pinnedBadgeIcon) pinnedBadgeIcon.classList.add('hidden');
@@ -1008,6 +1075,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
+    connectionBadge.disabled = false;
     setLaunchMenuOpen(false);
     playerCard.classList.remove('hidden');
     emptyState.classList.add('hidden');
@@ -1034,6 +1102,9 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     if (!state) {
+      clearTimeout(pendingVolumeTimer);
+      pendingVolumeTimer = null;
+      seekCommitAt = 0;
       lastTimelineKey = '';
       lastTimelineTimestamp = 0;
       wasActivelyPlaying = false;
@@ -1050,12 +1121,19 @@ document.addEventListener('DOMContentLoaded', () => {
       renderTimeLabels(0, 0);
       seekPercent = 0;
       seekBar.value = 0;
+      seekBar.setAttribute('aria-valuetext', '0:00 of 0:00');
       updateSliderFill(seekBar, 0);
+      iconPlay.classList.remove('hidden');
+      iconPause.classList.add('hidden');
+      btnPlayPause.setAttribute('aria-label', 'Play');
       btnShuffle.classList.remove('active');
       btnShuffle.setAttribute('aria-pressed', 'false');
       btnRepeat.classList.remove('active');
       btnRepeat.setAttribute('aria-pressed', 'false');
+      btnRepeat.setAttribute('aria-label', 'Repeat: Off');
+      btnRepeat.title = 'Repeat: Off';
       repeatOneGlyph.classList.add('hidden');
+      applyVolumeUi(100, false);
       stopTimelineInterpolation();
       setWavePlaying(false);
       drawWaveSeek();
@@ -1095,16 +1173,21 @@ document.addEventListener('DOMContentLoaded', () => {
     if (state.isPlaying) {
       iconPlay.classList.add('hidden');
       iconPause.classList.remove('hidden');
+      btnPlayPause.setAttribute('aria-label', 'Pause');
     } else {
       iconPlay.classList.remove('hidden');
       iconPause.classList.add('hidden');
+      btnPlayPause.setAttribute('aria-label', 'Play');
     }
 
     const curTime = state.currentTime || 0;
     const dur = state.duration || 0;
     const isActivelyPlaying = Boolean(state.isPlaying && state.hasMedia && dur > 0);
-    const timelineKey = `${tab.id}|${state.title || ''}|${state.artist || ''}|${dur}`;
+    const timelineKey = `${tab.id}|${state.playQueueItemID ?? ''}|${state.ratingKey || ''}|${state.title || ''}|${state.artist || ''}|${state.album || ''}|${dur}`;
     const sameTrack = timelineKey === lastTimelineKey;
+    if (!sameTrack) {
+      seekCommitAt = 0;
+    }
 
     if (!isUserScrubbing) {
       const ignoringPreSeekSnapshot =
@@ -1191,7 +1274,11 @@ document.addEventListener('DOMContentLoaded', () => {
     btnShuffle.setAttribute('aria-pressed', String(isShuffle));
 
     const isRepeatActive = state.repeatMode === 'one' || state.repeatMode === 'all';
+    const repeatLabel =
+      state.repeatMode === 'one' ? 'Repeat: One' : state.repeatMode === 'all' ? 'Repeat: All' : 'Repeat: Off';
     btnRepeat.setAttribute('aria-pressed', String(isRepeatActive));
+    btnRepeat.setAttribute('aria-label', repeatLabel);
+    btnRepeat.title = repeatLabel;
     btnRepeat.classList.toggle('active', isRepeatActive);
     repeatOneGlyph.classList.toggle('hidden', state.repeatMode !== 'one');
 
@@ -1228,7 +1315,7 @@ document.addEventListener('DOMContentLoaded', () => {
   /**
    * Fetch active tab and state (with a brief retry on transient SW wake-up errors)
    */
-  async function refreshActiveTab(forceFresh = false) {
+  async function refreshActiveTab(forceFresh = false, { skipWaitForServers = false } = {}) {
     const fetchActiveTab = async () => {
       try {
         return await chrome.runtime.sendMessage({
@@ -1240,13 +1327,17 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     };
 
-    let [response] = await Promise.all([fetchActiveTab(), popoutSplitReady, launchableServersReady]);
+    const waitList = skipWaitForServers
+      ? [fetchActiveTab(), popoutSplitReady]
+      : [fetchActiveTab(), popoutSplitReady, launchableServersReady];
+    let [response] = await Promise.all(waitList);
     if (!response) {
       await new Promise((r) => setTimeout(r, 60));
       response = await fetchActiveTab();
     }
 
     if (response) {
+      hasReceivedLiveState = true;
       renderState(
         response.tab,
         response.state,
@@ -1255,6 +1346,7 @@ document.addEventListener('DOMContentLoaded', () => {
         response.pinnedTabId
       );
     } else {
+      hasReceivedLiveState = true;
       renderState(null, null, null, null, null);
     }
   }
@@ -1263,10 +1355,10 @@ document.addEventListener('DOMContentLoaded', () => {
    * Compute star rating (0..10) from pointer X coordinate over starRatingRow.
    * When allowZeroLeft is enabled (during pointer drags), moving left of the 1st star returns 0 (unrated).
    */
-  function getStarValueFromPointer(event, { allowZeroLeft = false } = {}) {
+  function getStarValueFromPointer(event, { allowZeroLeft = false, isDrag = false } = {}) {
     const rect = starRatingRow.getBoundingClientRect();
     if (rect.width <= 0) return 0;
-    if (allowZeroLeft && (ratingDidDrag ? event.clientX <= rect.left : event.clientX < rect.left)) {
+    if (allowZeroLeft && (isDrag ? event.clientX <= rect.left : event.clientX < rect.left)) {
       return 0;
     }
     const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
@@ -1304,15 +1396,17 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   let isDraggingRating = false;
+  let activeRatingPointerId = null;
   let ratingDragStartX = 0;
   let ratingDidDrag = false;
-  let suppressNextRatingClickUntil = 0;
+  let suppressNextRatingClick = false;
 
   starRatingRow.addEventListener('pointerdown', (e) => {
     if (e.button !== undefined && e.button !== 0) return;
     if (!currentState?.canRate) return;
-    suppressNextRatingClickUntil = 0;
+    suppressNextRatingClick = false;
     isDraggingRating = true;
+    activeRatingPointerId = Number.isFinite(e.pointerId) ? e.pointerId : null;
     ratingDragStartX = e.clientX;
     ratingDidDrag = false;
     try {
@@ -1320,7 +1414,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch {
       // Ignore synthetic pointer events without active pointerId
     }
-    const nextHover = getStarValueFromPointer(e, { allowZeroLeft: true });
+    const nextHover = getStarValueFromPointer(e, { allowZeroLeft: true, isDrag: false });
     if (nextHover !== hoverRating) {
       hoverRating = nextHover;
       renderRating(currentState);
@@ -1329,10 +1423,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const handleRatingPointerMove = (e) => {
     if (!isDraggingRating) return;
+    if (activeRatingPointerId !== null && Number.isFinite(e.pointerId) && e.pointerId !== activeRatingPointerId) return;
     if (!ratingDidDrag && Math.abs(e.clientX - ratingDragStartX) >= 3) {
       ratingDidDrag = true;
     }
-    const nextHover = getStarValueFromPointer(e, { allowZeroLeft: true });
+    const nextHover = getStarValueFromPointer(e, { allowZeroLeft: true, isDrag: ratingDidDrag });
     if (nextHover !== hoverRating) {
       hoverRating = nextHover;
       renderRating(currentState);
@@ -1341,7 +1436,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const endRatingDrag = (e, commit) => {
     if (!isDraggingRating) return;
+    if (e && activeRatingPointerId !== null && Number.isFinite(e.pointerId) && e.pointerId !== activeRatingPointerId) return;
     isDraggingRating = false;
+    activeRatingPointerId = null;
     if (e && Number.isFinite(e.pointerId)) {
       try {
         if (starRatingRow.hasPointerCapture?.(e.pointerId)) {
@@ -1355,10 +1452,10 @@ document.addEventListener('DOMContentLoaded', () => {
     ratingDidDrag = false;
     hoverRating = null;
     if (commit && e) {
-      const picked = getStarValueFromPointer(e, { allowZeroLeft: true });
+      const picked = getStarValueFromPointer(e, { allowZeroLeft: true, isDrag: didDrag });
       const current = currentState?.userRating || 0;
       const nextRating = !didDrag && picked === current ? 0 : picked;
-      suppressNextRatingClickUntil = performance.now() + 100;
+      suppressNextRatingClick = true;
       commitRating(nextRating);
     } else {
       renderRating(currentState);
@@ -1386,10 +1483,11 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   starRatingRow.addEventListener('click', (e) => {
-    if (performance.now() <= suppressNextRatingClickUntil) {
-      suppressNextRatingClickUntil = 0;
+    if (suppressNextRatingClick) {
+      suppressNextRatingClick = false;
       return;
     }
+    if (!currentState?.canRate) return;
     const picked = getStarValueFromPointer(e);
     const current = currentState?.userRating || 0;
     const nextRating = picked === current ? 0 : picked;
@@ -1438,7 +1536,13 @@ document.addEventListener('DOMContentLoaded', () => {
     await sendPlayerAction('seek', targetSeconds);
   };
 
+  let keyboardScrubTimer = null;
+  let preDragSeekPercent = 0;
+  let preDragVolumePercent = 100;
+  let preDragVolumeMuted = false;
+
   seekBar.addEventListener('pointerdown', () => {
+    preDragSeekPercent = seekPercent;
     isPointerScrubbing = true;
     isUserScrubbing = true;
     seekBarWrapper.classList.add('scrubbing');
@@ -1447,6 +1551,12 @@ document.addEventListener('DOMContentLoaded', () => {
   seekBar.addEventListener('input', () => {
     if (isPointerScrubbing) {
       isUserScrubbing = true;
+    } else {
+      isUserScrubbing = true;
+      clearTimeout(keyboardScrubTimer);
+      keyboardScrubTimer = setTimeout(() => {
+        isUserScrubbing = false;
+      }, 350);
     }
     seekPercent = parseFloat(seekBar.value) || 0;
     updateSliderFill(seekBar, seekPercent);
@@ -1455,34 +1565,51 @@ document.addEventListener('DOMContentLoaded', () => {
     if (currentState && currentState.duration > 0) {
       const scrubSeconds = (seekPercent / 100) * currentState.duration;
       renderTimeLabels(scrubSeconds, currentState.duration);
+      seekBar.setAttribute('aria-valuetext', `${formatTime(scrubSeconds)} of ${formatTime(currentState.duration)}`);
     }
   });
 
   seekBar.addEventListener('change', async () => {
     if (!isPointerScrubbing && performance.now() - lastPointerScrubEndAt > 120) {
+      clearTimeout(keyboardScrubTimer);
       isUserScrubbing = false;
       await commitSeekPercent(parseFloat(seekBar.value) || 0);
     }
   });
 
-  const endScrubbing = async () => {
+  const endScrubbing = async (commit = true) => {
     if (isPointerScrubbing || isUserScrubbing) {
+      clearTimeout(keyboardScrubTimer);
       lastPointerScrubEndAt = performance.now();
       isPointerScrubbing = false;
       isUserScrubbing = false;
       seekBarWrapper.classList.remove('scrubbing');
-      await commitSeekPercent(parseFloat(seekBar.value) || 0);
+      if (commit) {
+        await commitSeekPercent(parseFloat(seekBar.value) || 0);
+      } else {
+        seekPercent = preDragSeekPercent;
+        seekBar.value = seekPercent;
+        updateSliderFill(seekBar, seekPercent);
+        drawWaveSeek();
+        if (currentState?.duration > 0) {
+          renderTimeLabels((seekPercent / 100) * currentState.duration, currentState.duration);
+        }
+      }
     }
   };
 
   const handleGlobalDragEnd = () => {
-    endScrubbing();
-    endVolumeAdjust();
+    endScrubbing(true);
+    endVolumeAdjust(true);
+  };
+  const handleGlobalDragCancel = () => {
+    endScrubbing(false);
+    endVolumeAdjust(false);
   };
 
   window.addEventListener('pointerup', handleGlobalDragEnd);
-  window.addEventListener('pointercancel', handleGlobalDragEnd);
-  window.addEventListener('blur', handleGlobalDragEnd);
+  window.addEventListener('pointercancel', handleGlobalDragCancel);
+  window.addEventListener('blur', handleGlobalDragCancel);
 
   // Handle Controls Click Events
   async function dispatchAndRefresh(action, delayMs = 180, value = null) {
@@ -1520,6 +1647,8 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   const triggerToggleMute = () => {
+    clearTimeout(pendingVolumeTimer);
+    pendingVolumeTimer = null;
     if (currentState) {
       const volPercent = Math.round((currentState.volume ?? 1) * 100);
       const nextMuted = !currentState.isMuted;
@@ -1555,6 +1684,8 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   volumeSlider.addEventListener('pointerdown', () => {
+    preDragVolumePercent = Math.round((currentState?.volume ?? 1) * 100);
+    preDragVolumeMuted = Boolean(currentState?.isMuted);
     isPointerAdjustingVolume = true;
     isUserAdjustingVolume = true;
     volumeLockUntil = Date.now() + 450;
@@ -1578,7 +1709,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (btnVolumeTrigger) {
-      btnVolumeTrigger.title = showMuted ? 'Volume (Muted)' : `Volume (${volPercent}%)`;
+      const volLabel = showMuted ? 'Volume (Muted)' : `Volume (${volPercent}%)`;
+      btnVolumeTrigger.title = volLabel;
+      btnVolumeTrigger.setAttribute('aria-label', volLabel);
     }
   }
 
@@ -1590,6 +1723,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const displayVal = showMuted ? 0 : clamped;
     volumeSlider.value = displayVal;
+    volumeSlider.setAttribute('aria-valuetext', showMuted ? 'Muted' : `${displayVal}%`);
     volumePercent.textContent = `${displayVal}%`;
     updateSliderFill(volumeSlider, displayVal);
   }
@@ -1615,15 +1749,28 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  const endVolumeAdjust = async () => {
+  const endVolumeAdjust = async (commit = true) => {
     if (isPointerAdjustingVolume || isUserAdjustingVolume) {
       isPointerAdjustingVolume = false;
       isUserAdjustingVolume = false;
-      volumeLockUntil = Date.now() + 450;
       clearTimeout(pendingVolumeTimer);
+      pendingVolumeTimer = null;
+      if (!commit) {
+        if (currentState) {
+          currentState.volume = preDragVolumePercent / 100;
+          currentState.isMuted = preDragVolumeMuted;
+        }
+        applyVolumeUi(preDragVolumePercent, preDragVolumeMuted);
+        return;
+      }
+      const lockToken = beginActionRefreshLock(500);
+      volumeLockUntil = Date.now() + 450;
       const val = parseInt(volumeSlider.value, 10);
-      await sendPlayerAction('setVolume', val / 100);
-      setTimeout(refreshActiveTab, 120);
+      try {
+        await sendPlayerAction('setVolume', val / 100);
+      } finally {
+        scheduleActionRefreshUnlock(lockToken, 120);
+      }
     }
   };
 
@@ -1649,17 +1796,31 @@ document.addEventListener('DOMContentLoaded', () => {
         origins: [normalized.pattern]
       });
 
-      await chrome.storage?.session?.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
       if (granted) {
-        await saveCustomServer(normalized);
-        await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
+        if (chrome.storage?.session?.get) {
+          // Wait briefly for background permissions.onAdded (sole writer) to finish saving
+          await new Promise((r) => setTimeout(r, 120));
+          const stored = await chrome.storage.session.get({ pendingQuickConnectServer: null }).catch(() => null);
+          if (stored?.pendingQuickConnectServer?.pattern === normalized.pattern) {
+            await chrome.storage.session.remove('pendingQuickConnectServer').catch(() => {});
+            await saveCustomServer(normalized);
+            await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
+          }
+        } else {
+          await saveCustomServer(normalized);
+          await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
+        }
         unconfiguredBanner.classList.add('hidden');
         launchableServersReady = loadLaunchableServers();
         await launchableServersReady;
         await refreshActiveTab();
+      } else {
+        await chrome.storage?.session?.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
+        showPopupToast('Origin permission was not granted.');
       }
     } catch (err) {
       await chrome.storage?.session?.remove?.('pendingQuickConnectServer')?.catch?.(() => {});
+      showPopupToast(err?.message || 'Could not connect to detected Plex server.');
       console.warn('[Playkeys Popup] Quick grant error:', err);
     }
   });
@@ -1713,11 +1874,16 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (e.key === 'End') {
           e.preventDefault();
           items[items.length - 1].focus();
-        } else if (e.key === 'Tab') {
-          setOpen(false);
         }
       });
     }
+
+    container.addEventListener('focusout', (e) => {
+      if (popover.classList.contains('hidden')) return;
+      const nextFocused = e.relatedTarget;
+      if (nextFocused && container.contains(nextFocused)) return;
+      setOpen(false);
+    });
 
     triggerBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1749,10 +1915,12 @@ document.addEventListener('DOMContentLoaded', () => {
   // Header Connection Split Control: Badge focuses active tab; Caret switches applet tab
   if (headerConnectionControl && connectionBadge && btnTabSwitcher && tabSwitcherPopover) {
     const renderTabSwitcherList = () => {
+      const focusedTabId = document.activeElement?.dataset?.tabId || null;
       tabSwitcherPopover.innerHTML = '';
       availablePlexTabs.forEach((t) => {
         const btn = document.createElement('button');
         btn.type = 'button';
+        btn.dataset.tabId = String(t.id);
         btn.className = `tab-switcher-item${activeTab && activeTab.id === t.id ? ' active' : ''}`;
         btn.setAttribute('role', 'menuitemradio');
         btn.setAttribute('aria-checked', String(Boolean(activeTab && activeTab.id === t.id)));
@@ -1789,6 +1957,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (activeTab && activeTab.id === t.id) {
           const check = document.createElement('span');
           check.className = 'tab-switcher-check';
+          check.setAttribute('aria-hidden', 'true');
           check.textContent = '✓';
           btn.appendChild(check);
         }
@@ -1798,8 +1967,16 @@ document.addEventListener('DOMContentLoaded', () => {
           if (activeTab && t.id === activeTab.id) {
             return;
           }
-          await chrome.runtime.sendMessage({ type: 'SET_PINNED_PLEX_TAB', tabId: t.id });
-          await refreshActiveTab(true);
+          try {
+            const res = await chrome.runtime.sendMessage({ type: 'SET_PINNED_PLEX_TAB', tabId: t.id });
+            if (res?.success === false) {
+              showPopupToast('Could not switch to that Plex tab.');
+              return;
+            }
+            await refreshActiveTab(true);
+          } catch {
+            showPopupToast('Could not switch to that Plex tab.');
+          }
         });
 
         tabSwitcherPopover.appendChild(btn);
@@ -1818,10 +1995,22 @@ document.addEventListener('DOMContentLoaded', () => {
         autoBtn.textContent = 'Auto-select active tab';
         autoBtn.addEventListener('click', async () => {
           setTabSwitcherOpen(false);
-          await chrome.runtime.sendMessage({ type: 'SET_PINNED_PLEX_TAB', tabId: null });
-          await refreshActiveTab(true);
+          try {
+            const res = await chrome.runtime.sendMessage({ type: 'SET_PINNED_PLEX_TAB', tabId: null });
+            if (res?.success === false) {
+              showPopupToast('Could not reset pinned tab.');
+              return;
+            }
+            await refreshActiveTab(true);
+          } catch {
+            showPopupToast('Could not reset pinned tab.');
+          }
         });
         tabSwitcherPopover.appendChild(autoBtn);
+      }
+      if (focusedTabId) {
+        const match = tabSwitcherPopover.querySelector(`[data-tab-id="${CSS.escape(focusedTabId)}"]`);
+        if (match) match.focus();
       }
     };
 
@@ -1910,14 +2099,12 @@ document.addEventListener('DOMContentLoaded', () => {
   bindMetaNavigation(trackArtist, 'navigateArtist', () => currentState?.artist || '');
   bindMetaNavigation(trackAlbum, 'navigateAlbum', () => currentState?.album || '');
 
-  const POPOUT_HANDOFF_KEY = 'playkeys_popout_handoff';
-  const POPOUT_HANDOFF_TTL_MS = 5000;
-
-  function writePopoutHandoffSnapshot() {
+  async function writePopoutHandoffSnapshot(target) {
     try {
-      localStorage.setItem(
-        POPOUT_HANDOFF_KEY,
-        JSON.stringify({
+      await chrome.runtime.sendMessage({
+        type: 'SAVE_POPOUT_HANDOFF',
+        target,
+        snapshot: {
           tab: activeTab,
           state: currentState,
           detectedTab,
@@ -1925,34 +2112,29 @@ document.addEventListener('DOMContentLoaded', () => {
           pinnedTabId,
           serverDisplayConfig,
           ratingMode,
-          progressBarStyle,
-          timestamp: Date.now()
-        })
-      );
+          progressBarStyle
+        }
+      });
     } catch {
-      // Ignore storage errors
+      // Ignore handoff errors
     }
   }
 
   function clearPopoutHandoffSnapshot() {
-    try {
-      localStorage.removeItem(POPOUT_HANDOFF_KEY);
-    } catch {
-      // Ignore storage errors
-    }
+    chrome.runtime.sendMessage({ type: 'CLEAR_POPOUT_HANDOFF' }).catch(() => {});
   }
 
   if (popoutBtn) {
     popoutBtn.addEventListener('click', async () => {
       try {
-        writePopoutHandoffSnapshot();
+        await writePopoutHandoffSnapshot('popout');
         const rect = document.body.getBoundingClientRect();
         const contentWidth = Math.ceil(rect.width) || FLYOUT_DEFAULT_WIDTH;
         const contentHeight = Math.ceil(rect.height) || FLYOUT_DEFAULT_HEIGHT;
         const res = await chrome.runtime.sendMessage({
           type: 'OPEN_POPOUT_WINDOW',
-          width: contentWidth + 16,
-          height: contentHeight + 38
+          width: contentWidth + FLYOUT_FRAME_DELTA_W,
+          height: contentHeight + FLYOUT_FRAME_DELTA_H
         });
         if (!res?.success || res?.reused) {
           clearPopoutHandoffSnapshot();
@@ -1961,6 +2143,8 @@ document.addEventListener('DOMContentLoaded', () => {
           window.close();
         }
       } catch (err) {
+        clearPopoutHandoffSnapshot();
+        showPopupToast('Could not open popout window.');
         console.warn('[Playkeys Popup] Failed to open popout window:', err);
       }
     });
@@ -1969,18 +2153,20 @@ document.addEventListener('DOMContentLoaded', () => {
   if (unpopoutBtn) {
     unpopoutBtn.addEventListener('click', async () => {
       try {
-        writePopoutHandoffSnapshot();
+        await writePopoutHandoffSnapshot('flyout');
         const res = await chrome.runtime.sendMessage({ type: 'DOCK_POPOUT_TO_FLYOUT' });
         if (!res?.success) {
           clearPopoutHandoffSnapshot();
-          if (res?.reopenedFlyout !== false) {
+          if (res?.reopenedFlyout === true) {
             window.close();
+          } else {
+            showPopupToast('Could not dock back to toolbar popup.');
           }
         }
       } catch (err) {
         clearPopoutHandoffSnapshot();
+        showPopupToast('Could not return to toolbar popup.');
         console.warn('[Playkeys Popup] Failed to return to toolbar popup:', err);
-        window.close();
       }
     });
   }
@@ -2276,7 +2462,6 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       syncPopoutSplitView();
     })();
-    window.addEventListener('resize', syncPopoutSplitView);
   }
 
   function formatDurationSummary(totalSeconds) {
@@ -2298,7 +2483,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     const totalCount = currentQueue.totalCount || currentQueue.items.length;
     const isWindowed = currentQueue.items.length < totalCount;
-    const totalSeconds = currentQueue.items.reduce((sum, it) => sum + (Number(it.duration) || 0), 0);
+    const totalSeconds = isWindowed
+      ? 0
+      : currentQueue.items.reduce((sum, it) => sum + (Number(it.duration) || 0), 0);
     const durationSuffix = !isWindowed && totalSeconds > 0 ? ` • ${formatDurationSummary(totalSeconds)}` : '';
     const sliceSuffix = isWindowed ? ` (${currentQueue.items.length.toLocaleString()} loaded)` : '';
     const shuffledSuffix = currentQueue.shuffled ? ' • Shuffled' : '';
@@ -2309,31 +2496,109 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  /**
-   * Filter rendered queue rows by query without rebuilding DOM
-   */
+  // Fixed-height virtualized queue rendering
+  const QUEUE_ROW_HEIGHT = 48;
+  const QUEUE_ROW_GAP = 4;
+  const QUEUE_ROW_PITCH = QUEUE_ROW_HEIGHT + QUEUE_ROW_GAP;
+  const QUEUE_OVERSCAN = 6;
+  let queueVirtualEntries = [];
+  let queueVirtualSpacer = null;
+  let queueRenderedRange = { start: -1, end: -1 };
+  let queueSelectedIdForVirtual = null;
+  let queueLoadSeq = 0;
+  let queueFilterDebounceTimer = null;
+
+  if (queueList) {
+    // Single capturing error handler replaces per-row img.onerror closures
+    queueList.addEventListener(
+      'error',
+      (e) => {
+        const target = e.target;
+        if (target instanceof HTMLImageElement && target.parentElement?.classList.contains('queue-thumb')) {
+          target.parentElement.replaceChildren(createMusicNoteSvg());
+        }
+      },
+      true
+    );
+    queueList.addEventListener('scroll', () => {
+      renderQueueVirtualWindow(false);
+    }, { passive: true });
+  }
+
+  function ensureQueueSpacer() {
+    if (!queueList) return null;
+    if (!queueVirtualSpacer || !queueList.contains(queueVirtualSpacer)) {
+      queueVirtualSpacer = document.createElement('div');
+      queueVirtualSpacer.className = 'queue-virtual-spacer';
+      queueList.innerHTML = '';
+      queueList.appendChild(queueVirtualSpacer);
+    }
+    return queueVirtualSpacer;
+  }
+
+  function computeFilteredQueueEntries() {
+    if (!currentQueue || !Array.isArray(currentQueue.items)) return [];
+    const q = queueFilterQuery.trim().toLowerCase();
+    const out = [];
+    for (let i = 0; i < currentQueue.items.length; i += 1) {
+      const item = currentQueue.items[i];
+      if (q) {
+        const hay = `${item.title || 'Unknown Track'} ${item.artist || ''} ${item.album || ''}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      out.push({ item, index: i });
+    }
+    return out;
+  }
+
+  function renderQueueVirtualWindow(force = false) {
+    if (!queueList || !queueVirtualEntries) return;
+    const total = queueVirtualEntries.length;
+    if (total === 0) return;
+    const spacer = ensureQueueSpacer();
+    if (!spacer) return;
+    const totalHeight = Math.max(QUEUE_ROW_HEIGHT, total * QUEUE_ROW_PITCH - QUEUE_ROW_GAP);
+    spacer.style.height = `${totalHeight}px`;
+
+    const viewHeight = queueList.clientHeight > 0 ? queueList.clientHeight : 440;
+    const scrollTop = queueList.scrollTop || 0;
+    const start = Math.max(0, Math.floor(scrollTop / QUEUE_ROW_PITCH) - QUEUE_OVERSCAN);
+    const end = Math.min(total - 1, Math.ceil((scrollTop + viewHeight) / QUEUE_ROW_PITCH) + QUEUE_OVERSCAN);
+
+    if (!force && start === queueRenderedRange.start && end === queueRenderedRange.end) {
+      return;
+    }
+    queueRenderedRange = { start, end };
+
+    const fragment = document.createDocumentFragment();
+    for (let vIdx = start; vIdx <= end; vIdx += 1) {
+      const { item, index } = queueVirtualEntries[vIdx];
+      const row = buildQueueRowElement(item, index, queueSelectedIdForVirtual);
+      row.style.transform = `translateY(${vIdx * QUEUE_ROW_PITCH}px)`;
+      fragment.appendChild(row);
+    }
+    spacer.replaceChildren(fragment);
+  }
+
   function applyQueueFilter() {
     if (!queueList) return;
     const q = queueFilterQuery.trim().toLowerCase();
-    const rows = queueList.querySelectorAll('.queue-item');
-    let visibleCount = 0;
-    rows.forEach((row) => {
-      if (!q) {
-        row.classList.remove('hidden');
-        visibleCount += 1;
-        return;
-      }
-      const haystack = row.dataset.searchText || '';
-      const matched = haystack.includes(q);
-      row.classList.toggle('hidden', !matched);
-      if (matched) visibleCount += 1;
-    });
-    const showFilterEmpty = Boolean(q) && visibleCount === 0 && rows.length > 0;
-    queueList.classList.toggle('hidden', showFilterEmpty);
+    queueVirtualEntries = computeFilteredQueueEntries();
+    const visibleCount = queueVirtualEntries.length;
+    const hasItems = Boolean(currentQueue?.items?.length);
+    const showFilterEmpty = Boolean(q) && visibleCount === 0 && hasItems;
+    queueList.classList.toggle('hidden', showFilterEmpty || !hasItems);
     if (queueFilterEmpty) {
       queueFilterEmpty.classList.toggle('hidden', !showFilterEmpty);
     }
     updateQueueMetaText(q ? visibleCount : null);
+    queueRenderedRange = { start: -1, end: -1 };
+    if (hasItems && visibleCount > 0) {
+      renderQueueVirtualWindow(true);
+    } else if (queueVirtualSpacer) {
+      queueVirtualSpacer.replaceChildren();
+      queueVirtualSpacer.style.height = '0px';
+    }
   }
 
   function buildQueueRowElement(item, index, selectedItemID) {
@@ -2351,21 +2616,19 @@ document.addEventListener('DOMContentLoaded', () => {
     rowBtn.className = `queue-item${isSelected ? ' active' : ''}${isUnknownTrack ? ' is-unknown-track' : ''}`;
     rowBtn.dataset.itemId = String(item.playQueueItemID);
     rowBtn.dataset.itemIndex = String(index);
-    rowBtn.dataset.searchText = `${item.title || 'Unknown Track'} ${item.artist || ''} ${item.album || ''}`.toLowerCase();
     if (isSelected) {
       rowBtn.setAttribute('aria-current', 'true');
     }
 
     const thumbWrap = document.createElement('div');
     thumbWrap.className = 'queue-thumb';
-    if (item.artworkUrl) {
+    const safeThumbUrl = sanitizeArtworkUrl(item.artworkUrl);
+    if (safeThumbUrl) {
       const img = document.createElement('img');
-      img.src = item.artworkUrl;
+      img.src = safeThumbUrl;
       img.alt = '';
       img.loading = 'lazy';
-      img.onerror = () => {
-        thumbWrap.replaceChildren(createMusicNoteSvg());
-      };
+      img.referrerPolicy = 'no-referrer';
       thumbWrap.appendChild(img);
     } else {
       thumbWrap.appendChild(createMusicNoteSvg());
@@ -2376,7 +2639,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const titleEl = document.createElement('span');
     titleEl.className = 'queue-item-title';
-    titleEl.textContent = isUnknownTrack ? '🚨⚠️ UNKNOWN TRACK ⚠️🚨' : item.title || 'Unknown Track';
+    if (isUnknownTrack) {
+      titleEl.setAttribute('aria-label', 'Warning: Unknown Track');
+      const warnLeft = document.createElement('span');
+      warnLeft.setAttribute('aria-hidden', 'true');
+      warnLeft.textContent = '🚨⚠️ ';
+      const warnText = document.createElement('span');
+      warnText.textContent = 'UNKNOWN TRACK';
+      const warnRight = document.createElement('span');
+      warnRight.setAttribute('aria-hidden', 'true');
+      warnRight.textContent = ' ⚠️🚨';
+      titleEl.append(warnLeft, warnText, warnRight);
+    } else {
+      titleEl.textContent = item.title || 'Unknown Track';
+    }
 
     const artistEl = document.createElement('span');
     artistEl.className = 'queue-item-artist';
@@ -2396,7 +2672,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /**
-   * Render Play Queue list into the Queue tab (updates active row in-place when items unchanged)
+   * Render Play Queue list into the Queue tab (virtualized for large queues)
    */
   function normalizeQueueItemId(itemId) {
     return itemId !== null && itemId !== undefined ? String(itemId) : null;
@@ -2407,29 +2683,45 @@ document.addEventListener('DOMContentLoaded', () => {
     block = 'center',
     clearFilter = false,
   } = {}) {
-    if (!queueList) return null;
-    const activeRow = queueList.querySelector('.queue-item.active');
-    if (!activeRow) return null;
+    if (!queueList || !currentQueue?.items?.length) return null;
+    const targetId = normalizeQueueItemId(currentQueue.selectedItemID);
+    if (!targetId) return null;
 
-    if (activeRow.classList.contains('hidden')) {
-      if (!clearFilter) return null;
+    let vIdx = queueVirtualEntries.findIndex(
+      ({ item }) => normalizeQueueItemId(item.playQueueItemID) === targetId
+    );
+    if (vIdx === -1) {
+      if (!clearFilter || !queueFilterQuery.trim()) return null;
       if (queueFilterInput) {
         queueFilterQuery = '';
         queueFilterInput.value = '';
       }
       applyQueueFilter();
+      vIdx = queueVirtualEntries.findIndex(
+        ({ item }) => normalizeQueueItemId(item.playQueueItemID) === targetId
+      );
+      if (vIdx === -1) return null;
     }
+
+    const viewHeight = queueList.clientHeight > 0 ? queueList.clientHeight : 440;
+    const rowTop = vIdx * QUEUE_ROW_PITCH;
+    const desiredTop =
+      block === 'center'
+        ? Math.max(0, rowTop - (viewHeight - QUEUE_ROW_HEIGHT) / 2)
+        : rowTop;
 
     const useSmooth = smooth && !prefersReducedMotion.matches;
     if (useSmooth) {
-      lastAutoScrollTargetId = activeRow.dataset.itemId || null;
+      lastAutoScrollTargetId = targetId;
       lastAutoScrollAt = Date.now();
     }
-    activeRow.scrollIntoView({
-      block,
-      behavior: useSmooth ? 'smooth' : 'auto',
-    });
-    return activeRow;
+    if (typeof queueList.scrollTo === 'function') {
+      queueList.scrollTo({ top: desiredTop, behavior: useSmooth ? 'smooth' : 'auto' });
+    } else {
+      queueList.scrollTop = desiredTop;
+    }
+    renderQueueVirtualWindow(false);
+    return queueList.querySelector(`.queue-item[data-item-id="${CSS.escape(targetId)}"]`);
   }
 
   function renderQueue(queue) {
@@ -2437,12 +2729,22 @@ document.addEventListener('DOMContentLoaded', () => {
     currentQueue = queue || null;
 
     if (!queue || !Array.isArray(queue.items) || queue.items.length === 0) {
-      queueRenderTaskId += 1;
+      queueVirtualEntries = [];
+      queueRenderedRange = { start: -1, end: -1 };
+      queueSelectedIdForVirtual = null;
       queueTitle.textContent = 'Play Queue';
       updateQueueMetaText();
       if (btnLocateQueue) btnLocateQueue.classList.add('hidden');
       if (queueFilterEmpty) queueFilterEmpty.classList.add('hidden');
+      if (queueFilterRow && !queueFilterRow.classList.contains('hidden')) {
+        queueFilterRow.classList.add('hidden');
+        btnToggleQueueFilter?.classList.remove('active');
+        btnToggleQueueFilter?.setAttribute('aria-expanded', 'false');
+        queueFilterQuery = '';
+        if (queueFilterInput) queueFilterInput.value = '';
+      }
       queueList.innerHTML = '';
+      queueVirtualSpacer = null;
       queueList.classList.add('hidden');
       queueEmpty.classList.remove('hidden');
       lastRenderedQueueKey = '';
@@ -2463,11 +2765,12 @@ document.addEventListener('DOMContentLoaded', () => {
     queueEmpty.classList.add('hidden');
     queueList.classList.remove('hidden');
 
+    // Hash structural item fields excluding query tokens so we never duplicate X-Plex-Token in memory
     const itemsKey = queue.items
-      .map(
-        (i) =>
-          `${i.playQueueItemID}|${i.title || ''}|${i.artist || ''}|${i.album || ''}|${i.duration || 0}|${i.artworkUrl || ''}`
-      )
+      .map((i) => {
+        const artKey = typeof i.artworkUrl === 'string' ? i.artworkUrl.split('?')[0] : '';
+        return `${i.playQueueItemID}|${i.title || ''}|${i.artist || ''}|${i.album || ''}|${i.duration || 0}|${artKey}`;
+      })
       .join('\n');
     const renderKey = `${queue.playQueueID}:${queue.selectedItemID}:${highlightUnknownTracks ? 1 : 0}:${itemsKey}`;
     if (renderKey === lastRenderedQueueKey) {
@@ -2478,59 +2781,18 @@ document.addEventListener('DOMContentLoaded', () => {
     const nextSelectedId = normalizeQueueItemId(queue.selectedItemID);
     const selectionChanged = nextSelectedId !== lastRenderedSelectedItemID;
     const isFiltering = Boolean(queueFilterQuery.trim());
-
-    // Fast path: items didn't change, only the selected track changed — toggle active class in-place
-    if (
-      lastRenderedItemsKey &&
-      itemsKey === lastRenderedItemsKey &&
-      queue.playQueueID === lastRenderedPlayQueueId &&
-      lastRenderedHighlightUnknown === highlightUnknownTracks &&
-      queueList.children.length > 0
-    ) {
-      lastRenderedQueueKey = renderKey;
-      lastRenderedSelectedItemID = nextSelectedId;
-      queueList.querySelectorAll('.queue-item.active').forEach((el) => {
-        if (el.dataset.itemId !== nextSelectedId) {
-          el.classList.remove('active');
-          el.removeAttribute('aria-current');
-        }
-      });
-      if (nextSelectedId) {
-        const nextActive = queueList.querySelector(
-          `.queue-item[data-item-id="${CSS.escape(nextSelectedId)}"]`
-        );
-        if (nextActive) {
-          nextActive.classList.add('active');
-          nextActive.setAttribute('aria-current', 'true');
-        }
-      }
-      if (queueFilterQuery) applyQueueFilter();
-      if (selectionChanged && !isFiltering) {
-        scrollActiveQueueRowIntoView({ block: 'center', smooth: true });
-      }
-      return;
-    }
-
     const isInitialRender = !lastRenderedQueueKey;
     const isNewPlayQueue = lastRenderedPlayQueueId !== null && queue.playQueueID !== lastRenderedPlayQueueId;
     const itemsChanged = Boolean(lastRenderedItemsKey) && lastRenderedItemsKey !== itemsKey;
-    const prevScrollTop = queueList.scrollTop;
-    const prevTargetEl =
+    const prevScrollTop = queueList.scrollTop || 0;
+    const prevVIdx =
       itemsChanged && nextSelectedId !== null
-        ? queueList.querySelector(`[data-item-id="${CSS.escape(nextSelectedId)}"]`)
-        : null;
-    const prevVisualOffset = prevTargetEl ? prevTargetEl.offsetTop - prevScrollTop : null;
-    let prevTargetInView = false;
-    if (prevTargetEl && queueList.clientHeight > 0) {
-      const listRect = queueList.getBoundingClientRect();
-      const rowRect = prevTargetEl.getBoundingClientRect();
-      if (listRect.height > 0) {
-        prevTargetInView = rowRect.bottom >= listRect.top && rowRect.top <= listRect.bottom;
-      } else {
-        prevTargetInView =
-          prevVisualOffset !== null && prevVisualOffset >= 0 && prevVisualOffset <= queueList.clientHeight;
-      }
-    }
+        ? queueVirtualEntries.findIndex(
+            ({ item }) => normalizeQueueItemId(item.playQueueItemID) === nextSelectedId
+          )
+        : -1;
+    const prevVisualOffset =
+      prevVIdx !== -1 ? prevVIdx * QUEUE_ROW_PITCH - prevScrollTop : null;
     const isContinuingAutoScroll =
       !selectionChanged &&
       !isFiltering &&
@@ -2538,81 +2800,56 @@ document.addEventListener('DOMContentLoaded', () => {
       lastAutoScrollTargetId === nextSelectedId &&
       Date.now() - lastAutoScrollAt < 700;
 
+    queueSelectedIdForVirtual = queue.selectedItemID;
+
+    // Fast path: only selected item changed
+    if (
+      lastRenderedItemsKey &&
+      itemsKey === lastRenderedItemsKey &&
+      queue.playQueueID === lastRenderedPlayQueueId &&
+      lastRenderedHighlightUnknown === highlightUnknownTracks &&
+      queueVirtualEntries.length > 0
+    ) {
+      lastRenderedQueueKey = renderKey;
+      lastRenderedSelectedItemID = nextSelectedId;
+      renderQueueVirtualWindow(true);
+      if (selectionChanged && !isFiltering) {
+        scrollActiveQueueRowIntoView({ block: 'center', smooth: true });
+      }
+      return;
+    }
+
     lastRenderedQueueKey = renderKey;
     lastRenderedItemsKey = itemsKey;
     lastRenderedPlayQueueId = queue.playQueueID;
     lastRenderedHighlightUnknown = highlightUnknownTracks;
     lastRenderedSelectedItemID = nextSelectedId;
-    const taskId = ++queueRenderTaskId;
 
-    queueList.innerHTML = '';
-
-    const CHUNK_SIZE = 120;
-    const shouldChunk = queue.items.length > CHUNK_SIZE && !isFiltering;
-    const initialCount = shouldChunk ? CHUNK_SIZE : queue.items.length;
-
-    const appendRange = (start, end) => {
-      const fragment = document.createDocumentFragment();
-      for (let i = start; i < end; i += 1) {
-        fragment.appendChild(buildQueueRowElement(queue.items[i], i, queue.selectedItemID));
+    applyQueueFilter();
+    if (!isFiltering && (isInitialRender || isNewPlayQueue || selectionChanged)) {
+      scrollActiveQueueRowIntoView({
+        block: 'center',
+        smooth: !isInitialRender && !isNewPlayQueue
+      });
+    } else if (!isFiltering && itemsChanged) {
+      const newVIdx =
+        nextSelectedId !== null
+          ? queueVirtualEntries.findIndex(
+              ({ item }) => normalizeQueueItemId(item.playQueueItemID) === nextSelectedId
+            )
+          : -1;
+      if (newVIdx !== -1 && prevVisualOffset !== null) {
+        queueList.scrollTop = Math.max(0, newVIdx * QUEUE_ROW_PITCH - prevVisualOffset);
+        renderQueueVirtualWindow(false);
       }
-      queueList.appendChild(fragment);
-    };
-
-    appendRange(0, initialCount);
-    if (queueFilterQuery) applyQueueFilter();
-
-    const syncScrollPosition = () => {
-      const activeRow = queueList.querySelector('.queue-item.active');
-      if (isInitialRender || isNewPlayQueue || selectionChanged) {
-        if (activeRow && !isFiltering) {
-          if (!isInitialRender && !isNewPlayQueue && itemsChanged) {
-            queueList.scrollTop = prevScrollTop;
-          }
-          scrollActiveQueueRowIntoView({
-            block: 'center',
-            smooth: !isInitialRender && !isNewPlayQueue,
-          });
-        } else if (itemsChanged && activeRow && prevVisualOffset !== null) {
-          queueList.scrollTop = Math.max(0, activeRow.offsetTop - prevVisualOffset);
-        } else {
-          queueList.scrollTop = prevScrollTop;
-        }
-      } else if (itemsChanged) {
-        if (activeRow && prevVisualOffset !== null) {
-          queueList.scrollTop = Math.max(0, activeRow.offsetTop - prevVisualOffset);
-        }
-        if (isContinuingAutoScroll && activeRow && !isFiltering) {
-          scrollActiveQueueRowIntoView({
-            block: 'center',
-            smooth: true,
-          });
-        } else if (activeRow && prevVisualOffset === null && !isFiltering) {
-          scrollActiveQueueRowIntoView({ block: 'center', smooth: false });
-        }
-      } else {
-        queueList.scrollTop = prevScrollTop;
+      if (isContinuingAutoScroll && newVIdx !== -1) {
+        scrollActiveQueueRowIntoView({
+          block: 'center',
+          smooth: true
+        });
+      } else if (newVIdx !== -1 && prevVisualOffset === null) {
+        scrollActiveQueueRowIntoView({ block: 'center', smooth: false });
       }
-    };
-
-    syncScrollPosition();
-
-    if (shouldChunk) {
-      const initialHadActive = Boolean(queueList.querySelector('.queue-item.active'));
-      let cursor = initialCount;
-      const appendNextChunk = () => {
-        if (taskId !== queueRenderTaskId) return;
-        const nextEnd = Math.min(queue.items.length, cursor + CHUNK_SIZE);
-        appendRange(cursor, nextEnd);
-        cursor = nextEnd;
-        if (queueFilterQuery) applyQueueFilter();
-        if (cursor < queue.items.length) {
-          requestAnimationFrame(appendNextChunk);
-        } else if (!initialHadActive && (isInitialRender || isNewPlayQueue || itemsChanged || selectionChanged)) {
-          syncScrollPosition();
-        }
-      };
-      requestAnimationFrame(appendNextChunk);
     }
   }
 
@@ -2621,13 +2858,21 @@ document.addEventListener('DOMContentLoaded', () => {
   queueList.addEventListener('click', async (e) => {
     const rowBtn = e.target.closest('.queue-item');
     if (!rowBtn || rowBtn.disabled || queueSwitchInFlight || !currentQueue?.items) return;
+    const targetItemId = Number(rowBtn.dataset.itemId);
     const index = Number(rowBtn.dataset.itemIndex);
-    const item = Number.isInteger(index) ? currentQueue.items[index] : null;
+    let item = null;
+    if (Number.isFinite(targetItemId) && targetItemId > 0) {
+      item = currentQueue.items.find((it) => Number(it.playQueueItemID) === targetItemId) || null;
+    }
+    if (!item && Number.isInteger(index)) {
+      item = currentQueue.items[index] || null;
+    }
     if (!item) return;
 
     queueSwitchInFlight = true;
     rowBtn.disabled = true;
-    const lockToken = beginActionRefreshLock(6500);
+    queueList.setAttribute('aria-busy', 'true');
+    const lockToken = beginActionRefreshLock(2500);
     let res = null;
     try {
       res = await sendPlayerAction('playQueueItem', {
@@ -2641,6 +2886,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } finally {
       queueSwitchInFlight = false;
       rowBtn.disabled = false;
+      queueList.removeAttribute('aria-busy');
     }
 
     if (res?.success) {
@@ -2655,13 +2901,14 @@ document.addEventListener('DOMContentLoaded', () => {
       if (lockToken === actionRefreshLockSeq) {
         actionRefreshLockUntil = 0;
       }
+      showPopupToast('Could not switch queue item.');
       console.warn('[Playkeys Popup] Failed to switch queue item:', res?.error || item.title);
       loadQueue(true);
     }
   });
 
   /**
-   * Fetch Play Queue from the active Plex tab
+   * Fetch Play Queue from the active Plex tab (sequence-guarded against concurrent wipes)
    */
   async function loadQueue(allowDomPeek = false) {
     if (!activeTab) return;
@@ -2670,21 +2917,25 @@ document.addEventListener('DOMContentLoaded', () => {
       return queueLoadPromise;
     }
 
+    const seq = ++queueLoadSeq;
     const job = (async () => {
       const action = allowDomPeek ? 'refreshQueue' : 'getQueue';
       const res = await sendPlayerAction(action, allowDomPeek ? true : null);
-      if (activeTab?.id !== targetTabId) return;
+      if (seq !== queueLoadSeq || activeTab?.id !== targetTabId) return;
       if (res?.queue) {
         renderQueue(res.queue);
         return;
       }
       if (!allowDomPeek) {
         const refreshed = await sendPlayerAction('refreshQueue', false);
-        if (activeTab?.id !== targetTabId) return;
+        if (seq !== queueLoadSeq || activeTab?.id !== targetTabId) return;
         if (refreshed?.queue) {
           renderQueue(refreshed.queue);
           return;
         }
+      }
+      if (!res && allowDomPeek) {
+        showPopupToast('Could not load Play Queue from Plex.');
       }
       renderQueue(null);
     })().finally(() => {
@@ -2741,7 +2992,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     queueFilterInput.addEventListener('input', () => {
       queueFilterQuery = queueFilterInput.value || '';
-      applyQueueFilter();
+      clearTimeout(queueFilterDebounceTimer);
+      if ((currentQueue?.items?.length || 0) <= 200) {
+        applyQueueFilter();
+      } else {
+        queueFilterDebounceTimer = setTimeout(() => {
+          applyQueueFilter();
+        }, 60);
+      }
     });
 
     queueFilterInput.addEventListener('keydown', (e) => {
@@ -2775,6 +3033,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Customizable WASD-Centered In-Focus Popup Shortcuts
   const optimisticVolumeBy = (deltaPercent) => {
+    clearTimeout(pendingVolumeTimer);
+    pendingVolumeTimer = null;
     if (currentState) {
       const basePercent = Math.round((currentState.volume ?? 1) * 100);
       const nextPercent = Math.max(0, Math.min(100, basePercent + deltaPercent));
@@ -2810,11 +3070,12 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   document.addEventListener('keydown', (e) => {
-    if (!activeTab) return;
+    if (!activeTab || e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229) return;
     const target = e.target instanceof Element ? e.target : null;
     if (
       target &&
       (target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
         (target.tagName === 'INPUT' && target.type !== 'range') ||
         target.isContentEditable ||
         target.closest('[role="menu"]'))
@@ -2886,11 +3147,28 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    // Quick 1-5 star ratings (when not rebound, typing, or adjusting a slider)
-    if (!e.ctrlKey && !e.altKey && !e.metaKey && /^Digit([1-5])$/.test(e.code) && target?.type !== 'range') {
+    // Quick 1-5 star ratings (when not rebound, typing, shifted, or adjusting a slider)
+    if (
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey &&
+      /^Digit([1-5])$/.test(e.code) &&
+      target?.type !== 'range'
+    ) {
       if (currentState?.canRate && ratingMode !== 'off') {
-        e.preventDefault();
         const stars = parseInt(e.code.slice(5), 10);
+        if (ratingMode === 'thumbs') {
+          if (stars === 1) {
+            e.preventDefault();
+            commitRating(currentState.userRating >= 1 && currentState.userRating <= 4 ? 0 : 2);
+          } else if (stars === 5) {
+            e.preventDefault();
+            commitRating(currentState.userRating >= 7 ? 0 : 10);
+          }
+          return;
+        }
+        e.preventDefault();
         const val = stars * 2;
         commitRating(currentState.userRating === val ? 0 : val);
       }
@@ -2900,6 +3178,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Real-time state & queue listeners from content scripts
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (!message) return;
+    if (sender.frameId && sender.frameId !== 0) return;
 
     if (message.type === 'CLOSE_TOOLBAR_POPUP') {
       if (!isPopoutWindow && (!sender?.id || sender.id === chrome.runtime.id)) {
@@ -2910,6 +3189,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (message.type === 'PLEX_TABS_CHANGED') {
       refreshActiveTab(true);
+      return;
+    }
+
+    if (message.type === 'PLEX_QUEUE_CHANGED') {
+      if (sender.tab && activeTab && sender.tab.id === activeTab.id) {
+        if (isQueuePanelVisible()) {
+          loadQueue(false);
+        } else {
+          currentQueue = null;
+          pendingQueueRender = true;
+        }
+      }
       return;
     }
 
@@ -2932,6 +3223,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (sender.tab && activeTab && sender.tab.id === activeTab.id && message.state) {
+      hasReceivedLiveState = true;
       renderState(activeTab, message.state, detectedTab);
     } else {
       refreshActiveTab();
@@ -2941,10 +3233,9 @@ document.addEventListener('DOMContentLoaded', () => {
   // Sync customization preference changes immediately
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'sync') return;
-    if (changes.popupTheme) {
-      applyPopupTheme(changes.popupTheme.newValue);
-    }
-    if (changes.accentColor || changes.customAccentHex) {
+    const themeChanged = Boolean(changes.popupTheme);
+    const accentChanged = Boolean(changes.accentColor || changes.customAccentHex);
+    if (accentChanged) {
       if (changes.accentColor) {
         const nextAccent = changes.accentColor.newValue;
         accentColor = VALID_ACCENT_IDS.has(nextAccent) ? nextAccent : DEFAULT_ACCENT_ID;
@@ -2952,6 +3243,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if (changes.customAccentHex) {
         customAccentHex = normalizeHex(changes.customAccentHex.newValue, DEFAULT_CUSTOM_HEX);
       }
+    }
+    if (themeChanged) {
+      applyPopupTheme(changes.popupTheme.newValue);
+    } else if (accentChanged) {
       applyAccentToRoot(accentColor, customAccentHex, getResolvedTheme());
       persistThemeCache();
     }
@@ -3012,7 +3307,16 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   if (typeof prefersReducedMotion.addEventListener === 'function') {
-    prefersReducedMotion.addEventListener('change', refreshAllMetaBounces);
+    prefersReducedMotion.addEventListener('change', () => {
+      refreshAllMetaBounces();
+      if (prefersReducedMotion.matches) {
+        stopTimelineInterpolation();
+        setWavePlaying(false);
+      } else if (currentState?.isPlaying && currentState.duration > 0) {
+        startTimelineInterpolation();
+        setWavePlaying(true);
+      }
+    });
   }
 
   [trackTitle, trackArtist, trackAlbum].forEach((el) => {
@@ -3059,43 +3363,41 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // Initialization
+  // Initialization: request ephemeral in-memory handoff snapshot from background SW (zero disk token storage)
   initStarSlots();
-  const applyPopoutHandoff = () => {
+  const applyPopoutHandoff = async () => {
+    if (hasReceivedLiveState) return;
     try {
-      const rawHandoff = localStorage.getItem(POPOUT_HANDOFF_KEY);
-      if (rawHandoff) {
-        localStorage.removeItem(POPOUT_HANDOFF_KEY);
-        const snap = JSON.parse(rawHandoff);
-        if (snap && typeof snap === 'object' && Date.now() - (snap.timestamp || 0) <= POPOUT_HANDOFF_TTL_MS) {
-          if (snap.serverDisplayConfig && typeof snap.serverDisplayConfig === 'object') {
-            serverDisplayConfig = {
-              customServers: Array.isArray(snap.serverDisplayConfig.customServers)
-                ? snap.serverDisplayConfig.customServers
-                : [],
-              customOrigins: Array.isArray(snap.serverDisplayConfig.customOrigins)
-                ? snap.serverDisplayConfig.customOrigins
-                : [],
-              builtinServerName: normalizeServerCustomName(snap.serverDisplayConfig.builtinServerName)
-            };
-          }
-          if (snap.ratingMode) {
-            ratingMode = normalizeRatingMode(snap.ratingMode);
-          }
-          if (snap.progressBarStyle) {
-            applyProgressBarStyle(snap.progressBarStyle);
-          }
-          renderState(
-            snap.tab || null,
-            snap.state || null,
-            snap.detectedTab || null,
-            Array.isArray(snap.plexTabs) ? snap.plexTabs : null,
-            snap.pinnedTabId
-          );
-        }
+      const target = isPopoutWindow ? 'popout' : 'flyout';
+      const res = await chrome.runtime.sendMessage({ type: 'TAKE_POPOUT_HANDOFF', target });
+      const snap = res?.snapshot;
+      if (hasReceivedLiveState || !snap || typeof snap !== 'object') return;
+      if (snap.serverDisplayConfig && typeof snap.serverDisplayConfig === 'object') {
+        serverDisplayConfig = {
+          customServers: Array.isArray(snap.serverDisplayConfig.customServers)
+            ? snap.serverDisplayConfig.customServers
+            : [],
+          customOrigins: Array.isArray(snap.serverDisplayConfig.customOrigins)
+            ? snap.serverDisplayConfig.customOrigins
+            : [],
+          builtinServerName: normalizeServerCustomName(snap.serverDisplayConfig.builtinServerName)
+        };
+      }
+      if (snap.ratingMode) {
+        ratingMode = normalizeRatingMode(snap.ratingMode);
+      }
+      renderState(
+        snap.tab || null,
+        snap.state || null,
+        snap.detectedTab || null,
+        Array.isArray(snap.plexTabs) ? snap.plexTabs : null,
+        snap.pinnedTabId
+      );
+      if (snap.progressBarStyle) {
+        applyProgressBarStyle(snap.progressBarStyle);
       }
     } catch {
-      // Ignore handoff parse errors
+      // Ignore handoff errors
     }
   };
   if (isPopoutWindow) {
@@ -3104,7 +3406,7 @@ document.addEventListener('DOMContentLoaded', () => {
     applyPopoutHandoff();
   }
   chrome.storage.sync
-    .get(EXPORT_PREF_DEFAULTS)
+    .get({ ...EXPORT_PREF_DEFAULTS, customOrigins: [] })
     .then((data) => {
       const prefs = resolveStoredPrefs(data);
       accentColor = prefs.accentColor;
@@ -3136,7 +3438,9 @@ document.addEventListener('DOMContentLoaded', () => {
       refreshActiveTab(true);
     }
   }, 5000);
-  refreshActiveTab(true).then(() => {
+  // First paint immediately with cached background state (do not block on permissions.contains), then refresh live
+  refreshActiveTab(false, { skipWaitForServers: true }).then(() => {
     syncVisibleQueue();
+    refreshActiveTab(true);
   });
 });

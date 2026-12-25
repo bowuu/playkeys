@@ -11,53 +11,54 @@ export const ACCENT_PRESETS = [
     id: 'ember',
     label: 'Ember',
     description: 'Rich burnt orange-red default with high contrast.',
-    dark: { accent: '#e04f26', hover: '#f2643d', contrast: '#ffffff' },
-    light: { accent: '#c83e18', hover: '#e04f26', contrast: '#ffffff' }
+    dark: { accent: '#e04f26', hover: '#f2643d', contrast: '#121316' },
+    light: { accent: '#c83e18', hover: '#b43614', contrast: '#ffffff' }
   },
   {
     id: 'amber',
     label: 'Amber',
     description: 'Warm golden amber accent inspired by classic media players.',
     dark: { accent: '#f59e0b', hover: '#fbbf24', contrast: '#121316' },
-    light: { accent: '#b45309', hover: '#d97706', contrast: '#ffffff' }
+    light: { accent: '#b45309', hover: '#92400e', contrast: '#ffffff' }
   },
   {
     id: 'emerald',
     label: 'Emerald',
     description: 'Crisp vibrant green accent for dark or light setups.',
     dark: { accent: '#10b981', hover: '#34d399', contrast: '#121316' },
-    light: { accent: '#059669', hover: '#10b981', contrast: '#ffffff' }
+    light: { accent: '#047857', hover: '#065f46', contrast: '#ffffff' }
   },
   {
     id: 'cyan',
     label: 'Cyan',
     description: 'Bright aqua cyan accent with clean dark and light contrast.',
     dark: { accent: '#06b6d4', hover: '#22d3ee', contrast: '#121316' },
-    light: { accent: '#0e7490', hover: '#0891b2', contrast: '#ffffff' }
+    light: { accent: '#0e7490', hover: '#155e75', contrast: '#ffffff' }
   },
   {
     id: 'cobalt',
     label: 'Cobalt',
     description: 'Crisp electric blue accent for dark or light setups.',
-    dark: { accent: '#3b82f6', hover: '#60a5fa', contrast: '#ffffff' },
-    light: { accent: '#2563eb', hover: '#3b82f6', contrast: '#ffffff' }
+    dark: { accent: '#3b82f6', hover: '#60a5fa', contrast: '#121316' },
+    light: { accent: '#2563eb', hover: '#1d4ed8', contrast: '#ffffff' }
   },
   {
     id: 'violet',
     label: 'Violet',
     description: 'Deep studio violet accent with soft ambient glow.',
-    dark: { accent: '#8b5cf6', hover: '#a78bfa', contrast: '#ffffff' },
-    light: { accent: '#7c3aed', hover: '#8b5cf6', contrast: '#ffffff' }
+    dark: { accent: '#9061f9', hover: '#a78bfa', contrast: '#121316' },
+    light: { accent: '#7c3aed', hover: '#6d28d9', contrast: '#ffffff' }
   },
   {
     id: 'rose',
     label: 'Rose',
     description: 'Vibrant rose pink accent for modern dark and light themes.',
-    dark: { accent: '#ec4899', hover: '#f472b6', contrast: '#ffffff' },
-    light: { accent: '#db2777', hover: '#ec4899', contrast: '#ffffff' }
+    dark: { accent: '#ec4899', hover: '#f472b6', contrast: '#121316' },
+    light: { accent: '#db2777', hover: '#be185d', contrast: '#ffffff' }
   }
 ];
 
+export const VALID_THEME_IDS = new Set(['auto', 'dark', 'light', 'black']);
 export const DEFAULT_BACKGROUND_ID = 'blur';
 
 export const VALID_BACKGROUND_IDS = new Set([
@@ -139,6 +140,12 @@ function relativeLuminance(hex) {
   return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
 }
 
+function contrastRatio(hexA, hexB) {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
 /**
  * Resolve concrete CSS color tokens for a given accent ID, custom hex, and theme.
  * @param {string} accentId
@@ -161,25 +168,29 @@ export function resolveAccentTokens(accentId, customHex = DEFAULT_CUSTOM_HEX, re
     contrast = palette.contrast;
   } else {
     const validHex = normalizeHex(customHex, DEFAULT_CUSTOM_HEX);
-    const lum = relativeLuminance(validHex);
-    if (isLight && lum > 0.45) {
-      // Darken light custom accents iteratively until readable against light/white surfaces
+    if (isLight) {
+      // Darken light custom accents iteratively until AA contrast (>= 4.5:1) against light card surface
       let shifted = validHex;
-      for (const step of [0.25, 0.4, 0.55, 0.68]) {
-        shifted = shiftColor(validHex, { r: 0, g: 0, b: 0 }, step);
-        if (relativeLuminance(shifted) <= 0.24) break;
+      let step = 0;
+      while (contrastRatio(shifted, '#f4f5f7') < 4.5 && step < 0.9) {
+        step += 0.08;
+        shifted = shiftColor(validHex, { r: 0, g: 0, b: 0 }, Math.min(0.9, step));
       }
       accent = shifted;
-    } else if (!isLight && lum < 0.04) {
-      // Lift ultra-dark custom accents slightly so icons/text remain visible on dark/OLED surfaces
-      accent = shiftColor(validHex, { r: 255, g: 255, b: 255 }, 0.22);
     } else {
-      accent = validHex;
+      // Lift dark custom accents iteratively until AA contrast (>= 4.5:1) against dark card surface
+      let shifted = validHex;
+      let step = 0;
+      while (contrastRatio(shifted, '#1b1d22') < 4.5 && step < 0.9) {
+        step += 0.08;
+        shifted = shiftColor(validHex, { r: 255, g: 255, b: 255 }, Math.min(0.9, step));
+      }
+      accent = shifted;
     }
     hover = isLight
       ? shiftColor(accent, { r: 0, g: 0, b: 0 }, 0.14)
       : shiftColor(accent, { r: 255, g: 255, b: 255 }, 0.18);
-    contrast = relativeLuminance(accent) > 0.34 ? '#121316' : '#ffffff';
+    contrast = contrastRatio(accent, '#121316') >= contrastRatio(accent, '#ffffff') ? '#121316' : '#ffffff';
   }
 
   const { r, g, b } = hexToRgb(accent);
@@ -218,7 +229,7 @@ export function applyAccentToRoot(accentId, customHex = DEFAULT_CUSTOM_HEX, reso
  */
 export function resolveThemeName(themePref, prefersDark = true) {
   if (themePref === 'auto') return prefersDark ? 'dark' : 'light';
-  return ['dark', 'light', 'black'].includes(themePref) ? themePref : 'dark';
+  return themePref !== 'auto' && VALID_THEME_IDS.has(themePref) ? themePref : 'dark';
 }
 
 /**
@@ -234,7 +245,7 @@ export function persistThemeCache({ popupTheme, popupBackground, accentColor, cu
     localStorage.setItem(
       'playkeys_theme_cache',
       JSON.stringify({
-        popupTheme: ['auto', 'dark', 'light', 'black'].includes(popupTheme) ? popupTheme : 'dark',
+        popupTheme: VALID_THEME_IDS.has(popupTheme) ? popupTheme : 'dark',
         popupBackground: normalizeBackgroundStyle(popupBackground),
         tokens
       })

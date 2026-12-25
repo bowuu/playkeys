@@ -8,10 +8,13 @@ import {
   MAX_SERVER_CUSTOM_NAME_LENGTH,
   backfillLegacyServers,
   getPatternPermissionMap,
+  isDefaultPlexUrl,
   normalizeServerCustomName,
   normalizeServerInput,
-  saveCustomServer
+  saveCustomServer,
+  stripUrlCredentialsAndQuery
 } from '../shared/servers.js';
+import { PENCIL_EDIT_PATH, STAR_FULL_PATH, STAR_HALF_PATH } from '../shared/ui-constants.js';
 import {
   DEFAULT_ACCENT_ID,
   DEFAULT_CUSTOM_HEX,
@@ -29,6 +32,7 @@ import {
   DEFAULT_SEEK_STEP,
   VOLUME_STEP_OPTIONS,
   DEFAULT_VOLUME_STEP,
+  isBrowserReservedShortcut,
   resolvePopupShortcuts,
   resolveStepOption,
   serializeKeyEvent,
@@ -207,11 +211,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!isDefault) {
       btn.addEventListener('click', async () => {
         try {
-          await chrome.storage.sync.set({ defaultLaunchServerId: serverId });
+          await writeSyncTracked({ defaultLaunchServerId: serverId });
           showNotice('Default launch server updated.');
           await loadServers();
         } catch (err) {
           console.warn('[Playkeys Options] Default launch update error:', err);
+          showNotice(`Error updating default launch server: ${err.message}`, true);
         }
       });
     }
@@ -256,10 +261,7 @@ document.addEventListener('DOMContentLoaded', () => {
     svg.setAttribute('height', '13');
     svg.setAttribute('fill', 'currentColor');
     const path = document.createElementNS(svgNS, 'path');
-    path.setAttribute(
-      'd',
-      'M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1.003 1.003 0 0 0 0-1.42l-2.34-2.34a1.003 1.003 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.84-1.82z'
-    );
+    path.setAttribute('d', PENCIL_EDIT_PATH);
     svg.appendChild(path);
     return svg;
   }
@@ -339,8 +341,10 @@ document.addEventListener('DOMContentLoaded', () => {
       infoEl.appendChild(formEl);
 
       requestAnimationFrame(() => {
-        inputEl.focus();
-        inputEl.select();
+        if (inputEl.isConnected && document.activeElement !== inputEl) {
+          inputEl.focus();
+          inputEl.select();
+        }
       });
     } else {
       const nameRowEl = document.createElement('div');
@@ -390,7 +394,7 @@ document.addEventListener('DOMContentLoaded', () => {
     editingServerKey = null;
     currentBuiltinServerName = nextName;
     try {
-      await chrome.storage.sync.set({ builtinServerName: nextName });
+      await writeSyncTracked({ builtinServerName: nextName });
       renderLivePreview();
       showNotice(
         nextName ? `Renamed Plex Web to "${nextName}".` : 'Reset Plex Web name to default.'
@@ -409,12 +413,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const data = await chrome.storage.sync.get({ customServers: [], customOrigins: [] });
       const backfilledServers = backfillLegacyServers(data.customServers, data.customOrigins);
       const updatedServers = backfilledServers.map((s) => {
-        const isMatch =
-          s.id === server.id ||
-          (server.pattern &&
-            s.pattern === server.pattern &&
-            (!server.displayUrl || s.displayUrl === server.displayUrl));
-        if (!isMatch) return s;
+        if (s.id !== server.id) return s;
         const nextServer = { ...s };
         if (nextName) {
           nextServer.customName = nextName;
@@ -423,7 +422,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         return nextServer;
       });
-      await chrome.storage.sync.set({ customServers: updatedServers });
+      await writeSyncTracked({ customServers: updatedServers });
       showNotice(
         nextName
           ? `Renamed server to "${nextName}".`
@@ -457,14 +456,14 @@ document.addEventListener('DOMContentLoaded', () => {
         data.defaultLaunchServerId || 'builtin'
       );
 
-      await chrome.storage.sync.set({
+      await writeSyncTracked({
         customServers: updatedServers,
         builtinServerEnabled: nextBuiltinEnabled,
         defaultLaunchServerId: nextDefaultId
       });
       await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
 
-      const serverLabel = normalizeServerCustomName(server.customName) || server.displayName || server.pattern;
+      const serverLabel = getServerDisplayLabel(server);
       if (!enabled && nextBuiltinEnabled && data.builtinServerEnabled === false) {
         showNotice(`Disabled ${serverLabel} and re-enabled Plex Web (app.plex.tv).`);
       } else {
@@ -477,15 +476,57 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function getServerDisplayLabel(server) {
+    return (
+      normalizeServerCustomName(server?.customName) ||
+      server?.displayName ||
+      server?.name ||
+      server?.pattern ||
+      'custom server'
+    );
+  }
+
+  let selfSyncWriteCount = 0;
+  async function writeSyncTracked(patch) {
+    selfSyncWriteCount += 1;
+    try {
+      return await chrome.storage.sync.set(patch);
+    } finally {
+      setTimeout(() => {
+        selfSyncWriteCount = Math.max(0, selfSyncWriteCount - 1);
+      }, 250);
+    }
+  }
+
+  async function runServerReauthorize(server) {
+    try {
+      await chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_QUICK_CONNECT' }).catch(() => {});
+      const granted = await chrome.permissions.request({
+        origins: [server.pattern]
+      });
+      if (!granted) {
+        showNotice('Permission request was denied or cancelled.', true);
+        return;
+      }
+      await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
+      showNotice(`Re-authorized ${server.pattern}`);
+      await loadServers();
+    } catch (err) {
+      console.warn('[Playkeys Options] Re-authorize error:', err);
+      showNotice(`Error re-authorizing server: ${err.message}`, true);
+    }
+  }
+
   if (builtinServerToggle) {
     builtinServerToggle.addEventListener('change', async () => {
       const wantEnabled = builtinServerToggle.checked;
       try {
         const data = await chrome.storage.sync.get({
           customServers: [],
+          customOrigins: [],
           defaultLaunchServerId: 'builtin'
         });
-        const servers = data.customServers || [];
+        const servers = backfillLegacyServers(data.customServers || [], data.customOrigins || []);
         const permissionsById = await getPermissionsById(servers);
 
         const requestedDefaultId = data.defaultLaunchServerId || 'builtin';
@@ -496,7 +537,7 @@ document.addEventListener('DOMContentLoaded', () => {
           requestedDefaultId
         );
 
-        await chrome.storage.sync.set({
+        await writeSyncTracked({
           builtinServerEnabled: nextBuiltinEnabled,
           defaultLaunchServerId: nextDefaultId
         });
@@ -542,11 +583,21 @@ document.addEventListener('DOMContentLoaded', () => {
         resolveActiveServerConfig(servers, permissionsById, rawBuiltinEnabled, rawDefaultId);
 
       if (builtinEnabled !== rawBuiltinEnabled || activeDefaultId !== rawDefaultId) {
-        await chrome.storage.sync.set({
+        await writeSyncTracked({
           builtinServerEnabled: builtinEnabled,
           defaultLaunchServerId: activeDefaultId
         });
       }
+
+      if (activeDefaultId === 'builtin') {
+        currentDefaultLaunchLabel = builtinCustomName || 'app.plex.tv';
+      } else {
+        const defSrv = servers.find((s) => s.id === activeDefaultId);
+        currentDefaultLaunchLabel = defSrv
+          ? normalizeServerCustomName(defSrv.customName) || defSrv.displayName || 'Plex'
+          : builtinCustomName || 'app.plex.tv';
+      }
+      renderLivePreview();
 
       const canDisableBuiltin = activeDefaultId !== 'builtin' && enabledCustom.length > 0;
       const builtinLabel = builtinCustomName || 'Plex Web (app.plex.tv)';
@@ -598,13 +649,18 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       const totalCount = servers.length + 1;
+      const revokedCount = servers.filter((s) => !permissionsById.get(s.id)).length;
       const enabledCount =
-        (builtinEnabled ? 1 : 0) + servers.filter((s) => s.enabled !== false).length;
+        (builtinEnabled ? 1 : 0) +
+        servers.filter((s) => s.enabled !== false && permissionsById.get(s.id)).length;
       customServerList.innerHTML = '';
-      serverCountBadge.textContent =
-        enabledCount === totalCount
-          ? `${totalCount} Server${totalCount === 1 ? '' : 's'}`
-          : `${enabledCount} / ${totalCount} Enabled`;
+      if (enabledCount === totalCount) {
+        serverCountBadge.textContent = `${totalCount} Server${totalCount === 1 ? '' : 's'}`;
+      } else if (revokedCount > 0) {
+        serverCountBadge.textContent = `${enabledCount} / ${totalCount} Active (${revokedCount} Revoked)`;
+      } else {
+        serverCountBadge.textContent = `${enabledCount} / ${totalCount} Enabled`;
+      }
 
       if (servers.length === 0) {
         return;
@@ -665,9 +721,21 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         badgesEl.appendChild(statusEl);
+        if (!hasPermission && server.pattern) {
+          const reauthBtn = document.createElement('button');
+          reauthBtn.type = 'button';
+          reauthBtn.className = 'server-open-btn';
+          reauthBtn.textContent = 'Re-authorize';
+          reauthBtn.title = `Grant access to ${server.pattern}`;
+          reauthBtn.addEventListener('click', () => {
+            runServerReauthorize(server);
+          });
+          badgesEl.appendChild(reauthBtn);
+        }
         if (hasPermission && isEnabled) {
-          const launchUrl = server.displayUrl || server.pattern?.replace(/\*$/, '');
-          if (launchUrl && /^https?:\/\//i.test(launchUrl)) {
+          const rawLaunchUrl = server.displayUrl || server.pattern?.replace(/\*+$/, '');
+          const launchUrl = stripUrlCredentialsAndQuery(rawLaunchUrl);
+          if (launchUrl) {
             const openBtn = document.createElement('button');
             openBtn.type = 'button';
             openBtn.className = 'server-open-btn';
@@ -732,13 +800,24 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    if (normalized.pattern === 'https://app.plex.tv/*') {
+    if (isDefaultPlexUrl(normalized.displayUrl)) {
       showNotice('app.plex.tv is already built-in and enabled by default.');
       serverUrlInput.value = '';
       return;
     }
 
+    const hadStrippedParts = (() => {
+      try {
+        const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawUrl.trim()) ? rawUrl.trim() : `http://${rawUrl.trim()}`;
+        const parsed = new URL(candidate);
+        return Boolean(parsed.username || parsed.password || parsed.search || parsed.hash);
+      } catch {
+        return false;
+      }
+    })();
+
     try {
+      await chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_QUICK_CONNECT' }).catch(() => {});
       const granted = await chrome.permissions.request({
         origins: [normalized.pattern]
       });
@@ -748,16 +827,25 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
 
-      const result = await saveCustomServer(normalized);
+      selfSyncWriteCount += 1;
+      let result;
+      try {
+        result = await saveCustomServer(normalized);
+      } finally {
+        setTimeout(() => {
+          selfSyncWriteCount = Math.max(0, selfSyncWriteCount - 1);
+        }, 250);
+      }
 
       // Always re-sync dynamic content scripts (covers re-granting revoked permissions too)
       await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
 
       serverUrlInput.value = '';
+      const stripNote = hadStrippedParts ? ' (credentials/query/hash stripped)' : '';
       if (result.updated) {
-        showNotice(`Refreshed authorization for ${normalized.pattern}`);
+        showNotice(`Refreshed authorization for ${normalized.pattern}${stripNote}`);
       } else {
-        showNotice(`Successfully authorized and added ${normalized.pattern}`);
+        showNotice(`Successfully authorized and added ${normalized.pattern}${stripNote}`);
       }
       await loadServers();
     } catch (err) {
@@ -770,7 +858,7 @@ document.addEventListener('DOMContentLoaded', () => {
    * Remove Server & Revoke Dynamic Permissions
    */
   async function removeServer(server) {
-    const serverLabel = normalizeServerCustomName(server.customName) || server.name;
+    const serverLabel = getServerDisplayLabel(server);
     const confirmed = confirm(`Are you sure you want to remove "${serverLabel}" and revoke its origin permissions?`);
     if (!confirmed) return;
 
@@ -781,18 +869,22 @@ document.addEventListener('DOMContentLoaded', () => {
         builtinServerEnabled: true,
         defaultLaunchServerId: 'builtin'
       });
-      const filteredServers = (data.customServers || []).filter((s) => s.id !== server.id);
+      const existingServers = backfillLegacyServers(data.customServers || [], data.customOrigins || []);
+      const filteredServers = existingServers.filter((s) => s.id !== server.id);
       const patternStillUsed = filteredServers.some((s) => s.pattern === server.pattern);
       const filteredOrigins = patternStillUsed
         ? data.customOrigins || []
         : (data.customOrigins || []).filter((orig) => orig !== server.pattern);
 
+      let revokeStatus = 'kept';
       if (!patternStillUsed) {
         try {
-          await chrome.permissions.remove({
+          const removed = await chrome.permissions.remove({
             origins: [server.pattern]
           });
+          revokeStatus = removed ? 'revoked' : 'failed';
         } catch (permErr) {
+          revokeStatus = 'failed';
           console.warn('[Playkeys Options] Permission revoke notice:', permErr);
         }
       }
@@ -805,7 +897,7 @@ document.addEventListener('DOMContentLoaded', () => {
         data.defaultLaunchServerId || 'builtin'
       );
 
-      await chrome.storage.sync.set({
+      await writeSyncTracked({
         customServers: filteredServers,
         customOrigins: filteredOrigins,
         builtinServerEnabled: nextBuiltinEnabled,
@@ -814,7 +906,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
       await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' });
 
-      showNotice(`Removed ${normalizeServerCustomName(server.customName) || server.displayName} and revoked origin access.`);
+      if (revokeStatus === 'revoked') {
+        showNotice(`Removed ${serverLabel} and revoked origin access.`);
+      } else if (revokeStatus === 'kept') {
+        showNotice(`Removed ${serverLabel} (origin access kept for another configured port).`);
+      } else {
+        showNotice(`Removed ${serverLabel}, but Chrome could not revoke origin access automatically.`, true);
+      }
       await loadServers();
     } catch (err) {
       console.error('[Playkeys Options] Remove error:', err);
@@ -920,12 +1018,12 @@ document.addEventListener('DOMContentLoaded', () => {
   let listeningShortcutActionId = null;
   let currentAccentId = DEFAULT_ACCENT_ID;
   let currentCustomHex = DEFAULT_CUSTOM_HEX;
+  let currentDefaultLaunchLabel = 'app.plex.tv';
+  let hasLoadedPrefsOnce = false;
   let pickerHsv = { h: 350, s: 0.74, v: 0.96 };
 
   const THEME_LABELS = { auto: 'Auto', dark: 'Dark', light: 'Light', black: 'Black' };
   const BG_LABELS = { blur: 'Blur', spotlight: 'Spotlight', gradient: 'Gradient', solid: 'Solid' };
-  const PREVIEW_STAR_FULL = 'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z';
-  const PREVIEW_STAR_HALF = 'M12 2L9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27Z';
 
   function syncThemeCache() {
     persistThemeCache(
@@ -955,7 +1053,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (previewConnLabel) {
-      previewConnLabel.textContent = currentBuiltinServerName || 'app.plex.tv';
+      previewConnLabel.textContent = currentDefaultLaunchLabel || currentBuiltinServerName || 'app.plex.tv';
     }
 
     if (previewRatingRow && previewStars && previewThumbs) {
@@ -979,14 +1077,14 @@ document.addEventListener('DOMContentLoaded', () => {
             svg.setAttribute('width', '14');
             svg.setAttribute('height', '14');
             const bg = document.createElementNS(svgNS, 'path');
-            bg.setAttribute('d', PREVIEW_STAR_FULL);
+            bg.setAttribute('d', STAR_FULL_PATH);
             bg.setAttribute('fill', 'currentColor');
             svg.appendChild(bg);
             const fullThreshold = (i + 1) * 2;
             const halfThreshold = fullThreshold - 1;
             if (score >= fullThreshold || score === halfThreshold) {
               const fg = document.createElementNS(svgNS, 'path');
-              fg.setAttribute('d', score >= fullThreshold ? PREVIEW_STAR_FULL : PREVIEW_STAR_HALF);
+              fg.setAttribute('d', score >= fullThreshold ? STAR_FULL_PATH : STAR_HALF_PATH);
               fg.setAttribute('fill', tokens.accent);
               svg.appendChild(fg);
             }
@@ -1082,19 +1180,29 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function bindCardPreference(grid, radios, attrName, storageKey, validSet, fallback, message, onApply = null) {
+    let prevVal = fallback;
     radios.forEach((radio) => {
       radio.addEventListener('change', async () => {
         if (!radio.checked) return;
+        const checkedBefore = prevVal;
+        const prevRadio = Array.from(radios).find((r) => r.value === String(checkedBefore));
         const val = validSet.has(radio.value) ? radio.value : fallback;
+        prevVal = val;
         highlightSelectedCard(grid, attrName, val);
         if (onApply) onApply(val);
         try {
-          await chrome.storage.sync.set({ [storageKey]: val });
+          await writeSyncTracked({ [storageKey]: val });
           showPrefsToast(message);
         } catch (err) {
           console.warn(`[Playkeys Options] ${storageKey} save error:`, err);
+          prevVal = checkedBefore;
+          if (prevRadio) prevRadio.checked = true;
+          highlightSelectedCard(grid, attrName, checkedBefore);
+          if (onApply) onApply(checkedBefore);
+          showPrefsToast('Could not save preference.');
         }
       });
+      if (radio.checked) prevVal = radio.value;
     });
   }
 
@@ -1140,9 +1248,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if (highlightUnknownTracksToggle) {
         highlightUnknownTracksToggle.checked = highlightEnabled;
       }
-      if (advancedDiagnosticsCard && highlightEnabled) {
+      if (!hasLoadedPrefsOnce && advancedDiagnosticsCard && highlightEnabled) {
         advancedDiagnosticsCard.open = true;
       }
+      hasLoadedPrefsOnce = true;
       syncAdvancedDiagnosticsBadge(highlightEnabled);
       applyCardSelection(seekStepGrid, seekStepRadios, 'data-step', currentSeekStep);
       applyCardSelection(volumeStepGrid, volumeStepRadios, 'data-step', currentVolumeStep);
@@ -1154,26 +1263,42 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function saveCustomAccent(hex) {
+    const prevHex = currentCustomHex;
+    const prevAccentId = currentAccentId;
     syncThemeCache();
     renderLivePreview();
     try {
-      await chrome.storage.sync.set({
+      await writeSyncTracked({
         accentColor: 'custom',
         customAccentHex: hex
       });
       showPrefsToast('Custom accent saved.');
     } catch (err) {
+      currentAccentId = prevAccentId;
+      currentCustomHex = prevHex;
+      applyAccentToRoot(prevAccentId, prevHex, 'dark');
+      applyCardSelection(accentColorGrid, accentColorRadios, 'data-accent', prevAccentId);
+      syncCustomAccentDisplay(prevHex, true);
+      syncThemeCache();
+      renderLivePreview();
+      showPrefsToast('Could not save custom accent.');
       console.warn('[Playkeys Options] customAccentHex save error:', err);
     }
   }
 
+  let previewRafId = null;
   function previewCustomAccent(hex, updateHsv = true) {
     const normalized = normalizeHex(hex, currentCustomHex);
     currentAccentId = 'custom';
     syncCustomAccentDisplay(normalized, updateHsv);
     applyCardSelection(accentColorGrid, accentColorRadios, 'data-accent', 'custom');
     applyAccentToRoot('custom', normalized, 'dark');
-    renderLivePreview();
+    if (previewRafId === null) {
+      previewRafId = requestAnimationFrame(() => {
+        previewRafId = null;
+        renderLivePreview();
+      });
+    }
     return normalized;
   }
 
@@ -1182,16 +1307,20 @@ document.addEventListener('DOMContentLoaded', () => {
     if (isOpen) {
       const wrap = customColorPopover.closest('.custom-accent-wrap');
       const rect = wrap ? wrap.getBoundingClientRect() : null;
-      const shouldAlignLeft = Boolean(rect && rect.right < 260);
-      customColorPopover.classList.toggle('align-left', shouldAlignLeft);
+      const shouldAlignLeft = Boolean(rect && (rect.right < 260 || window.innerWidth - rect.left < 260));
+      customColorPopover.classList.toggle('align-left', shouldAlignLeft && rect.left < window.innerWidth - 250);
     }
     customColorPopover.classList.toggle('hidden', !isOpen);
     btnToggleCustomPicker.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (isOpen && colorSvPad) {
+      requestAnimationFrame(() => colorSvPad.focus());
+    }
   }
 
   accentColorRadios.forEach((radio) => {
     radio.addEventListener('change', async () => {
       if (!radio.checked) return;
+      const prevAccentId = currentAccentId;
       const accentId = VALID_ACCENT_IDS.has(radio.value) ? radio.value : DEFAULT_ACCENT_ID;
       currentAccentId = accentId;
       highlightSelectedCard(accentColorGrid, 'data-accent', accentId);
@@ -1202,12 +1331,18 @@ document.addEventListener('DOMContentLoaded', () => {
         setCustomPopoverOpen(false);
       }
       try {
-        await chrome.storage.sync.set({
+        await writeSyncTracked({
           accentColor: accentId,
           customAccentHex: currentCustomHex
         });
         showPrefsToast('Accent color saved.');
       } catch (err) {
+        currentAccentId = prevAccentId;
+        applyCardSelection(accentColorGrid, accentColorRadios, 'data-accent', prevAccentId);
+        applyAccentToRoot(prevAccentId, currentCustomHex, 'dark');
+        syncThemeCache();
+        renderLivePreview();
+        showPrefsToast('Could not save accent color.');
         console.warn('[Playkeys Options] accentColor save error:', err);
       }
     });
@@ -1241,8 +1376,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (colorSvPad) {
     let draggingSv = false;
+    let cachedSvRect = null;
+    let keySaveTimer = null;
     const updateSvFromPointer = (clientX, clientY) => {
-      const rect = colorSvPad.getBoundingClientRect();
+      const rect = cachedSvRect || colorSvPad.getBoundingClientRect();
       const s = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
       const v = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
       pickerHsv = { ...pickerHsv, s, v };
@@ -1254,6 +1391,7 @@ document.addEventListener('DOMContentLoaded', () => {
     colorSvPad.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       draggingSv = true;
+      cachedSvRect = colorSvPad.getBoundingClientRect();
       colorSvPad.setPointerCapture(e.pointerId);
       updateSvFromPointer(e.clientX, e.clientY);
     });
@@ -1267,7 +1405,13 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!draggingSv) return;
       draggingSv = false;
       const hex = updateSvFromPointer(e.clientX, e.clientY);
+      cachedSvRect = null;
       saveCustomAccent(hex);
+    });
+
+    colorSvPad.addEventListener('pointercancel', () => {
+      draggingSv = false;
+      cachedSvRect = null;
     });
 
     colorSvPad.addEventListener('keydown', (e) => {
@@ -1283,7 +1427,8 @@ document.addEventListener('DOMContentLoaded', () => {
       pickerHsv = { ...pickerHsv, s, v };
       const hex = hsvToHex(pickerHsv.h, s, v);
       previewCustomAccent(hex, false);
-      saveCustomAccent(hex);
+      clearTimeout(keySaveTimer);
+      keySaveTimer = setTimeout(() => saveCustomAccent(hex), 250);
     });
   }
 
@@ -1315,7 +1460,7 @@ document.addEventListener('DOMContentLoaded', () => {
     customAccentHexInput.addEventListener('input', (e) => {
       const raw = e.target.value.trim();
       const withHash = raw.startsWith('#') ? raw : `#${raw}`;
-      if (/^#[0-9a-fA-F]{6}$/.test(withHash)) {
+      if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(withHash)) {
         previewCustomAccent(withHash, true);
       }
     });
@@ -1323,7 +1468,13 @@ document.addEventListener('DOMContentLoaded', () => {
     customAccentHexInput.addEventListener('change', (e) => {
       const raw = e.target.value.trim();
       const withHash = raw.startsWith('#') ? raw : `#${raw}`;
-      const hex = previewCustomAccent(withHash, true);
+      const validHex = normalizeHex(withHash, '');
+      if (!validHex) {
+        customAccentHexInput.value = currentCustomHex.toUpperCase();
+        showPrefsToast('Enter a valid 3- or 6-digit hex color.');
+        return;
+      }
+      const hex = previewCustomAccent(validHex, true);
       customAccentHexInput.value = hex.toUpperCase();
       saveCustomAccent(hex);
     });
@@ -1376,11 +1527,12 @@ document.addEventListener('DOMContentLoaded', () => {
       const enabled = highlightUnknownTracksToggle.checked;
       syncAdvancedDiagnosticsBadge(enabled);
       try {
-        await chrome.storage.sync.set({ highlightUnknownTracks: enabled });
+        await writeSyncTracked({ highlightUnknownTracks: enabled });
         showPrefsToast(enabled ? 'Unknown track highlight enabled.' : 'Unknown track highlight disabled.');
       } catch (err) {
         highlightUnknownTracksToggle.checked = !enabled;
         syncAdvancedDiagnosticsBadge(!enabled);
+        showPrefsToast('Could not save diagnostic setting.');
         console.warn('[Playkeys Options] highlightUnknownTracks save error:', err);
       }
     });
@@ -1415,6 +1567,81 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  const importConfirmBox = document.getElementById('importConfirmBox');
+  const importConfirmSummary = document.getElementById('importConfirmSummary');
+  const btnApplyImport = document.getElementById('btnApplyImport');
+  const btnCancelImport = document.getElementById('btnCancelImport');
+  const backupNotice = document.getElementById('backupNotice');
+  let pendingImport = null;
+  let backupNoticeTimer = null;
+
+  const showBackupNotice = (message, isError = false) => {
+    if (!backupNotice) return;
+    backupNotice.textContent = message;
+    backupNotice.className = `feedback-msg backup-notice ${isError ? 'error' : 'success'}`;
+    backupNotice.classList.remove('hidden');
+    clearTimeout(backupNoticeTimer);
+    backupNoticeTimer = setTimeout(() => {
+      backupNotice.classList.add('hidden');
+    }, 6000);
+  };
+
+  if (btnCancelImport && importConfirmBox) {
+    btnCancelImport.addEventListener('click', () => {
+      pendingImport = null;
+      importConfirmBox.classList.add('hidden');
+      showBackupNotice('Import cancelled.');
+    });
+  }
+
+  if (btnApplyImport && importConfirmBox) {
+    btnApplyImport.addEventListener('click', async () => {
+      if (!pendingImport) return;
+      const { nextSync, candidateOrigins } = pendingImport;
+      pendingImport = null;
+      importConfirmBox.classList.add('hidden');
+
+      let permRequestFailed = false;
+      if (candidateOrigins.length > 0 && chrome.permissions?.request) {
+        try {
+          await chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_QUICK_CONNECT' }).catch(() => {});
+          const granted = await chrome.permissions.request({ origins: candidateOrigins });
+          if (!granted) permRequestFailed = true;
+        } catch {
+          permRequestFailed = true;
+        }
+      }
+
+      try {
+        if (Array.isArray(nextSync.customServers)) {
+          const permissionsById = await getPermissionsById(nextSync.customServers);
+          const { nextBuiltinEnabled, nextDefaultId } = resolveActiveServerConfig(
+            nextSync.customServers,
+            permissionsById,
+            nextSync.builtinServerEnabled !== false,
+            nextSync.defaultLaunchServerId || 'builtin'
+          );
+          nextSync.builtinServerEnabled = nextBuiltinEnabled;
+          nextSync.defaultLaunchServerId = nextDefaultId;
+        }
+
+        await writeSyncTracked(nextSync);
+        await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' }).catch(() => {});
+        await Promise.all([loadPreferences(), loadServers()]);
+        if (permRequestFailed) {
+          showBackupNotice('Settings imported, but some server permissions were not granted. Open Plex Servers and click Re-authorize.', true);
+          showPrefsToast('Settings imported (re-authorize servers).');
+        } else {
+          showBackupNotice('Settings imported successfully.');
+          showPrefsToast('Settings imported.');
+        }
+      } catch (err) {
+        showBackupNotice(`Could not apply import: ${err.message}`, true);
+        console.warn('[Playkeys Options] Apply import error:', err);
+      }
+    });
+  }
+
   if (btnImportSettings && importSettingsInput) {
     btnImportSettings.addEventListener('click', () => {
       importSettingsInput.value = '';
@@ -1424,27 +1651,29 @@ document.addEventListener('DOMContentLoaded', () => {
     importSettingsInput.addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
+      if (file.size > 1_048_576) {
+        showBackupNotice('Settings file is too large (max 1 MB).', true);
+        return;
+      }
       try {
         const rawText = await file.text();
-        const { nextSync, candidateOrigins } = parseAndMigrateImport(rawText);
-
-        if (candidateOrigins.length > 0 && chrome.permissions?.request) {
-          try {
-            await chrome.permissions.request({ origins: candidateOrigins });
-          } catch {
-            // User may deny; loadServers still reflects actual granted state
-          }
+        const parsed = parseAndMigrateImport(rawText);
+        pendingImport = parsed;
+        if (importConfirmBox && importConfirmSummary && btnApplyImport) {
+          const serverCount = Array.isArray(parsed.nextSync.customServers)
+            ? parsed.nextSync.customServers.length
+            : 0;
+          const permCount = parsed.candidateOrigins.length;
+          importConfirmSummary.textContent = `Ready to overwrite ${parsed.importedKeys.length} setting group${parsed.importedKeys.length === 1 ? '' : 's'}${serverCount > 0 ? ` and ${serverCount} custom server${serverCount === 1 ? '' : 's'}` : ''}${permCount > 0 ? ` (requests access to ${permCount} origin${permCount === 1 ? '' : 's'})` : ''}.`;
+          btnApplyImport.textContent = permCount > 0 ? 'Apply & Grant Permissions' : 'Apply Import';
+          importConfirmBox.classList.remove('hidden');
+          btnApplyImport.focus();
         }
-
-        await chrome.storage.sync.set(nextSync);
-        await chrome.runtime.sendMessage({ type: 'SYNC_CUSTOM_ORIGINS' }).catch(() => {});
-        await Promise.all([loadPreferences(), loadServers()]);
-        showPrefsToast('Settings imported.');
       } catch (err) {
+        pendingImport = null;
+        if (importConfirmBox) importConfirmBox.classList.add('hidden');
         console.warn('[Playkeys Options] Import error:', err);
-        showPrefsToast(err?.message === 'No recognized Playkeys settings found in file.'
-          ? 'No recognized settings found in file.'
-          : 'Invalid settings file.');
+        showBackupNotice(err?.message || 'Invalid settings file.', true);
       }
     });
   }
@@ -1496,14 +1725,20 @@ document.addEventListener('DOMContentLoaded', () => {
   seekStepRadios.forEach((radio) => {
     radio.addEventListener('change', async () => {
       if (!radio.checked) return;
+      const prevStep = currentSeekStep;
       currentSeekStep = resolveStepOption(radio.value, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP);
       highlightSelectedCard(seekStepGrid, 'data-step', currentSeekStep);
       updateStepDescriptions();
       renderPopupShortcutsTable();
       try {
-        await chrome.storage.sync.set({ seekStepSeconds: currentSeekStep });
+        await writeSyncTracked({ seekStepSeconds: currentSeekStep });
         showShortcutsToast(`Seek step set to ${formatSeekStepLabel(currentSeekStep)}.`);
       } catch (err) {
+        currentSeekStep = prevStep;
+        applyCardSelection(seekStepGrid, seekStepRadios, 'data-step', prevStep);
+        updateStepDescriptions();
+        renderPopupShortcutsTable();
+        showShortcutsToast('Could not save seek step.');
         console.warn('[Playkeys Options] seekStepSeconds save error:', err);
       }
     });
@@ -1512,14 +1747,20 @@ document.addEventListener('DOMContentLoaded', () => {
   volumeStepRadios.forEach((radio) => {
     radio.addEventListener('change', async () => {
       if (!radio.checked) return;
+      const prevStep = currentVolumeStep;
       currentVolumeStep = resolveStepOption(radio.value, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP);
       highlightSelectedCard(volumeStepGrid, 'data-step', currentVolumeStep);
       updateStepDescriptions();
       renderPopupShortcutsTable();
       try {
-        await chrome.storage.sync.set({ volumeStepPercent: currentVolumeStep });
+        await writeSyncTracked({ volumeStepPercent: currentVolumeStep });
         showShortcutsToast(`Volume step set to ${currentVolumeStep}%.`);
       } catch (err) {
+        currentVolumeStep = prevStep;
+        applyCardSelection(volumeStepGrid, volumeStepRadios, 'data-step', prevStep);
+        updateStepDescriptions();
+        renderPopupShortcutsTable();
+        showShortcutsToast('Could not save volume step.');
         console.warn('[Playkeys Options] volumeStepPercent save error:', err);
       }
     });
@@ -1553,14 +1794,17 @@ document.addEventListener('DOMContentLoaded', () => {
           : 'Unassigned';
       bindBtn.setAttribute('aria-label', `${display.label} shortcut: ${currentBinding ? formatShortcutLabel(currentBinding) : 'Unassigned'}. Click to change.`);
 
+      bindBtn.dataset.actionId = action.id;
       bindBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        listeningShortcutActionId = listeningShortcutActionId === action.id ? null : action.id;
+        const prevId = listeningShortcutActionId;
+        listeningShortcutActionId = prevId === action.id ? null : action.id;
         renderPopupShortcutsTable();
-        if (listeningShortcutActionId) {
-          const activeBtn = popupShortcutsBody.querySelector('.shortcut-bind-btn.is-listening');
-          if (activeBtn) activeBtn.focus();
-        }
+        const focusSelector = listeningShortcutActionId
+          ? '.shortcut-bind-btn.is-listening'
+          : `.shortcut-bind-btn[data-action-id="${CSS.escape(action.id)}"]`;
+        const focusBtn = popupShortcutsBody.querySelector(focusSelector);
+        if (focusBtn) focusBtn.focus();
       });
 
       keyTd.appendChild(bindBtn);
@@ -1575,19 +1819,29 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  async function savePopupShortcuts(nextMap, toastMsg = 'Popup shortcut updated.') {
+  async function savePopupShortcuts(nextMap, toastMsg = 'Popup shortcut updated.', focusActionId = null) {
+    const prevMap = { ...currentPopupShortcuts };
     currentPopupShortcuts = resolvePopupShortcuts(nextMap);
     renderPopupShortcutsTable();
+    if (focusActionId && popupShortcutsBody) {
+      const btn = popupShortcutsBody.querySelector(
+        `.shortcut-bind-btn[data-action-id="${CSS.escape(focusActionId)}"]`
+      );
+      if (btn) btn.focus();
+    }
     try {
-      await chrome.storage.sync.set({ popupShortcuts: currentPopupShortcuts });
+      await writeSyncTracked({ popupShortcuts: currentPopupShortcuts });
       showShortcutsToast(toastMsg);
     } catch (err) {
+      currentPopupShortcuts = prevMap;
+      renderPopupShortcutsTable();
+      showShortcutsToast('Could not save shortcut.');
       console.warn('[Playkeys Options] popupShortcuts save error:', err);
     }
   }
 
   document.addEventListener('keydown', (e) => {
-    if (!listeningShortcutActionId) return;
+    if (!listeningShortcutActionId || e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Tab') {
       listeningShortcutActionId = null;
       renderPopupShortcutsTable();
@@ -1600,12 +1854,16 @@ document.addEventListener('DOMContentLoaded', () => {
     if (e.key === 'Escape') {
       listeningShortcutActionId = null;
       renderPopupShortcutsTable();
+      const btn = popupShortcutsBody?.querySelector(
+        `.shortcut-bind-btn[data-action-id="${CSS.escape(targetId)}"]`
+      );
+      if (btn) btn.focus();
       return;
     }
 
     if (e.key === 'Backspace' || e.key === 'Delete') {
       listeningShortcutActionId = null;
-      savePopupShortcuts({ ...currentPopupShortcuts, [targetId]: '' }, 'Popup shortcut cleared.');
+      savePopupShortcuts({ ...currentPopupShortcuts, [targetId]: '' }, 'Popup shortcut cleared.', targetId);
       return;
     }
 
@@ -1617,15 +1875,19 @@ document.addEventListener('DOMContentLoaded', () => {
     for (const action of POPUP_SHORTCUT_ACTIONS) {
       if (action.id !== targetId && updated[action.id] === combo) {
         updated[action.id] = '';
-        clearedActionLabel = action.label;
+        clearedActionLabel = getActionDisplayInfo(action).label;
       }
     }
     updated[targetId] = combo;
     listeningShortcutActionId = null;
-    const msg = clearedActionLabel
-      ? `Bound ${formatShortcutLabel(combo)} (cleared ${clearedActionLabel}).`
+    const warnings = [];
+    if (clearedActionLabel) warnings.push(`cleared ${clearedActionLabel}`);
+    if (isBrowserReservedShortcut(combo)) warnings.push('may conflict with browser shortcut');
+    if (/^Digit[1-5]$/.test(combo)) warnings.push('overrides 1–5 star quick rating');
+    const msg = warnings.length > 0
+      ? `Bound ${formatShortcutLabel(combo)} (${warnings.join('; ')}).`
       : `Bound ${formatShortcutLabel(combo)}.`;
-    savePopupShortcuts(updated, msg);
+    savePopupShortcuts(updated, msg, targetId);
   });
 
   const cancelShortcutListening = () => {
@@ -1640,13 +1902,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnResetPopupShortcuts) {
     btnResetPopupShortcuts.addEventListener('click', () => {
+      const confirmed = confirm('Reset all popup shortcuts back to the WASD defaults?');
+      if (!confirmed) return;
       listeningShortcutActionId = null;
       savePopupShortcuts({ ...DEFAULT_POPUP_SHORTCUTS }, 'Popup shortcuts reset to WASD defaults.');
     });
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'sync') return;
+    if (area !== 'sync' || selfSyncWriteCount > 0) return;
     if (
       changes.customServers ||
       changes.customOrigins ||

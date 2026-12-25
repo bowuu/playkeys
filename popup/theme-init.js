@@ -40,12 +40,15 @@
 
     if (cached.tokens && typeof cached.tokens === 'object') {
       const s = document.documentElement.style;
-      if (cached.tokens.accent) s.setProperty('--accent', cached.tokens.accent);
-      if (cached.tokens.hover) s.setProperty('--accent-hover', cached.tokens.hover);
-      if (cached.tokens.contrast) s.setProperty('--accent-contrast', cached.tokens.contrast);
-      if (cached.tokens.subtle) s.setProperty('--accent-subtle', cached.tokens.subtle);
-      if (cached.tokens.glow) s.setProperty('--accent-glow', cached.tokens.glow);
-      if (cached.tokens.borderActive) s.setProperty('--border-active', cached.tokens.borderActive);
+      const isValidColor = (val) =>
+        typeof val === 'string' &&
+        (/^(#[0-9a-fA-F]{3,8})$/.test(val.trim()) || /^rgba?\([\d.,\s%]+\)$/.test(val.trim()));
+      if (isValidColor(cached.tokens.accent)) s.setProperty('--accent', cached.tokens.accent);
+      if (isValidColor(cached.tokens.hover)) s.setProperty('--accent-hover', cached.tokens.hover);
+      if (isValidColor(cached.tokens.contrast)) s.setProperty('--accent-contrast', cached.tokens.contrast);
+      if (isValidColor(cached.tokens.subtle)) s.setProperty('--accent-subtle', cached.tokens.subtle);
+      if (isValidColor(cached.tokens.glow)) s.setProperty('--accent-glow', cached.tokens.glow);
+      if (isValidColor(cached.tokens.borderActive)) s.setProperty('--border-active', cached.tokens.borderActive);
     }
   } catch {
     document.documentElement.dataset.theme = defaultTheme;

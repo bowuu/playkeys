@@ -5,18 +5,83 @@
  */
 
 export const MAX_SERVER_CUSTOM_NAME_LENGTH = 48;
+export const MAX_CUSTOM_SERVERS = 50;
+export const MAX_SYNC_ITEM_BYTES = 7800;
+
+const SERVER_ID_RE = /^[a-zA-Z0-9_.:/-]{1,80}$/;
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Validate that a server ID is safe, bounded, and not a reserved prototype property name.
+ * @param {unknown} rawId
+ * @returns {boolean}
+ */
+export function isValidServerId(rawId) {
+  return (
+    typeof rawId === 'string' &&
+    SERVER_ID_RE.test(rawId) &&
+    !RESERVED_KEYS.has(rawId)
+  );
+}
+
+/**
+ * Estimate serialized UTF-8 byte size for a single chrome.storage.sync item.
+ * @param {string} key
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function estimateSyncItemBytes(key, value) {
+  const serialized = JSON.stringify(value) ?? '';
+  return new TextEncoder().encode(key).length + new TextEncoder().encode(serialized).length;
+}
+
+/**
+ * Return true if rawUrl parses as an http: or https: URL.
+ * @param {unknown} rawUrl
+ * @returns {boolean}
+ */
+export function isSafeHttpUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strip embedded credentials, query strings, and hash fragments from an http(s) URL.
+ * Returns '' if the input is not a valid http(s) URL.
+ * @param {unknown} rawUrl
+ * @returns {string}
+ */
+export function stripUrlCredentialsAndQuery(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const pathname = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+    return `${parsed.origin}${pathname}`;
+  } catch {
+    return '';
+  }
+}
 
 /**
  * Normalize an optional user-supplied server nickname.
- * Collapses whitespace, strips control chars, and enforces max display length.
+ * Collapses whitespace, strips control/bidi chars, and enforces max display length by code point.
  * @param {unknown} raw
  * @returns {string}
  */
 export function normalizeServerCustomName(raw) {
   if (typeof raw !== 'string') return '';
-  const collapsed = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
-  if (!collapsed) return '';
-  return collapsed.slice(0, MAX_SERVER_CUSTOM_NAME_LENGTH).trim();
+  const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return Array.from(cleaned).slice(0, MAX_SERVER_CUSTOM_NAME_LENGTH).join('').trim();
 }
 
 /**
@@ -75,8 +140,16 @@ export function normalizeServerInput(rawInput) {
     throw new Error('Invalid URL format: missing hostname.');
   }
 
+  if (parsed.hostname.includes('*')) {
+    throw new Error('Wildcard hostnames are not allowed for security reasons.');
+  }
+
   if (parsed.hostname.startsWith('[') || parsed.hostname.includes(':')) {
     throw new Error('IPv6 literal addresses are not supported by Chrome origin permissions.');
+  }
+
+  if (parsed.port === '0') {
+    throw new Error('Port 0 is not a valid server port.');
   }
 
   const pattern = `${scheme}://${parsed.hostname}/*`;
@@ -134,9 +207,8 @@ export function matchesOriginPattern(url, pattern) {
   if (patPath === '*') return true;
 
   const fullPath = parsed.pathname + parsed.search;
-  const pathRegex = new RegExp(
-    '^/' + patPath.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$'
-  );
+  const escapedPath = patPath.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*');
+  const pathRegex = new RegExp('^/' + escapedPath + '$');
   return pathRegex.test(fullPath);
 }
 
@@ -159,7 +231,7 @@ export function matchesConfiguredServer(url, server) {
     const srvPort = srvUrl.port || (srvUrl.protocol === 'https:' ? '443' : '80');
     return tabUrl.protocol === srvUrl.protocol && tabPort === srvPort;
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -269,6 +341,15 @@ export async function saveCustomServer(normalized) {
   };
 
   servers.push(newServer);
+  if (servers.length > MAX_CUSTOM_SERVERS) {
+    throw new Error(`Maximum of ${MAX_CUSTOM_SERVERS} custom servers reached.`);
+  }
+  if (
+    estimateSyncItemBytes('customServers', servers) > MAX_SYNC_ITEM_BYTES ||
+    estimateSyncItemBytes('customOrigins', origins) > MAX_SYNC_ITEM_BYTES
+  ) {
+    throw new Error('Custom server list exceeds Chrome sync storage size limit.');
+  }
   await chrome.storage.sync.set({ customServers: servers, customOrigins: origins });
   return { added: true, updated: false, server: newServer };
 }
@@ -315,18 +396,23 @@ export function backfillLegacyServers(customServers, customOrigins) {
   const seenPatterns = new Set(servers.map((s) => s?.pattern).filter(Boolean));
 
   for (const origin of origins) {
-    if (origin && !seenPatterns.has(origin)) {
-      seenPatterns.add(origin);
-      const displayName = formatHostDisplay(origin.replace(/\*$/, ''), origin);
-      servers.push({
-        id: `legacy_${origin}`,
-        pattern: origin,
-        displayName,
-        displayUrl: origin.replace(/\*$/, ''),
-        name: `Custom Server (${displayName})`,
-        enabled: true
-      });
+    if (!origin || typeof origin !== 'string') continue;
+    let normalized = null;
+    try {
+      normalized = normalizeServerInput(origin.replace(/\*+$/, ''));
+    } catch {
+      continue;
     }
+    if (seenPatterns.has(normalized.pattern)) continue;
+    seenPatterns.add(normalized.pattern);
+    servers.push({
+      id: `legacy_${normalized.pattern}`,
+      pattern: normalized.pattern,
+      displayName: normalized.displayName,
+      displayUrl: normalized.displayUrl,
+      name: `Custom Server (${normalized.displayName})`,
+      enabled: true
+    });
   }
 
   return servers;

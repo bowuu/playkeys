@@ -16,9 +16,9 @@ A Chrome extension that adds global media keys, dynamic playback status icons, a
 
 - **Global media shortcuts:** Control playback with hardware media keys (`Play/Pause`, `Next`, `Previous`, `Stop`) or assign optional volume, mute, and configurable seek shortcuts from anywhere in your OS.
 - **Dynamic toolbar state icon:** Extension keycap icon switches cleanly between idle, playing (centered ember play keycap), and paused (slate-bordered pause keycap) states—with options in Settings to use the classic corner badge or a static icon.
-- **Popup & popout player:** Track info with clickable title/artist/album navigation, album art, codec/quality pill, progress bar (wave bar, flat, dot, or minimal) with scrubbing and remaining-time toggle, volume control, track ratings (5-star half/whole or thumbs up/down), Play Queue view with live filter, duration summary, and jump-to-current, and split-pill tab focusing/switching.
-- **Customizable appearance & WASD popup shortcuts:** Dark, Light, Black (OLED), and Auto themes; Ambient Blur, Spotlight, Soft Gradient, and Solid backgrounds; preset or custom hex accent colors; and rebindable WASD-centered popup hotkeys.
-- **Custom server support:** Connect local or self-hosted Plex Media Server instances on demand with port-aware matching, enable/disable toggles, and default launch server selection.
+- **Popup & popout player:** Track info with clickable title/artist/album navigation, album art, codec/quality pill, progress bar (wave bar, flat, dot, or minimal) with scrubbing and remaining-time toggle, volume control, track ratings (5-star half/whole or thumbs up/down), virtualized Play Queue view with live filter, duration summary, jump-to-current, and desktop split view in wide popouts, and split-pill tab focusing/switching.
+- **Customizable appearance, backup & diagnostics:** Dark, Light, Black (OLED), and Auto themes; Ambient Blur, Spotlight, Soft Gradient, and Solid backgrounds; preset or custom hex accent colors (WCAG AA-checked contrast); rebindable WASD-centered popup hotkeys; JSON export/import with preview confirmation; and an optional diagnostics drawer to highlight untagged "Unknown Track" entries.
+- **Custom server support:** Connect local or self-hosted Plex Media Server instances on demand with port-aware matching, custom server nicknames, enable/disable toggles, and default launch server selection.
 - **Lightweight & private:** Manifest V3, no external dependencies or build steps, and zero telemetry.
 
 ## Screenshots

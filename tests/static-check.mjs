@@ -201,8 +201,8 @@ function checkManifestAndAssets() {
 
   const optionsHtml = fs.readFileSync(path.join(ROOT, 'options/options.html'), 'utf8');
   assert.ok(
-    optionsHtml.includes(`v${manifest.version}`),
-    `options/options.html version tag does not include v${manifest.version}`
+    optionsHtml.includes(`for Plex Web &bull; v${manifest.version}`),
+    `options/options.html version tag does not match for Plex Web &bull; v${manifest.version}`
   );
 
   for (const htmlRel of ['popup/popup.html', 'options/options.html']) {
@@ -222,16 +222,92 @@ function checkManifestAndAssets() {
   ]) {
     const js = fs.readFileSync(path.join(ROOT, jsRel), 'utf8');
     const html = fs.readFileSync(path.join(ROOT, htmlRel), 'utf8');
-    const htmlIds = new Set([...html.matchAll(/\bid=["']([^"']+)["']/g)].map((m) => m[1]));
-    for (const m of js.matchAll(/getElementById\(['"]([^'"]+)['"]\)/g)) {
-      assert.ok(htmlIds.has(m[1]), `${jsRel} calls getElementById("${m[1]}") missing from ${htmlRel}`);
+    const htmlIdMatches = [...html.matchAll(/\bid=["']([^"']+)["']/g)].map((m) => m[1]);
+    const seenIds = new Set();
+    for (const id of htmlIdMatches) {
+      assert.ok(!seenIds.has(id), `${htmlRel} contains duplicate id="${id}"`);
+      seenIds.add(id);
     }
+    for (const m of js.matchAll(/getElementById\(['"]([^'"]+)['"]\)/g)) {
+      assert.ok(seenIds.has(m[1]), `${jsRel} calls getElementById("${m[1]}") missing from ${htmlRel}`);
+    }
+  }
+
+  const manifestCommands = new Set(Object.keys(manifest.commands || {}));
+  const optionsCommands = new Set(
+    [...optionsHtml.matchAll(/\bdata-command=["']([^"']+)["']/g)].map((m) => m[1])
+  );
+  for (const cmd of manifestCommands) {
+    assert.ok(optionsCommands.has(cmd), `manifest.json command "${cmd}" missing data-command row in options/options.html`);
+  }
+  for (const cmd of optionsCommands) {
+    assert.ok(manifestCommands.has(cmd), `options/options.html data-command="${cmd}" missing from manifest.json commands`);
   }
 
   return manifest.version;
 }
 
+function checkCssIntegrity() {
+  const sharedTokensRel = 'shared/theme-tokens.css';
+  const cssFiles = [sharedTokensRel, 'popup/popup.css', 'options/options.css'];
+  const globalDefined = new Set();
+
+  for (const rel of cssFiles) {
+    const raw = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    const css = raw.replace(/\/\*[\s\S]*?\*\//g, '');
+    let open = 0;
+    let close = 0;
+    for (const ch of css) {
+      if (ch === '{') open += 1;
+      else if (ch === '}') close += 1;
+      assert.ok(close <= open, `${rel}: unmatched closing brace`);
+    }
+    assert.equal(open, close, `${rel}: unbalanced braces (${open} open vs ${close} close)`);
+    if (rel === sharedTokensRel) {
+      for (const m of css.matchAll(/(--[A-Za-z0-9_-]+)\s*:/g)) {
+        globalDefined.add(m[1]);
+      }
+    }
+  }
+
+  for (const rel of cssFiles) {
+    const raw = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    const css = raw.replace(/\/\*[\s\S]*?\*\//g, '');
+    const defined = new Set([
+      ...globalDefined,
+      ...[...css.matchAll(/(--[A-Za-z0-9_-]+)\s*:/g)].map((m) => m[1])
+    ]);
+    for (const m of css.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)\s*(,)?/g)) {
+      const varName = m[1];
+      const hasFallback = Boolean(m[2]);
+      if (!hasFallback) {
+        assert.ok(defined.has(varName), `${rel}: undefined CSS custom property ${varName} without fallback`);
+      }
+    }
+  }
+  return cssFiles.length;
+}
+
+async function checkThemeInitParity() {
+  const { VALID_THEMES } = await import('../shared/prefs.js');
+  const { VALID_BACKGROUND_IDS } = await import('../shared/accents.js');
+  const themeInit = fs.readFileSync(path.join(ROOT, 'popup/theme-init.js'), 'utf8');
+
+  const themeArrMatch = themeInit.match(/\[([^\]]+)\]\.includes\(themePref\)/);
+  assert.ok(themeArrMatch, 'popup/theme-init.js: missing themePref allowlist');
+  const initThemes = [...themeArrMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  const expectedThemes = [...VALID_THEMES].filter((t) => t !== 'auto').sort();
+  assert.deepEqual([...initThemes].sort(), expectedThemes, 'popup/theme-init.js theme allowlist out of sync with shared/prefs.js');
+
+  const bgArrMatch = themeInit.match(/\[([^\]]+)\]\.includes\(cachedBg\)/);
+  assert.ok(bgArrMatch, 'popup/theme-init.js: missing cachedBg allowlist');
+  const initBgs = [...bgArrMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.deepEqual([...initBgs].sort(), [...VALID_BACKGROUND_IDS].sort(), 'popup/theme-init.js background allowlist out of sync with shared/accents.js');
+}
+
 const syntaxCount = checkSyntax();
 const moduleCount = checkModules();
 const version = checkManifestAndAssets();
-console.log(`STATIC CHECK PASSED (v${version}): ${syntaxCount} JS/MJS syntax OK, ${moduleCount} ES modules OK, manifest/HTML/DOM IDs OK.`);
+const cssCount = checkCssIntegrity();
+await checkThemeInitParity();
+console.log(`STATIC CHECK PASSED (v${version}): ${syntaxCount} JS/MJS syntax OK, ${moduleCount} ES modules OK, ${cssCount} CSS files OK, manifest/HTML/DOM/commands/theme-init parity OK.`);

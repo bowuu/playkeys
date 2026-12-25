@@ -1,0 +1,105 @@
+name: Release Draft
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-draft-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify tag matches manifest and options version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG;
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const expectedTag = `v${manifest.version}`;
+            if (tag !== expectedTag) {
+              console.error(`Tag mismatch: pushed ${tag}, manifest.json has ${manifest.version} (expected ${expectedTag})`);
+              process.exit(1);
+            }
+            const optionsHtml = fs.readFileSync("options/options.html", "utf8");
+            if (!optionsHtml.includes(`for Plex Web &bull; v${manifest.version}`)) {
+              console.error(`options/options.html version tag does not match v${manifest.version}`);
+              process.exit(1);
+            }
+            if (fs.existsSync("AGENTS.md")) {
+              console.error("AGENTS.md must never be committed or released.");
+              process.exit(1);
+            }
+            console.log(`Version parity OK: ${tag}`);
+          '
+
+      - name: Run static checks and unit tests
+        run: |
+          node tests/static-check.mjs
+          node tests/unit.test.mjs
+
+      - name: Package store-ready zip
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ZIP_NAME="playkeys-${TAG}.zip"
+          rm -f "$ZIP_NAME"
+          zip -r "$ZIP_NAME" \
+            manifest.json \
+            LICENSE \
+            PRIVACY_POLICY.md \
+            README.md \
+            icons \
+            background \
+            content \
+            popup \
+            options \
+            shared \
+            -x '*.DS_Store' '*/Thumbs.db'
+          if unzip -Z1 "$ZIP_NAME" | grep -Eq '(^|/)(AGENTS\.md|tests/|\.github/)'; then
+            echo "ERROR: Excluded file found in $ZIP_NAME"
+            exit 1
+          fi
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+          ls -lh "$ZIP_NAME"
+          unzip -l "$ZIP_NAME"
+
+      - name: Create or update draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --json isDraft >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "ERROR: Release $TAG is already published; refusing to overwrite."
+              exit 1
+            fi
+            gh release upload "$TAG" "$ZIP_NAME" --clobber
+            echo "Updated draft release $TAG with $ZIP_NAME."
+          else
+            gh release create "$TAG" "$ZIP_NAME" \
+              --draft \
+              --verify-tag \
+              --title "$TAG" \
+              --generate-notes
+            echo "Created draft release $TAG with $ZIP_NAME."
+          fi

@@ -1,6 +1,6 @@
 # Privacy Policy for Playkeys for Plex Web
 
-**Last Updated:** December 13, 2026
+**Last Updated:** December 19, 2026
 
 Playkeys for Plex Web ("the Extension") is an open-source Manifest V3 browser extension designed to provide global keyboard shortcuts, playback indicators, and media flyout controls specifically for Plex Web (`app.plex.tv`) and user-authorized custom Plex Media Servers.
 
@@ -12,7 +12,7 @@ We believe that privacy is a fundamental right. Playkeys is built with a strict 
 
 Playkeys **does NOT collect, record, track, transmit, or monetize any user data**.
 Specifically:
-- **No Personal Information:** We do not collect, store, or transmit names, email addresses, IP addresses, Plex account credentials, or session tokens (any token observed locally in page memory is used strictly in-browser to render queue artwork and metadata and is never persisted or sent externally).
+- **No Personal Information:** We do not collect, store, or transmit names, email addresses, IP addresses, Plex account credentials, or session tokens (any token observed locally in page memory is used strictly in-browser in memory to render artwork and query queue metadata; it is stripped before persisting `chrome.storage.session`, never written to `localStorage` or `sync`, and never sent externally).
 - **No Browsing History:** We do not track websites visited or history outside of detecting the active Plex Web tab for playback routing.
 - **No Media Consumption Analytics:** We do not track, log, or store what you watch or listen to. Media metadata (track title, artist, album, duration, artwork) is queried strictly in real-time in memory to populate the local popup UI and toolbar status icon.
 - **No Third-Party Telemetry:** Playkeys contains zero third-party analytics (no Google Analytics, Mixpanel, Sentry, etc.), zero advertising networks, zero cookies, and zero external trackers.
@@ -28,7 +28,7 @@ Playkeys requests only the absolute minimum permissions necessary to fulfill its
 | Permission | Scope | Justification & Usage |
 | :--- | :--- | :--- |
 | `commands` | Global / Browser | Enables native media keyboard shortcuts (`MediaPlayPause`, `MediaNextTrack`, `MediaPrevTrack`, `MediaStop`, volume, mute, and seek keys) to control Plex Web even when minimized. |
-| `storage` | Local (`chrome.storage.sync`, `local`, `session`) | Persists your configured custom server origins, shortcuts, and UI preferences in `sync`; stores popout window bounds and split-pane state in `local`; caches ephemeral active-tab state in `session` (and short-lived theme/popout handoff UI state in extension `localStorage`). No personal data is stored. |
+| `storage` | Local (`chrome.storage.sync`, `local`, `session`) | Persists your configured custom server origins, shortcuts, and UI preferences in `sync`; stores popout window bounds and split-pane state in `local`; caches sanitized ephemeral active-tab state in `session` (and short-lived theme rendering cache in extension `localStorage`). No personal data is stored. |
 | `tabs` | Local | Identifies open tabs running Plex Web to forward media commands and support one-click window focusing from the popup flyout. |
 | `scripting` | Dynamic Injection | Dynamically registers content scripts on custom Plex Media Server origins that you explicitly authorize at runtime. |
 | `host_permissions` (`https://app.plex.tv/*`) | Scoped | Grants access only to Plex Web (`app.plex.tv`) to read media status and simulate playback actions. |
@@ -39,7 +39,7 @@ Playkeys requests only the absolute minimum permissions necessary to fulfill its
 ## 3. Data Storage & Management
 
 - Your configured custom server URLs, popup shortcuts, and UI preferences are stored locally in `chrome.storage.sync`, while popout window dimensions and split-view queue state are kept locally in `chrome.storage.local`.
-- Ephemeral active-tab playback states are held in `chrome.storage.session` (cleared when the browser closes), and extension `localStorage` is used strictly for pre-paint theme rendering (`playkeys_theme_cache`) and 5-second flyout/popout state handoffs (`playkeys_popout_handoff`).
+- Ephemeral active-tab playback states (with `X-Plex-Token` stripped from `artworkUrl`) are held in `chrome.storage.session` (cleared when the browser closes). Flyout/popout handoff snapshots live solely in background service worker memory for up to 5 seconds, and extension `localStorage` is used strictly for pre-paint theme rendering (`playkeys_theme_cache`).
 - You can review, modify, or permanently delete custom servers and revoke their origin permissions at any time through the **Playkeys Options Page**.
 - Uninstalling the Extension completely purges all stored preferences, local state, and revoked permissions immediately.
 

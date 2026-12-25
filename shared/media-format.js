@@ -4,7 +4,7 @@
  * and bitrate values into canonical media specifications.
  */
 
-const VIDEO_CODEC_MAP = {
+const VIDEO_CODEC_MAP = Object.assign(Object.create(null), {
   h264: 'H.264',
   avc: 'H.264',
   avc1: 'H.264',
@@ -36,9 +36,9 @@ const VIDEO_CODEC_MAP = {
   mjpeg: 'MJPEG',
   prores: 'ProRes',
   theora: 'Theora'
-};
+});
 
-const AUDIO_CODEC_MAP = {
+const AUDIO_CODEC_MAP = Object.assign(Object.create(null), {
   mp3: 'MP3',
   mp2: 'MP2',
   aac: 'AAC',
@@ -76,7 +76,7 @@ const AUDIO_CODEC_MAP = {
   wma: 'WMA',
   wmav2: 'WMA',
   wmapro: 'WMA Pro'
-};
+});
 
 const LOSSLESS_AUDIO_CODECS = new Set([
   'flac',
@@ -92,10 +92,14 @@ const LOSSLESS_AUDIO_CODECS = new Set([
   'dsd_msbf',
   'dsf',
   'dff',
-  'mlp'
+  'mlp',
+  'truehd',
+  'dca-ma',
+  'dts-hd ma',
+  'dtsma'
 ]);
 
-const CHANNEL_LAYOUT_MAP = {
+const CHANNEL_LAYOUT_MAP = Object.assign(Object.create(null), {
   1: 'Mono',
   2: '2.0 ch',
   3: '2.1',
@@ -104,7 +108,7 @@ const CHANNEL_LAYOUT_MAP = {
   6: '5.1',
   7: '6.1',
   8: '7.1'
-};
+});
 
 export function isLosslessAudioCodec(rawCodec) {
   if (typeof rawCodec !== 'string') return false;
@@ -141,7 +145,7 @@ export function formatResolution(videoHeight) {
 }
 
 export function formatChannels(channels) {
-  const ch = Number(channels) || 0;
+  const ch = Math.round(Number(channels) || 0);
   if (ch <= 0) return '';
   return CHANNEL_LAYOUT_MAP[ch] || `${ch} ch`;
 }
@@ -185,10 +189,10 @@ export function buildQualityPillParts(state) {
     return { leftParts, rightParts };
   }
 
-  if (state.videoCodec) {
-    const vCodec = formatVideoCodec(state.videoCodec);
+  const vCodec = formatVideoCodec(state.videoCodec);
+  if (vCodec) {
     const vRes = formatResolution(state.videoHeight);
-    if (vCodec) leftParts.push(vCodec);
+    leftParts.push(vCodec);
     if (vRes) leftParts.push(vRes);
 
     const aCodec = formatAudioCodec(state.audioCodec);
@@ -201,7 +205,8 @@ export function buildQualityPillParts(state) {
   }
 
   const aCodec = formatAudioCodec(state.audioCodec);
-  const aBitrate = formatBitrate(state.bitrate || state.audioBitrate);
+  const rawBitrate = Number(state.bitrate) > 0 ? state.bitrate : state.audioBitrate;
+  const aBitrate = formatBitrate(rawBitrate);
   if (isLosslessAudioCodec(state.audioCodec)) {
     const depth = formatBitDepth(state.bitDepth);
     const rate = formatSamplingRate(state.samplingRate);

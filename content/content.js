@@ -32,7 +32,13 @@
 
   const MEDIA_EVENTS = ['play', 'pause', 'volumechange', 'ended', 'loadedmetadata', 'seeked'];
   const postTargetOrigin =
-    window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+    window.location.origin && window.location.origin !== 'null' ? window.location.origin : '';
+  let lastQueueBroadcastKey = '';
+
+  function safePostToBridge(payload) {
+    if (!postTargetOrigin) return;
+    window.postMessage(payload, postTargetOrigin);
+  }
 
   /**
    * Check whether the extension runtime context is still valid
@@ -90,6 +96,7 @@
     pendingBridgeCleanups.clear();
     window.removeEventListener('message', onBridgeMessage);
     window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('pageshow', onPageShow);
     if (isExtensionContextValid() && chrome.runtime?.onMessage) {
       try {
         chrome.runtime.onMessage.removeListener(onRuntimeMessage);
@@ -104,7 +111,13 @@
    * Listen for messages from page-context main-bridge.js
    */
   function onBridgeMessage(event) {
-    if (event.source !== window || !event.data || event.data.source !== 'PLAYKEYS_PAGE_BRIDGE') {
+    if (
+      event.source !== window ||
+      !postTargetOrigin ||
+      (event.origin && event.origin !== postTargetOrigin) ||
+      !event.data ||
+      event.data.source !== 'PLAYKEYS_PAGE_BRIDGE'
+    ) {
       return;
     }
 
@@ -115,21 +128,22 @@
         pendingSeekTarget = null;
       }
       bridgeMetadata = nextMeta;
-      broadcastState(true);
+      broadcastState(false);
     } else if (event.data.type === 'QUEUE_UPDATE') {
       bridgeQueue = event.data.data || null;
-      if (isExtensionContextValid()) {
+      const nextKey = `${bridgeQueue?.playQueueID ?? ''}|${bridgeQueue?.selectedItemID ?? ''}|${bridgeQueue?.items?.length ?? 0}`;
+      if (nextKey !== lastQueueBroadcastKey && isExtensionContextValid()) {
+        lastQueueBroadcastKey = nextKey;
         chrome.runtime
           .sendMessage({
-            type: 'PLEX_QUEUE_UPDATE',
-            queue: bridgeQueue
+            type: 'PLEX_QUEUE_CHANGED',
+            playQueueID: bridgeQueue?.playQueueID ?? null,
+            selectedItemID: bridgeQueue?.selectedItemID ?? null
           })
           .catch(() => {});
       }
     }
   }
-
-  window.removeEventListener('message', onBridgeMessage);
   /* Listener registered inside startPlayerSync() after tab authorization */
 
   /**
@@ -161,6 +175,8 @@
       const responseHandler = (event) => {
         if (
           event.source === window &&
+          postTargetOrigin &&
+          (!event.origin || event.origin === postTargetOrigin) &&
           event.data &&
           event.data.source === 'PLAYKEYS_PAGE_BRIDGE' &&
           event.data.type === 'ACTION_RESPONSE' &&
@@ -181,15 +197,12 @@
       pendingBridgeCleanups.add(abortCleanup);
       window.addEventListener('message', responseHandler);
 
-      window.postMessage(
-        {
-          source: 'PLAYKEYS_CONTENT_SCRIPT',
-          action,
-          value,
-          requestId
-        },
-        postTargetOrigin
-      );
+      safePostToBridge({
+        source: 'PLAYKEYS_CONTENT_SCRIPT',
+        action,
+        value,
+        requestId
+      });
 
       timeoutId = setTimeout(() => {
         abortCleanup();
@@ -259,9 +272,12 @@
         'button[data-testid="resumeButton"]',
         'button[data-testid="playerPlayButton"]',
         'button[data-testid="playerPauseButton"]',
-        'button[aria-label*="Play" i]',
-        'button[aria-label*="Pause" i]',
-        'button[aria-label*="Resume" i]',
+        'button[aria-label="Play" i]',
+        'button[aria-label="Pause" i]',
+        'button[aria-label="Resume" i]',
+        'button[aria-label^="Play " i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i])',
+        'button[aria-label^="Pause " i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i])',
+        'button[aria-label^="Resume " i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i])',
         '[data-testid="player-play-button"]',
         '[data-testid="player-pause-button"]',
         '[class*="playButton"]',
@@ -273,7 +289,7 @@
         'button[data-testid="playButton"]',
         'button[data-testid="resumeButton"]',
         'button[data-testid="playerPlayButton"]',
-        '[class*="PlayerControls-"] button[aria-label*="Play" i]:not([aria-label*="Queue" i])',
+        '[class*="PlayerControls-"] button[aria-label*="Play" i]:not([aria-label*="Queue" i]):not([aria-label*="Playlist" i]):not([aria-label*="Autoplay" i])',
         'button[aria-label="Play" i]',
         'button[aria-label="Resume" i]'
       ],
@@ -286,7 +302,8 @@
       next: [
         'button[data-testid="nextButton"]',
         'button[data-testid="playerNextButton"]',
-        'button[aria-label*="Next" i]',
+        'button[aria-label="Next" i]',
+        'button[aria-label*="Next" i]:not([aria-label*="Page" i])',
         'button[aria-label*="Skip Forward" i]',
         'button[aria-label*="Step Forward" i]',
         '[data-testid="player-next-button"]',
@@ -297,7 +314,8 @@
       previous: [
         'button[data-testid="previousButton"]',
         'button[data-testid="playerPreviousButton"]',
-        'button[aria-label*="Previous" i]',
+        'button[aria-label="Previous" i]',
+        'button[aria-label*="Previous" i]:not([aria-label*="Page" i])',
         'button[aria-label*="Skip Back" i]',
         'button[aria-label*="Step Back" i]',
         '[data-testid="player-previous-button"]',
@@ -334,20 +352,31 @@
       ]
     };
 
-    const selectors = selectorMatrix[buttonType] || [];
+    const selectorList = (selectorMatrix[buttonType] || []).join(',');
+    if (!selectorList) return null;
     const playerRoots = Array.from(
       document.querySelectorAll('[class*="PlayerControls-"], [class*="PlayerContainer-"]')
     );
     const searchRoots = playerRoots.length > 0 ? [...playerRoots, document] : [document];
+    const selectors = selectorMatrix[buttonType] || [];
 
     for (const root of searchRoots) {
+      let candidates;
+      try {
+        candidates = Array.from(root.querySelectorAll(selectorList));
+      } catch {
+        continue;
+      }
+      if (candidates.length === 0) continue;
       for (const sel of selectors) {
         try {
-          const matches = Array.from(root.querySelectorAll(sel));
-          for (const el of matches) {
-            if (el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0)) {
-              return el;
-            }
+          for (const el of candidates) {
+            if (!el.matches(sel)) continue;
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+            const visible = typeof el.checkVisibility === 'function'
+              ? el.checkVisibility()
+              : el.offsetParent !== null || el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0;
+            if (visible) return el;
           }
         } catch {
           // Ignore unsupported selector
@@ -382,9 +411,9 @@
   }
 
   /**
-   * Extract comprehensive metadata from bridge or Plex Web DOM
+   * Extract comprehensive metadata from bridge or active Plex Web player DOM roots
    */
-  function extractMetadata() {
+  function extractMetadata(hasActiveMedia = false) {
     let title = '';
     let artist = '';
     let album = '';
@@ -398,89 +427,94 @@
       if (bridgeMetadata.artworkUrl) artworkUrl = bridgeMetadata.artworkUrl;
     }
 
-    // 2. Second priority: Plex Web DOM Title selectors
-    if (!title) {
-      const titleSelectors = [
-        '[data-testid="title"]',
-        '[data-testid="metadataTitle"]',
-        '[data-testid="item-title"]',
+    // Scope DOM fallbacks strictly to mounted player containers (prevents scraping browse cards on idle pages)
+    const playerRoots = Array.from(
+      document.querySelectorAll(
+        '[class*="PlayerContainer-"], [class*="PlayerControls-"], [class*="AudioPlayer"], [class*="MiniPlayer"]'
+      )
+    );
+    const queryInPlayer = (selectors) => {
+      for (const root of playerRoots) {
+        for (const sel of selectors) {
+          const el = root.querySelector(sel);
+          if (el) return el;
+        }
+      }
+      if (hasActiveMedia) {
+        for (const sel of selectors) {
+          if (sel.includes('player') || sel.includes('Player') || sel.includes('AudioPlayer')) {
+            const el = document.querySelector(sel);
+            if (el) return el;
+          }
+        }
+      }
+      return null;
+    };
+
+    // 2. Second priority: Plex Web DOM Title selectors (player-scoped)
+    if (!title && (playerRoots.length > 0 || hasActiveMedia)) {
+      const el = queryInPlayer([
         '[data-testid="playerMediaTitle"]',
         '[data-testid="playerTitle"]',
         'a[data-testid="playerTitle"]',
-        '[class*="ItemTitle-title"]',
         '[class*="PlayerTitle-title"]',
         '[class*="Metadata-title"]',
-        '[class*="PlayerContainer"] [class*="itemTitle"]',
-        '[class*="AudioPlayer"] [class*="title-"]'
-      ];
-      for (const sel of titleSelectors) {
-        const el = document.querySelector(sel);
-        if (el && el.textContent.trim()) {
-          title = el.textContent.trim();
-          break;
-        }
+        '[class*="itemTitle"]',
+        '[class*="title-"]',
+        '[data-testid="title"]',
+        '[data-testid="metadataTitle"]'
+      ]);
+      if (el && el.textContent.trim()) {
+        title = el.textContent.trim();
       }
     }
 
-    // 3. Second priority: Plex Web DOM Subtitle / Artist selectors
-    if (!artist) {
-      const subtitleSelectors = [
-        '[data-testid="subtitle"]',
-        '[data-testid="metadataSubtitle"]',
-        '[data-testid="item-subtitle"]',
+    // 3. Second priority: Plex Web DOM Subtitle / Artist selectors (player-scoped)
+    if (!artist && (playerRoots.length > 0 || hasActiveMedia)) {
+      const el = queryInPlayer([
         '[data-testid="playerMediaSubtitle"]',
         '[data-testid="playerSubtitle"]',
         '[class*="ItemSubtitle-subtitle"]',
         '[class*="Metadata-subtitle"]',
-        '[class*="PlayerContainer"] [class*="itemSubtitle"]',
-        '[class*="AudioPlayer"] [class*="artist-"]',
-        'a[class*="ArtistLink"]'
-      ];
-      for (const sel of subtitleSelectors) {
-        const el = document.querySelector(sel);
-        if (el && el.textContent.trim()) {
-          artist = el.textContent.trim();
-          break;
-        }
+        '[class*="itemSubtitle"]',
+        '[class*="artist-"]',
+        'a[class*="ArtistLink"]',
+        '[data-testid="subtitle"]',
+        '[data-testid="metadataSubtitle"]'
+      ]);
+      if (el && el.textContent.trim()) {
+        artist = el.textContent.trim();
       }
     }
 
     // 4. Album / Season (not applicable to standalone movies)
-    if (!album && bridgeMetadata?.mediaType !== 'movie') {
-      const albumSelectors = [
+    if (!album && bridgeMetadata?.mediaType !== 'movie' && (playerRoots.length > 0 || hasActiveMedia)) {
+      const el = queryInPlayer([
+        '[data-testid="playerMediaGrandparentTitle"]',
         '[data-testid="itemGrandparentTitle"]',
         '[data-testid="grandparentTitle"]',
-        '[data-testid="playerMediaGrandparentTitle"]',
+        '[class*="parentTitle"]',
         '[class*="grandparentTitle"]',
         '[class*="ItemGrandparentTitle"]'
-      ];
-      for (const sel of albumSelectors) {
-        const el = document.querySelector(sel);
-        if (el && el.textContent.trim()) {
-          album = el.textContent.trim();
-          break;
-        }
+      ]);
+      if (el && el.textContent.trim()) {
+        album = el.textContent.trim();
       }
     }
 
-    // 5. Artwork / Poster
-    if (!artworkUrl) {
-      const imgSelectors = [
-        '[data-testid="poster"] img',
-        '[data-testid="artwork"] img',
+    // 5. Artwork / Poster (player-scoped)
+    if (!artworkUrl && (playerRoots.length > 0 || hasActiveMedia)) {
+      const el = queryInPlayer([
         'img[data-testid="playerArtwork"]',
         '[data-testid="playerThumbnail"] img',
         '[class*="PlayerPoster"] img',
-        '[class*="PosterCard-poster"] img',
         '[class*="MediaPoster"] img',
-        '[class*="PlayerContainer"] img'
-      ];
-      for (const sel of imgSelectors) {
-        const el = document.querySelector(sel);
-        if (el && el.src && !el.src.includes('data:image/svg')) {
-          artworkUrl = el.src;
-          break;
-        }
+        '[data-testid="poster"] img',
+        '[data-testid="artwork"] img',
+        'img'
+      ]);
+      if (el && el.src && !el.src.includes('data:image/svg')) {
+        artworkUrl = el.src;
       }
     }
 
@@ -492,7 +526,10 @@
    */
   function getPlayerState() {
     const media = findActiveMediaElement();
-    const meta = extractMetadata();
+    const hasActiveMediaEl = Boolean(
+      media && (media.currentSrc || media.src || media.readyState > 0 || media.duration > 0)
+    );
+    const meta = extractMetadata(hasActiveMediaEl);
 
     let isPlaying = false;
     let isPaused = true;
@@ -515,62 +552,66 @@
       // Check pause button presence in UI if media element is unmounted or detached
       const pauseBtn = findButton('pause');
       const playBtn = findButton('play');
-      if (pauseBtn && (!playBtn || pauseBtn.offsetParent !== null)) {
+      const pauseVisible =
+        pauseBtn &&
+        (typeof pauseBtn.checkVisibility === 'function'
+          ? pauseBtn.checkVisibility()
+          : pauseBtn.offsetParent !== null || pauseBtn.getClientRects().length > 0);
+      if (pauseVisible && !playBtn) {
         isPlaying = true;
         isPaused = false;
       }
     }
 
-    // Check Shuffle State
+    const hasMedia = !!(hasActiveMediaEl || meta.title || isPlaying);
+
+    // Check Shuffle/Repeat/Rating only when media or player controls exist
     let isShuffle = false;
-    const shuffleBtn = findButton('shuffle');
-    if (shuffleBtn) {
-      isShuffle = (
-        shuffleBtn.getAttribute('aria-checked') === 'true' ||
-        shuffleBtn.classList.contains('active') ||
-        shuffleBtn.getAttribute('data-is-active') === 'true' ||
-        shuffleBtn.className.includes('Active')
-      );
-    }
-
-    // Check Repeat State
     let repeatMode = 'off';
-    const repeatBtn = findButton('repeat');
-    if (repeatBtn) {
-      const ariaLabel = (repeatBtn.getAttribute('aria-label') || '').toLowerCase();
-      const testId = (repeatBtn.getAttribute('data-testid') || '').toLowerCase();
-      const isRepeatActive =
-        repeatBtn.getAttribute('aria-checked') === 'true' ||
-        repeatBtn.getAttribute('aria-pressed') === 'true' ||
-        repeatBtn.classList.contains('active') ||
-        repeatBtn.getAttribute('data-is-active') === 'true' ||
-        repeatBtn.className.includes('Active');
-      if (isRepeatActive) {
-        const hasOneHint =
-          ariaLabel.includes('one') ||
-          /\b1\b/.test(ariaLabel) ||
-          testId.includes('one') ||
-          repeatBtn.dataset.repeatMode === 'one' ||
-          Boolean(repeatBtn.querySelector('[data-testid*="one" i], use[href*="one" i]'));
-        repeatMode = hasOneHint ? 'one' : 'all';
-      }
-    }
-
-    const hasMedia = !!(
-      (media && (media.currentSrc || media.src || media.readyState > 0 || media.duration > 0)) ||
-      meta.title ||
-      isPlaying
-    );
-
-    // Check Plex Web star rating slider (0..10 scale)
-    const ratingSlider = document.querySelector(
-      '[class*="PlayerControlsMetadata-ratingContainer"] [role="slider"]'
-    );
-    const canRate = Boolean(ratingSlider);
+    let canRate = false;
     let userRating = null;
-    if (ratingSlider) {
-      const parsedRating = parseInt(ratingSlider.getAttribute('aria-valuenow'), 10);
-      userRating = Number.isFinite(parsedRating) ? parsedRating : 0;
+
+    if (hasMedia) {
+      const shuffleBtn = findButton('shuffle');
+      if (shuffleBtn) {
+        isShuffle = (
+          shuffleBtn.getAttribute('aria-checked') === 'true' ||
+          shuffleBtn.classList.contains('active') ||
+          shuffleBtn.getAttribute('data-is-active') === 'true' ||
+          (typeof shuffleBtn.className === 'string' && shuffleBtn.className.includes('Active'))
+        );
+      }
+
+      const repeatBtn = findButton('repeat');
+      if (repeatBtn) {
+        const ariaLabel = (repeatBtn.getAttribute('aria-label') || '').toLowerCase();
+        const testId = (repeatBtn.getAttribute('data-testid') || '').toLowerCase();
+        const isRepeatActive =
+          repeatBtn.getAttribute('aria-checked') === 'true' ||
+          repeatBtn.getAttribute('aria-pressed') === 'true' ||
+          repeatBtn.classList.contains('active') ||
+          repeatBtn.getAttribute('data-is-active') === 'true' ||
+          (typeof repeatBtn.className === 'string' && repeatBtn.className.includes('Active'));
+        if (isRepeatActive) {
+          const hasOneHint =
+            ariaLabel.includes('one') ||
+            /\b1\b/.test(ariaLabel) ||
+            testId.includes('one') ||
+            repeatBtn.dataset.repeatMode === 'one' ||
+            Boolean(repeatBtn.querySelector('[data-testid*="one" i], use[href*="one" i]'));
+          repeatMode = hasOneHint ? 'one' : 'all';
+        }
+      }
+
+      // Check Plex Web star rating slider (0..10 scale)
+      const ratingSlider = document.querySelector(
+        '[class*="PlayerControlsMetadata-ratingContainer"] [role="slider"]'
+      );
+      canRate = Boolean(ratingSlider);
+      if (ratingSlider) {
+        const parsedRating = parseInt(ratingSlider.getAttribute('aria-valuenow'), 10);
+        userRating = Number.isFinite(parsedRating) ? parsedRating : 0;
+      }
     }
 
     return {
@@ -743,11 +784,15 @@
     const handledByBridge = await dispatchToBridge(bridgeAction);
     if (handledByBridge) {
       if (mediaBefore) {
-        await new Promise((r) => setTimeout(r, 80));
-        const mediaAfter = findActiveMediaElement();
-        const transitionOk = shouldPlay
-          ? !mediaAfter || !mediaAfter.paused || Boolean(findButton('pause'))
-          : !mediaAfter || mediaAfter.paused;
+        let transitionOk = false;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          await new Promise((r) => setTimeout(r, 40));
+          const mediaAfter = findActiveMediaElement();
+          transitionOk = shouldPlay
+            ? !mediaAfter || !mediaAfter.paused || Boolean(findButton('pause'))
+            : !mediaAfter || mediaAfter.paused;
+          if (transitionOk) break;
+        }
         if (transitionOk) {
           scheduleBroadcast(120);
           return { success: true, method: 'bridge-mediasession' };
@@ -868,22 +913,26 @@
     },
 
     async stop() {
-      manuallyStopped = true;
-      pendingSeekTarget = null;
       const handled = await dispatchToBridge('stop');
       if (handled) {
+        manuallyStopped = true;
+        pendingSeekTarget = null;
         scheduleBroadcast(150);
         return { success: true };
       }
 
       const btn = findButton('stop');
       if (btn && simulateClick(btn)) {
+        manuallyStopped = true;
+        pendingSeekTarget = null;
         scheduleBroadcast(150);
         return { success: true };
       }
 
       const media = findActiveMediaElement();
       if (media) {
+        manuallyStopped = true;
+        pendingSeekTarget = null;
         media.pause();
         media.currentTime = 0;
         broadcastState(true);
@@ -917,22 +966,28 @@
     },
 
     async setVolume(value) {
-      const target = Math.max(0, Math.min(1, parseFloat(value) || 0));
-      pendingVolumeTarget = target;
-      pendingVolumeExpiresAt = Date.now() + 500;
+      const parsed = parseFloat(value);
+      if (!Number.isFinite(parsed)) {
+        return { success: false, error: 'Invalid volume value' };
+      }
+      const target = Math.max(0, Math.min(1, parsed));
 
       // 1. Try Plex Web's custom VerticalSlider / VolumeSlider via main-bridge so React state persists
       const handledByBridge = await dispatchToBridge('setVolume', target);
       if (handledByBridge) {
+        pendingVolumeTarget = target;
+        pendingVolumeExpiresAt = Date.now() + 500;
         scheduleBroadcast(80);
         return { success: true, volume: target, method: 'bridge-slider' };
       }
 
       // 2. Fallback: Direct HTML5 media element & range input
+      let applied = false;
       const media = findActiveMediaElement();
       if (media) {
         media.volume = target;
         if (target > 0 && media.muted) media.muted = false;
+        applied = true;
       }
 
       const slider = document.querySelector(
@@ -944,29 +999,44 @@
         setNativeInputValue(slider, String(scaled));
         slider.dispatchEvent(new Event('input', { bubbles: true }));
         slider.dispatchEvent(new Event('change', { bubbles: true }));
+        applied = true;
       }
 
+      if (!applied) {
+        return { success: false, error: 'Volume control unavailable' };
+      }
+
+      pendingVolumeTarget = target;
+      pendingVolumeExpiresAt = Date.now() + 500;
       broadcastState(true);
       return { success: true, volume: target };
     },
 
     async seek(seconds) {
+      const parsed = parseFloat(seconds);
+      if (!Number.isFinite(parsed)) {
+        return { success: false, error: 'Invalid seek position' };
+      }
       const media = findActiveMediaElement();
       const dur = media && isFinite(media.duration) ? media.duration : 0;
-      const rawTarget = Math.max(0, parseFloat(seconds) || 0);
+      const rawTarget = Math.max(0, parsed);
       const target = dur > 0 ? Math.min(dur, rawTarget) : rawTarget;
       const state = getPlayerState();
-      pendingSeekTrackKey = `${state.title}|${state.duration}`;
-      pendingSeekTarget = target;
-      pendingSeekExpiresAt = Date.now() + 650;
+      const trackKey = `${state.title}|${state.duration}`;
 
       const handled = await dispatchToBridge('seek', target);
       if (handled) {
+        pendingSeekTrackKey = trackKey;
+        pendingSeekTarget = target;
+        pendingSeekExpiresAt = Date.now() + 650;
         scheduleBroadcast(150);
         return { success: true };
       }
 
       if (media && isFinite(media.duration)) {
+        pendingSeekTrackKey = trackKey;
+        pendingSeekTarget = target;
+        pendingSeekExpiresAt = Date.now() + 650;
         media.currentTime = target;
         broadcastState(true);
         return { success: true, currentTime: media.currentTime };
@@ -976,7 +1046,10 @@
     },
 
     async seekBy(deltaSeconds) {
-      const delta = parseFloat(deltaSeconds) || 0;
+      const delta = parseFloat(deltaSeconds);
+      if (!Number.isFinite(delta)) {
+        return { success: false, error: 'Invalid seek delta' };
+      }
       const state = getPlayerState();
       const dur = state.duration || 0;
       const trackKey = `${state.title}|${dur}`;
@@ -1009,7 +1082,11 @@
     },
 
     async setRating(value) {
-      const target = Math.max(0, Math.min(10, Math.round(Number(value) || 0)));
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed)) {
+        return { success: false, error: 'Invalid rating value' };
+      }
+      const target = Math.max(0, Math.min(10, Math.round(parsed)));
       const handled = await dispatchToBridge('setRating', target);
       if (handled) {
         scheduleBroadcast(120);
@@ -1105,8 +1182,19 @@
     const targetNode = document.querySelector('#plex') || document.body || document.documentElement;
     if (!targetNode) return;
 
-    domObserver = new MutationObserver(() => {
+    domObserver = new MutationObserver((mutations) => {
       if (mutationDebounceTimer) return;
+      const hasRelevantMutation = mutations.some((m) => {
+        if (m.type !== 'attributes' || m.attributeName !== 'aria-valuenow') return true;
+        const target = m.target;
+        if (!(target instanceof Element)) return false;
+        return Boolean(
+          target.closest(
+            '[class*="Volume" i], [class*="Rating" i], [class*="Star" i], [data-testid*="volume" i], [data-testid*="rating" i]'
+          )
+        );
+      });
+      if (!hasRelevantMutation) return;
       mutationDebounceTimer = setTimeout(() => {
         mutationDebounceTimer = null;
         if (!isExtensionContextValid()) {
@@ -1151,43 +1239,48 @@
     }
   };
 
+  const onPageShow = (event) => {
+    if (!event?.persisted || isTornDown || !isExtensionContextValid()) return;
+    dispatchToBridge('syncBridge', null, 400);
+    broadcastState(true);
+  };
+
   function startPlayerSync() {
     window.addEventListener('message', onBridgeMessage);
     chrome.runtime.onMessage.addListener(onRuntimeMessage);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
     dispatchToBridge('syncBridge', null, 400);
     const initMedia = findActiveMediaElement();
     if (initMedia) {
       attachMediaListeners(initMedia);
+    } else {
+      broadcastState(true);
     }
     setupDOMObserver();
-    broadcastState(true);
-    console.log('[Playkeys] Enhanced content script active on', window.location.href);
+    console.log('[Playkeys] Enhanced content script active on', (window.location.origin || '') + (window.location.pathname || ''));
+  }
+
+  function disableContentAndBridge() {
+    teardown();
+    safePostToBridge({ source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' });
   }
 
   // Initialization: verify server authorization (built-in toggle & port-matched custom hosts) before activating
-  chrome.runtime
-    .sendMessage({ type: 'VERIFY_PLEX_TAB' })
+  const verifyWithRetry = () =>
+    chrome.runtime.sendMessage({ type: 'VERIFY_PLEX_TAB' }).catch(() =>
+      new Promise((r) => setTimeout(r, 250)).then(() => chrome.runtime.sendMessage({ type: 'VERIFY_PLEX_TAB' }))
+    );
+
+  verifyWithRetry()
     .then((res) => {
       if (!res || res.authorized !== true) {
-        teardown();
-        window.postMessage(
-          { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
-          postTargetOrigin
-        );
+        disableContentAndBridge();
         return;
       }
       startPlayerSync();
     })
     .catch(() => {
-      if (/^https:\/\/app\.plex\.tv(\/|$)/i.test(window.location.href)) {
-        startPlayerSync();
-      } else {
-        teardown();
-        window.postMessage(
-          { source: 'PLAYKEYS_CONTENT_SCRIPT', action: '__disableBridge__' },
-          postTargetOrigin
-        );
-      }
+      disableContentAndBridge();
     });
 })();

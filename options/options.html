@@ -8,6 +8,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="../icons/icon32.png">
   <link rel="icon" type="image/png" sizes="48x48" href="../icons/icon48.png">
   <link rel="icon" type="image/png" sizes="128x128" href="../icons/icon128.png">
+  <link rel="stylesheet" href="../shared/theme-tokens.css">
   <link rel="stylesheet" href="options.css">
 </head>
 <body>
@@ -23,7 +24,7 @@
           </svg>
           <div class="brand-text">
             <h2>Playkeys</h2>
-            <span class="version-tag">for Plex Web &bull; v1.8.0</span>
+            <span class="version-tag">for Plex Web &bull; v1.8.1</span>
           </div>
         </div>
       </div>
@@ -55,12 +56,12 @@
         </a>
       </nav>
 
-      <div id="sidebarLivePreview" class="sidebar-preview" aria-label="Live popup preview">
+      <div id="sidebarLivePreview" class="sidebar-preview" role="region" aria-label="Live popup preview">
         <div class="preview-card-header">
           <span class="preview-label">Live Preview</span>
           <span id="previewMetaLabel" class="count-pill">Dark &bull; Blur</span>
         </div>
-        <div id="livePreviewPhone" class="preview-shell" data-preview-theme="dark" data-preview-background="blur">
+        <div id="livePreviewPhone" class="preview-shell" data-preview-theme="dark" data-preview-background="blur" aria-hidden="true">
           <div class="preview-backdrop" aria-hidden="true">
             <img class="preview-backdrop-art" src="preview-cover.jpg" alt="" />
             <div class="preview-backdrop-scrim"></div>
@@ -69,7 +70,7 @@
             <div class="preview-header">
               <div class="preview-brand">
                 <svg aria-hidden="true" viewBox="0 0 128 128" width="15" height="15">
-                  <rect x="4" y="4" width="120" height="120" rx="26" fill="#1c1e26" stroke="var(--preview-accent, #e04f26)" stroke-width="8" />
+                  <rect x="4" y="4" width="120" height="120" rx="26" fill="#1c1e26" stroke="var(--preview-accent, #e04f26)" stroke-width="6" />
                   <polygon points="31,31 72,61 31,91" fill="var(--preview-accent-hover, #f2643d)" stroke="var(--preview-accent-hover, #f2643d)" stroke-width="6" stroke-linejoin="round" />
                   <rect x="88" y="28" width="12" height="66" rx="6" fill="#f8fafc" />
                 </svg>
@@ -131,10 +132,10 @@
             <div id="previewTimeline" class="preview-timeline" data-style="wave">
               <span class="preview-time">0:47</span>
               <div class="preview-track">
-                <svg id="previewWaveSvg" class="preview-wave-svg" viewBox="0 0 160 16" preserveAspectRatio="none" aria-hidden="true">
-                  <path d="M 3 8 Q 9 4 15 8 T 27 8 T 39 8 T 51 8 T 63 8 T 75 8 T 87 8" fill="none" stroke="var(--preview-accent, #e04f26)" stroke-width="2.4" stroke-linecap="round" />
-                  <line x1="96" y1="8" x2="157" y2="8" stroke="var(--preview-muted, #64748b)" stroke-width="2.2" stroke-linecap="round" />
-                  <rect x="89.5" y="1.5" width="4" height="13" rx="2" fill="var(--preview-thumb, #f1f5f9)" />
+                <svg id="previewWaveSvg" class="preview-wave-svg" viewBox="0 0 160 16" aria-hidden="true">
+                  <path d="M 4 8 Q 13 4.5 22 8 T 40 8 T 58 8 T 74 8" fill="none" stroke="var(--preview-accent, #e04f26)" stroke-width="2.6" stroke-linecap="round" />
+                  <line x1="84" y1="8" x2="156" y2="8" stroke="var(--preview-muted, #9aa2b2)" stroke-width="2.4" stroke-linecap="round" />
+                  <rect x="77" y="1" width="4.4" height="14" rx="2.2" fill="var(--preview-thumb, #f1f5f9)" />
                 </svg>
                 <div class="preview-bar-bg">
                   <div class="preview-bar-fill"></div>
@@ -208,17 +209,17 @@
         <!-- Add Server Card -->
         <div class="card add-server-card">
           <h3>Add Custom Server Origin</h3>
-          <p class="card-caption">Enter your local or remote Plex server URL (e.g., <span class="code-pill">http://192.168.1.100:32400/web</span> or <span class="code-pill">http://localhost:32400</span>).</p>
+          <p class="card-caption">Enter your local or remote Plex server URL (e.g., <span class="code-pill">http://192.168.1.100:32400/web</span> or <span class="code-pill">http://localhost:32400</span>). Note: Chrome origin permissions are host-scoped (port-less); Playkeys verifies the configured port before activating.</p>
           
           <form id="addServerForm" class="add-server-form">
             <div class="input-row">
               <label for="serverUrlInput" class="sr-only">Custom Plex server URL</label>
-              <input type="text" inputmode="url" id="serverUrlInput" placeholder="http://192.168.1.50:32400/web" required />
+              <input type="text" inputmode="url" id="serverUrlInput" placeholder="http://192.168.1.100:32400/web" required />
               <button type="submit" id="btnAddServer" class="btn-primary">
                 <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
                   <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>
                 </svg>
-                Request Permission & Add
+                Request Permission &amp; Add
               </button>
             </div>
             <div id="originNotice" class="feedback-msg hidden" role="status" aria-live="polite"></div>
@@ -250,7 +251,6 @@
               </div>
               <div id="builtinServerBadges" class="server-badges">
                 <span class="status-tag default-tag">Built-in (Scoped)</span>
-                <button type="button" id="btnOpenBuiltinServer" class="server-open-btn" title="Open https://app.plex.tv/desktop">Open</button>
               </div>
             </div>
 
@@ -341,7 +341,7 @@
                 </div>
 
                 <div id="customColorPopover" class="color-popover hidden" role="dialog" aria-label="Custom accent color picker">
-                  <div id="colorSvPad" class="color-sv-pad" tabindex="0" role="slider" aria-label="Color saturation and brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="74" aria-valuetext="Saturation and brightness">
+                  <div id="colorSvPad" class="color-sv-pad" tabindex="0" role="slider" aria-label="Color saturation and brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="96" aria-valuetext="Saturation 74%, Brightness 96%">
                     <div class="color-sv-white"></div>
                     <div class="color-sv-black"></div>
                     <div id="colorSvThumb" class="color-sv-thumb"></div>
@@ -376,7 +376,7 @@
           <h3>Theme</h3>
           <p class="card-caption">Choose the color palette for the Playkeys popup.</p>
 
-          <div id="popupThemeGrid" class="rating-mode-grid">
+          <div id="popupThemeGrid" class="rating-mode-grid" role="radiogroup" aria-label="Popup theme">
             <label class="mode-card" data-theme="auto">
               <div class="mode-card-header">
                 <span class="mode-card-title">Auto (System)</span>
@@ -415,7 +415,7 @@
           <h3>Background Style</h3>
           <p class="card-caption">Choose the background behind the player.</p>
 
-          <div id="popupBackgroundGrid" class="rating-mode-grid">
+          <div id="popupBackgroundGrid" class="rating-mode-grid" role="radiogroup" aria-label="Background style">
             <label class="mode-card" data-background="blur">
               <div class="mode-card-header">
                 <span class="mode-card-title">Ambient Blur</span>
@@ -454,7 +454,7 @@
           <h3>Rating Control Mode</h3>
           <p class="card-caption">Choose how you rate tracks. Click an active rating again to clear it.</p>
 
-          <div id="ratingModeGrid" class="rating-mode-grid">
+          <div id="ratingModeGrid" class="rating-mode-grid" role="radiogroup" aria-label="Rating control mode">
             <label class="mode-card" data-mode="half_stars">
               <div class="mode-card-header">
                 <span class="mode-card-title">5-Star (Half Stars)</span>
@@ -493,7 +493,7 @@
           <h3>Progress Bar Style</h3>
           <p class="card-caption">Choose how the playback progress bar looks.</p>
 
-          <div id="progressBarStyleGrid" class="rating-mode-grid">
+          <div id="progressBarStyleGrid" class="rating-mode-grid" role="radiogroup" aria-label="Progress bar style">
             <label class="mode-card" data-style="wave">
               <div class="mode-card-header">
                 <span class="mode-card-title">Wave Bar</span>
@@ -532,7 +532,7 @@
           <h3>Toolbar Status Indicator</h3>
           <p class="card-caption">Choose how playback status is shown on the Chrome toolbar icon.</p>
 
-          <div id="toolbarIndicatorGrid" class="rating-mode-grid toolbar-indicator-grid">
+          <div id="toolbarIndicatorGrid" class="rating-mode-grid toolbar-indicator-grid" role="radiogroup" aria-label="Toolbar status indicator">
             <label class="mode-card" data-indicator="icon">
               <div class="mode-card-header">
                 <span class="mode-card-title">Dynamic State Icon</span>
@@ -571,6 +571,14 @@
               <input type="file" id="importSettingsInput" class="hidden" accept="application/json,.json" />
             </div>
           </div>
+          <div id="importConfirmBox" class="import-confirm-box hidden" role="region" aria-label="Confirm settings import">
+            <p id="importConfirmSummary" class="card-caption mb-0"></p>
+            <div class="import-confirm-actions">
+              <button type="button" id="btnApplyImport" class="btn-primary">Apply Import</button>
+              <button type="button" id="btnCancelImport" class="btn-secondary">Cancel</button>
+            </div>
+          </div>
+          <div id="backupNotice" class="feedback-msg backup-notice hidden" role="status" aria-live="polite"></div>
         </div>
 
         <details id="advancedDiagnosticsCard" class="card card-compact advanced-details">
@@ -631,13 +639,14 @@
         </header>
 
         <div class="card">
-          <table class="shortcuts-table">
+          <div class="table-scroll">
+          <table class="shortcuts-table" aria-label="Global and Chrome keyboard shortcuts">
             <thead>
               <tr>
-                <th>Action</th>
-                <th>Shortcut</th>
-                <th>Scope</th>
-                <th>Description</th>
+                <th scope="col">Action</th>
+                <th scope="col">Shortcut</th>
+                <th scope="col">Scope</th>
+                <th scope="col">Description</th>
               </tr>
             </thead>
             <tbody>
@@ -709,9 +718,10 @@
               </tr>
             </tbody>
           </table>
+          </div>
 
           <div class="table-footer">
-            <p>Want to rebind these shortcuts or assign custom keys?</p>
+            <p>Customize bindings or change <em>Global</em> vs <em>In Chrome</em> scope at <span class="code-pill">chrome://extensions/shortcuts</span>.</p>
             <button type="button" id="btnOpenChromeShortcuts" class="btn-secondary">
               Open Chrome Shortcuts Settings
             </button>
@@ -727,16 +737,18 @@
             <button type="button" id="btnResetPopupShortcuts" class="btn-secondary">Reset Defaults</button>
           </div>
 
-          <table class="shortcuts-table">
+          <div class="table-scroll">
+          <table class="shortcuts-table" aria-label="Popup in-focus keyboard shortcuts">
             <thead>
               <tr>
-                <th>Action</th>
-                <th>Key</th>
-                <th>Description</th>
+                <th scope="col">Action</th>
+                <th scope="col">Key</th>
+                <th scope="col">Description</th>
               </tr>
             </thead>
             <tbody id="popupShortcutsBody"></tbody>
           </table>
+          </div>
         </div>
 
         <div class="card card-compact">
@@ -833,7 +845,7 @@
           <p class="about-p">Playkeys does not collect, record, track, transmit, or monetize any personal information, media history, or browsing activity. All state synchronizations operate strictly locally between your active Plex server tab and the extension.</p>
 
           <h3 class="mt-4">Toolbar Status Indicator</h3>
-          <p class="about-p">The toolbar icon dynamically reflects playback state (centered ember play keycap when playing, muted slate-bordered pause keycap when paused) and returns to the idle Playkeys keycap whenever playback finishes, stops, or your Plex tab closes.</p>
+          <p class="about-p">By default, the toolbar icon dynamically reflects playback state (centered accent play keycap when playing, muted slate-bordered pause keycap when paused) and returns to idle whenever playback stops or your Plex tab closes. In Preferences, you can switch to the classic Corner Badge overlay or a Static Icon Only, and choose preset or custom accent colors.</p>
 
           <div class="trademark-notice mt-4">
             <strong>Trademark Disclaimer:</strong> Plex is a registered trademark of Plex, Inc. Playkeys is an independently developed open-source browser extension and is not affiliated with, endorsed by, or sponsored by Plex, Inc.

@@ -59,7 +59,7 @@ const MODIFIER_CODES = new Set([
   'MetaRight'
 ]);
 
-const CODE_DISPLAY_MAP = {
+const CODE_DISPLAY_MAP = Object.assign(Object.create(null), {
   Space: 'Space',
   ArrowUp: '↑',
   ArrowDown: '↓',
@@ -68,6 +68,19 @@ const CODE_DISPLAY_MAP = {
   Enter: 'Enter',
   Backspace: 'Backspace',
   Tab: 'Tab',
+  Delete: 'Delete',
+  Insert: 'Insert',
+  Escape: 'Esc',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PgUp',
+  PageDown: 'PgDn',
+  NumpadAdd: 'Num +',
+  NumpadSubtract: 'Num -',
+  NumpadMultiply: 'Num *',
+  NumpadDivide: 'Num /',
+  NumpadDecimal: 'Num .',
+  NumpadEnter: 'Num Enter',
   Minus: '-',
   Equal: '=',
   BracketLeft: '[',
@@ -79,11 +92,63 @@ const CODE_DISPLAY_MAP = {
   Period: '.',
   Slash: '/',
   Backquote: '`'
-};
+});
+
+const SHORTCUT_CODE_RE = /^[A-Za-z0-9_]+$/;
+const VALID_MODIFIERS = new Set(['Ctrl', 'Alt', 'Shift', 'Meta']);
+const RESERVED_BROWSER_SHORTCUTS = new Set([
+  'Ctrl+KeyW',
+  'Ctrl+KeyT',
+  'Ctrl+KeyN',
+  'Ctrl+KeyQ',
+  'Ctrl+Tab',
+  'Ctrl+Shift+Tab',
+  'Ctrl+Shift+KeyW',
+  'Ctrl+Shift+KeyT',
+  'Ctrl+Shift+KeyN',
+  'Alt+F4',
+  'Meta+KeyW',
+  'Meta+KeyT',
+  'Meta+KeyN',
+  'Meta+KeyQ',
+  'F5',
+  'F11',
+  'F12'
+]);
+
+/**
+ * Validate a canonical binding string shape (e.g., "KeyW", "Ctrl+Shift+ArrowLeft").
+ * @param {unknown} binding
+ * @returns {boolean}
+ */
+export function isValidShortcutBinding(binding) {
+  if (typeof binding !== 'string') return false;
+  const trimmed = binding.trim();
+  if (!trimmed || trimmed.length > 64) return false;
+  const parts = trimmed.split('+');
+  const code = parts.pop();
+  if (!code || !SHORTCUT_CODE_RE.test(code) || MODIFIER_CODES.has(code)) return false;
+  const seenMods = new Set();
+  for (const mod of parts) {
+    if (!VALID_MODIFIERS.has(mod) || seenMods.has(mod)) return false;
+    seenMods.add(mod);
+  }
+  return true;
+}
+
+/**
+ * Check whether a binding collides with a common browser/OS reserved shortcut.
+ * @param {string} binding
+ * @returns {boolean}
+ */
+export function isBrowserReservedShortcut(binding) {
+  return RESERVED_BROWSER_SHORTCUTS.has(binding);
+}
 
 /**
  * Normalize stored shortcut map against valid action IDs.
  * Allows empty string '' to represent an explicitly unassigned shortcut.
+ * Validates binding syntax and clears duplicate assignments (keeping the first action).
  * @param {object} rawMap
  * @returns {Record<string, string>}
  */
@@ -91,10 +156,20 @@ export function resolvePopupShortcuts(rawMap) {
   const resolved = { ...DEFAULT_POPUP_SHORTCUTS };
   if (!rawMap || typeof rawMap !== 'object') return resolved;
 
+  const usedBindings = new Set();
   for (const action of POPUP_SHORTCUT_ACTIONS) {
     if (Object.prototype.hasOwnProperty.call(rawMap, action.id)) {
       const val = rawMap[action.id];
-      resolved[action.id] = typeof val === 'string' ? val.trim() : '';
+      const trimmed = typeof val === 'string' ? val.trim() : '';
+      resolved[action.id] = trimmed && isValidShortcutBinding(trimmed) ? trimmed : '';
+    }
+    const candidate = resolved[action.id];
+    if (candidate) {
+      if (usedBindings.has(candidate)) {
+        resolved[action.id] = '';
+      } else {
+        usedBindings.add(candidate);
+      }
     }
   }
   return resolved;
@@ -102,12 +177,12 @@ export function resolvePopupShortcuts(rawMap) {
 
 /**
  * Serialize a KeyboardEvent into a canonical binding string (e.g. "KeyW", "Space", "Shift+ArrowLeft").
- * Returns null for standalone modifier keys.
+ * Returns null for standalone modifier keys or active IME composition.
  * @param {KeyboardEvent} event
  * @returns {string|null}
  */
 export function serializeKeyEvent(event) {
-  if (!event || !event.code || MODIFIER_CODES.has(event.code)) {
+  if (!event || event.isComposing || event.keyCode === 229 || !event.code || MODIFIER_CODES.has(event.code)) {
     return null;
   }
   const parts = [];
@@ -122,12 +197,16 @@ export function serializeKeyEvent(event) {
 /**
  * Format a canonical binding string into a human-friendly keycap label.
  * @param {string} binding
+ * @param {{ isMac?: boolean }} [options]
  * @returns {string}
  */
-export function formatShortcutLabel(binding) {
-  if (!binding) return '';
+export function formatShortcutLabel(binding, { isMac = false } = {}) {
+  if (!binding || typeof binding !== 'string') return '';
   const parts = binding.split('+');
   const code = parts.pop();
+  const mappedParts = isMac
+    ? parts.map((m) => (m === 'Meta' ? '⌘' : m === 'Alt' ? '⌥' : m === 'Ctrl' ? '⌃' : m === 'Shift' ? '⇧' : m))
+    : parts;
   let keyLabel = CODE_DISPLAY_MAP[code] || code;
   if (/^Key([A-Z])$/.test(code)) {
     keyLabel = code.slice(3);
@@ -136,5 +215,5 @@ export function formatShortcutLabel(binding) {
   } else if (/^Numpad(\d)$/.test(code)) {
     keyLabel = `Num ${code.slice(6)}`;
   }
-  return [...parts, keyLabel].join(' + ');
+  return [...mappedParts, keyLabel].join(isMac ? '' : ' + ');
 }

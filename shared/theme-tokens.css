@@ -1,0 +1,82 @@
+/* Shared Playkeys Theme & Surface Tokens (Popup & Options Live Preview) */
+
+:root {
+  color-scheme: dark;
+  --bg-primary: #121316;
+  --bg-secondary: #1a1b20;
+  --bg-tertiary: #262830;
+  --bg-hover: #323540;
+
+  --accent: #e04f26;
+  --accent-hover: #f2643d;
+  --accent-contrast: #121316;
+  --accent-subtle: rgba(224, 79, 38, 0.14);
+  --accent-glow: rgba(224, 79, 38, 0.3);
+
+  --text-primary: #ffffff;
+  --text-secondary: #a8abb4;
+  --text-muted: #9398a8;
+  --track-artist-color: #cbd5e1;
+  --connected-badge-text: #c9f5d9;
+  --surface-glass: rgba(26, 27, 32, 0.56);
+  --surface-glass-hover: rgba(44, 47, 58, 0.72);
+  --surface-glass-thumb: rgba(255, 255, 255, 0.08);
+  --queue-active-surface: rgba(24, 25, 31, 0.88);
+  --blur-scrim: rgba(16, 17, 21, 0.64);
+  --bg-gradient: radial-gradient(circle at 50% 18%, #252834 0%, #121316 74%);
+
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-hover: rgba(255, 255, 255, 0.16);
+  --border-active: rgba(224, 79, 38, 0.42);
+
+  --success: #2ecc71;
+  --danger: #e74c3c;
+
+  --ui-muted: rgba(154, 162, 178, 0.92);
+  --rating-inactive: var(--ui-muted);
+  --transition-control: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease;
+}
+
+:root[data-theme="black"] {
+  --bg-primary: #000000;
+  --bg-secondary: #0b0b0e;
+  --bg-tertiary: #16171c;
+  --bg-hover: #24262e;
+  --surface-glass: rgba(12, 12, 16, 0.62);
+  --surface-glass-hover: rgba(28, 29, 36, 0.78);
+  --surface-glass-thumb: rgba(255, 255, 255, 0.08);
+  --queue-active-surface: rgba(10, 10, 14, 0.9);
+  --blur-scrim: rgba(0, 0, 0, 0.72);
+  --bg-gradient: radial-gradient(circle at 50% 18%, #15171e 0%, #000000 72%);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-primary: #f4f5f7;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #e6e8ee;
+  --bg-hover: #d8dce6;
+
+  --accent: #c83e18;
+  --accent-hover: #b43614;
+  --accent-contrast: #ffffff;
+  --accent-subtle: rgba(200, 62, 24, 0.14);
+  --accent-glow: rgba(200, 62, 24, 0.28);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #4b5563;
+  --track-artist-color: #334155;
+  --connected-badge-text: #15803d;
+  --surface-glass: rgba(255, 255, 255, 0.62);
+  --surface-glass-hover: rgba(255, 255, 255, 0.78);
+  --surface-glass-thumb: rgba(15, 23, 42, 0.07);
+  --queue-active-surface: rgba(255, 255, 255, 0.92);
+  --blur-scrim: rgba(244, 245, 247, 0.78);
+  --bg-gradient: radial-gradient(circle at 50% 18%, #ffffff 0%, #e5e8f0 78%);
+
+  --border-subtle: rgba(15, 23, 42, 0.1);
+  --border-hover: rgba(15, 23, 42, 0.18);
+  --border-active: rgba(200, 62, 24, 0.45);
+  --ui-muted: rgba(71, 85, 105, 0.92);
+}

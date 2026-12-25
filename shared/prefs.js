@@ -9,6 +9,7 @@ import {
   DEFAULT_CUSTOM_HEX,
   VALID_ACCENT_IDS,
   VALID_BACKGROUND_IDS,
+  VALID_THEME_IDS,
   normalizeBackgroundStyle,
   normalizeHex
 } from './accents.js';
@@ -22,10 +23,15 @@ import {
   resolveStepOption
 } from './shortcuts.js';
 import {
+  MAX_CUSTOM_SERVERS,
+  MAX_SYNC_ITEM_BYTES,
   backfillLegacyServers,
+  estimateSyncItemBytes,
   getUrlOriginSafe,
+  isValidServerId,
   normalizeServerCustomName,
-  normalizeServerInput
+  normalizeServerInput,
+  stripUrlCredentialsAndQuery
 } from './servers.js';
 
 export const SETTINGS_SCHEMA_VERSION = 2;
@@ -35,20 +41,17 @@ export const DEFAULT_PROGRESS_STYLE = 'wave';
 export const DEFAULT_INDICATOR_STYLE = 'icon';
 export const DEFAULT_HIGHLIGHT_UNKNOWN_TRACKS = false;
 
-export const VALID_THEMES = new Set(['auto', 'dark', 'light', 'black']);
+export const VALID_THEMES = VALID_THEME_IDS;
 export const VALID_BACKGROUNDS = VALID_BACKGROUND_IDS;
 export const VALID_RATING_MODES = new Set(['half_stars', 'whole_stars', 'thumbs', 'off']);
 export const VALID_PROGRESS_STYLES = new Set(['wave', 'flat', 'dot', 'minimal']);
 export const VALID_INDICATOR_STYLES = new Set(['icon', 'badge', 'off']);
 
-// Map retired preference key names -> current key names when migrating older backups
-const LEGACY_KEY_ALIASES = {};
-
-// Map retired preference values -> current values
-const LEGACY_VALUE_ALIASES = {
-  popupBackground: { aura: 'blur' },
-  progressBarStyle: { squiggle: 'wave' }
-};
+// Map retired preference values -> current values (null-prototype to avoid prototype lookup hits)
+const LEGACY_VALUE_ALIASES = Object.assign(Object.create(null), {
+  popupBackground: Object.assign(Object.create(null), { aura: 'blur' }),
+  progressBarStyle: Object.assign(Object.create(null), { squiggle: 'wave' })
+});
 
 export const EXPORT_PREF_DEFAULTS = Object.freeze({
   popupTheme: DEFAULT_THEME_ID,
@@ -117,7 +120,7 @@ export function resolveStoredPrefs(raw = {}) {
 }
 
 /**
- * Return a minimal storage.sync patch for any legacy keys/values still present in live storage.
+ * Return a minimal storage.sync patch for any legacy values still present in live storage.
  * Returns null if no migration is needed.
  */
 export function findLegacySyncMigrations(raw = {}) {
@@ -162,11 +165,12 @@ export function buildExportPayload(rawData = {}, now = new Date()) {
     .filter((srv) => srv && typeof srv === 'object' && srv.pattern)
     .map((srv) => {
       const customName = normalizeServerCustomName(srv.customName);
+      const safeDisplayUrl = stripUrlCredentialsAndQuery(srv.displayUrl) || srv.displayUrl;
       return {
         id: srv.id,
         pattern: srv.pattern,
         displayName: srv.displayName,
-        displayUrl: srv.displayUrl,
+        displayUrl: safeDisplayUrl,
         ...(customName ? { customName } : {}),
         enabled: srv.enabled !== false,
         addedAt: Number(srv.addedAt) || undefined
@@ -196,17 +200,19 @@ export function buildExportPayload(rawData = {}, now = new Date()) {
  */
 export function parseAndMigrateImport(rawText) {
   const parsed = JSON.parse(rawText);
-  const rawSrc = parsed?.settings && typeof parsed.settings === 'object' ? parsed.settings : parsed;
-  if (!rawSrc || typeof rawSrc !== 'object' || Array.isArray(rawSrc)) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid settings JSON structure.');
   }
+  const hasSettingsProp = Object.hasOwn(parsed, 'settings');
+  if (hasSettingsProp && (!parsed.settings || typeof parsed.settings !== 'object' || Array.isArray(parsed.settings))) {
+    throw new Error('Invalid settings JSON structure.');
+  }
+  const rawSrc = hasSettingsProp ? parsed.settings : parsed;
 
-  // Remap any retired key names without mutating the parsed object
-  const src = {};
+  const src = Object.create(null);
   for (const [key, value] of Object.entries(rawSrc)) {
-    const mappedKey = LEGACY_KEY_ALIASES[key] || key;
-    if (!(mappedKey in src)) {
-      src[mappedKey] = value;
+    if (!Object.hasOwn(src, key)) {
+      src[key] = value;
     }
   }
 
@@ -219,7 +225,10 @@ export function parseAndMigrateImport(rawText) {
     nextSync.accentColor = src.accentColor;
   }
   if (typeof src.customAccentHex === 'string') {
-    nextSync.customAccentHex = normalizeHex(src.customAccentHex, DEFAULT_CUSTOM_HEX);
+    const validHex = normalizeHex(src.customAccentHex, '');
+    if (validHex) {
+      nextSync.customAccentHex = validHex;
+    }
   }
   if (typeof src.popupBackground === 'string') {
     const mappedBg = LEGACY_VALUE_ALIASES.popupBackground[src.popupBackground] || src.popupBackground;
@@ -245,37 +254,52 @@ export function parseAndMigrateImport(rawText) {
   if (src.popupShortcuts && typeof src.popupShortcuts === 'object' && !Array.isArray(src.popupShortcuts)) {
     nextSync.popupShortcuts = resolvePopupShortcuts(src.popupShortcuts);
   }
-  if (src.seekStepSeconds !== undefined) {
-    nextSync.seekStepSeconds = resolveStepOption(src.seekStepSeconds, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP);
+  if (src.seekStepSeconds !== undefined && src.seekStepSeconds !== null && src.seekStepSeconds !== '') {
+    const num = Number(src.seekStepSeconds);
+    if (SEEK_STEP_OPTIONS.includes(num)) {
+      nextSync.seekStepSeconds = resolveStepOption(num, SEEK_STEP_OPTIONS, DEFAULT_SEEK_STEP);
+    }
   }
-  if (src.volumeStepPercent !== undefined) {
-    nextSync.volumeStepPercent = resolveStepOption(src.volumeStepPercent, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP);
+  if (src.volumeStepPercent !== undefined && src.volumeStepPercent !== null && src.volumeStepPercent !== '') {
+    const num = Number(src.volumeStepPercent);
+    if (VOLUME_STEP_OPTIONS.includes(num)) {
+      nextSync.volumeStepPercent = resolveStepOption(num, VOLUME_STEP_OPTIONS, DEFAULT_VOLUME_STEP);
+    }
   }
 
   const candidateOrigins = new Set();
   const seenServerKeys = new Set();
   const validServerIds = new Set(['builtin']);
   if (Array.isArray(src.customServers) || Array.isArray(src.customOrigins)) {
-    const rawServers = Array.isArray(src.customServers)
-      ? src.customServers
-      : backfillLegacyServers([], src.customOrigins);
+    const rawServers = backfillLegacyServers(
+      Array.isArray(src.customServers) ? src.customServers : [],
+      Array.isArray(src.customOrigins) ? src.customOrigins : []
+    );
     const validServers = [];
     for (const entry of rawServers) {
-      const candidateUrl = entry?.displayUrl || entry?.pattern?.replace(/\*$/, '');
-      if (!candidateUrl) continue;
+      if (validServers.length >= MAX_CUSTOM_SERVERS) break;
       try {
+        if (!entry || typeof entry !== 'object') continue;
+        const candidateUrl =
+          typeof entry.displayUrl === 'string' && entry.displayUrl.trim()
+            ? entry.displayUrl
+            : typeof entry.pattern === 'string'
+              ? entry.pattern.replace(/\*+$/, '')
+              : '';
+        if (!candidateUrl) continue;
         const norm = normalizeServerInput(candidateUrl);
         if (norm.pattern === 'https://app.plex.tv/*') continue;
         const dedupKey = getUrlOriginSafe(norm.displayUrl) || norm.pattern;
         if (seenServerKeys.has(dedupKey)) continue;
         seenServerKeys.add(dedupKey);
         candidateOrigins.add(norm.pattern);
+        const trimmedId = typeof entry.id === 'string' ? entry.id.trim().slice(0, 80) : '';
         const id =
-          typeof entry.id === 'string' && entry.id
-            ? entry.id
+          isValidServerId(trimmedId) && !validServerIds.has(trimmedId)
+            ? trimmedId
             : `srv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         validServerIds.add(id);
-        const customName = normalizeServerCustomName(entry?.customName);
+        const customName = normalizeServerCustomName(entry.customName);
         validServers.push({
           id,
           pattern: norm.pattern,
@@ -301,12 +325,19 @@ export function parseAndMigrateImport(rawText) {
     nextSync.builtinServerName = normalizeServerCustomName(src.builtinServerName);
   }
   if (typeof src.defaultLaunchServerId === 'string' && src.defaultLaunchServerId) {
+    const trimmedDefaultId = src.defaultLaunchServerId.trim();
     if (nextSync.customServers) {
-      nextSync.defaultLaunchServerId = validServerIds.has(src.defaultLaunchServerId)
-        ? src.defaultLaunchServerId
+      nextSync.defaultLaunchServerId = validServerIds.has(trimmedDefaultId)
+        ? trimmedDefaultId
         : 'builtin';
-    } else {
-      nextSync.defaultLaunchServerId = src.defaultLaunchServerId;
+    } else if (isValidServerId(trimmedDefaultId)) {
+      nextSync.defaultLaunchServerId = trimmedDefaultId;
+    }
+  }
+
+  for (const [key, val] of Object.entries(nextSync)) {
+    if (estimateSyncItemBytes(key, val) > MAX_SYNC_ITEM_BYTES) {
+      throw new Error(`Setting "${key}" exceeds Chrome sync storage size limit.`);
     }
   }
 
